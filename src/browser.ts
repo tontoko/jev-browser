@@ -1,6 +1,6 @@
 import { CachedDecisionEngine, JsonFileDecisionCache } from './cache-key.js';
 import { SqliteDecisionCache, SqliteTrajectoryStore, isSqlitePath } from './sqlite-store.js';
-import { JsonFileTrajectoryStore, attemptTrajectoryReplay, buildReplayedRunResult, extractTrajectory, trajectoryKeyFor, type TrajectoryStore } from './trajectory.js';
+import { JsonFileTrajectoryStore, actTrajectoryKeyFor, attemptTrajectoryReplay, buildReplayedRunResult, extractTrajectory, trajectoryKeyFor, type TrajectoryStore } from './trajectory.js';
 import { runGoal, type PendingCommitState, type RunSeed, type ResolvedInput } from './runner.js';
 import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
@@ -21,7 +21,7 @@ import { judgeFromScreen, screenJudge, validateJudgeRequest, type ScreenJudge, t
 import { decideFromScreen, imageUnderstanding, validateVisualRequest, type ImageUnderstanding, type ScreenDecideRequest, type VisualDecisionResult } from './image-understanding.js';
 import { compareSemanticWork, elementEvidence, locateSemanticTargets, semanticThreshold } from './semantic.js';
 import { parseNative, nativeSchemas, nativeReadOnly, type NativeCommand } from './native-schemas.js';
-import type { ActionPlan, ActOptions, ActResult, BrowserOptions, BrowserLaunchOptions, ExtractResult, ExtractOptions, GoalCheckpoint, OperationOptions, ResumeOptions, RunAssertion, RunOptions, RunResult, RunValue, Snapshot, SemanticEvidence, SemanticLocateOptions, SemanticTarget, SemanticActual, SemanticCompareOptions, SemanticComparisonRequest, SemanticComparisonResult } from './types.js';
+import type { ActionPlan, ActOptions, ActResult, BrowserOptions, BrowserLaunchOptions, ExtractResult, ExtractOptions, GoalCheckpoint, OperationOptions, ResumeOptions, NetworkExpectation, RunAssertion, RunOptions, RunResult, RunValue, Snapshot, SemanticEvidence, SemanticLocateOptions, SemanticTarget, SemanticActual, SemanticCompareOptions, SemanticComparisonRequest, SemanticComparisonResult } from './types.js';
 
 interface Operation { signal: AbortSignal; budget: AbortSignal; deadline: number; timeoutMs: number; effect?: boolean }
 const pageLeases = new WeakMap<Page, JevBrowser>();
@@ -552,13 +552,69 @@ export class JevBrowser {
       return result === 'done' ? null : result;
     });
   }
+  private resolveTrajectoryStore(override?: RunOptions['trajectory']): { store: TrajectoryStore; normalize?: import('./cache-key.js').CacheNormalizeOptions; record: boolean; selfHeal: boolean; repairEngine?: DecisionEngine; minRepairConfidence?: number } | undefined {
+    const defaultTrajFile = this.options.trajectoryFile?.trim() || process.env.JEV_TRAJECTORY_FILE?.trim();
+    let defaultTraj: TrajectoryStore | undefined;
+    if (!override && defaultTrajFile) {
+      if (!this.defaultTrajectoryStore) {
+        const store = isSqlitePath(defaultTrajFile) ? new SqliteTrajectoryStore(defaultTrajFile) : new JsonFileTrajectoryStore(defaultTrajFile);
+        if ('close' in store) this.ownedStores.push(store);
+        this.defaultTrajectoryStore = store;
+      }
+      defaultTraj = this.defaultTrajectoryStore;
+    }
+    const trajOpt = override ?? defaultTraj;
+    if (!trajOpt) return undefined;
+    const cfg = 'store' in trajOpt ? trajOpt : { store: trajOpt };
+    const selfHeal = cfg.selfHeal !== false;
+    return {
+      store: cfg.store,
+      normalize: cfg.normalize,
+      record: cfg.record !== false,
+      selfHeal,
+      repairEngine: selfHeal ? (cfg.repairEngine ?? this.engineInstance) : undefined,
+      minRepairConfidence: cfg.minRepairConfidence,
+    };
+  }
   async act(instructionOrPlan: string | Pick<ActionPlan, 'id'>, options: ActOptions = {}): Promise<ActResult> {
-    this.view(options);
+    const view = this.view(options);
     return this.exclusive(options, async operation => {
+      const traj = typeof instructionOrPlan === 'string' ? this.resolveTrajectoryStore(options.trajectory) : undefined;
+      const startURL = this.page.url();
+      const actKey = traj && typeof instructionOrPlan === 'string'
+        ? actTrajectoryKeyFor(instructionOrPlan, startURL, Object.keys(options.values ?? {}), traj.normalize)
+        : undefined;
+      if (traj && actKey && typeof instructionOrPlan === 'string') {
+        const saved = await traj.store.get(actKey);
+        if (saved && saved.steps.length === 1) {
+          const observation = this.observation(view);
+          const hostBase = {
+            page: () => this.page,
+            capture: () => capture(this.page, { ...observation, scope: options.scope, signal: operation.signal, deadline: operation.deadline }),
+            operation: () => ({ signal: operation.signal, timeoutMs: this.remaining(operation) }),
+            perform: (plan: ActionPlan, observed: Captured, values: Record<string, string>, started: () => void) => this.executeCaptured(plan, observed, values, operation, started),
+            assert: async () => undefined,
+          };
+          const attempt = await attemptTrajectoryReplay(
+            hostBase, saved, instructionOrPlan, { ...options, settleTimeoutMs: 500 }, traj.normalize,
+            traj.repairEngine ? { engine: traj.repairEngine, minConfidence: traj.minRepairConfidence } : undefined,
+          );
+          if (attempt.completed && attempt.steps[0]) {
+            if (attempt.repairedSteps > 0 && traj.record) {
+              await traj.store.set(actKey, extractTrajectory(actKey, instructionOrPlan, startURL, attempt.steps, traj.normalize));
+            }
+            return attempt.steps[0];
+          }
+        }
+      }
       const plan = typeof instructionOrPlan === 'string'
         ? await this.chooseAction(instructionOrPlan, options, operation, [], false) : instructionOrPlan;
       if (!plan || plan === 'done') throw new BrowserError('NO_MATCH', 'No observed action matches the instruction. Nothing was executed.');
-      return this.executePlan(plan.id, operation);
+      const executed = await this.executePlan(plan.id, operation);
+      if (traj && actKey && typeof instructionOrPlan === 'string' && traj.record && executed.status === 'executed') {
+        await traj.store.set(actKey, extractTrajectory(actKey, instructionOrPlan, startURL, [executed], traj.normalize));
+      }
+      return executed;
     });
   }
   async extract<S extends z.ZodType>(instruction: string, schema: S, options: ExtractOptions = {}): Promise<ExtractResult<z.output<S>>> {
@@ -730,11 +786,65 @@ export class JevBrowser {
   }
   async run(instruction: string, options: RunOptions = {}): Promise<RunResult> {
     this.validateRunOptions(options);
-    options={...this.storedRunOptions(options),...(options.signal?{signal:options.signal}:{})};
-    const result = await this.exclusive({ ...options, timeoutMs: options.timeoutMs ?? this.options.timeoutMs ?? 60_000 }, async operation => {
-      await validateScopeSyntax(this.page,options.scope);
-      return this.attachContinuation(await this.executeGoal(operation,instruction,options),instruction,options);
-    });
+    const networkSpecs: NetworkExpectation[] = options.expectNetwork
+      ? (Array.isArray(options.expectNetwork) ? options.expectNetwork : [options.expectNetwork])
+      : [];
+    const matchedNetwork: { method: string; url: string; status: number }[] = [];
+    const matchedSpecIndexes = new Set<number>();
+    const onResponse = (response: import('playwright-core').Response) => {
+      const method = response.request().method().toUpperCase();
+      const url = response.url();
+      const status = response.status();
+      for (let i = 0; i < networkSpecs.length; i++) {
+        if (matchedSpecIndexes.has(i)) continue;
+        const spec = networkSpecs[i]!;
+        if (spec.method && spec.method.toUpperCase() !== method) continue;
+        const urlOk = typeof spec.url === 'string' ? url.includes(spec.url) : spec.url.test(url);
+        if (!urlOk) continue;
+        const statusOk = typeof spec.status === 'number'
+          ? status === spec.status
+          : spec.status
+            ? status >= spec.status.min && status <= spec.status.max
+            : status >= 200 && status < 300;
+        if (statusOk) {
+          matchedSpecIndexes.add(i);
+          matchedNetwork.push({ method, url: publicURL(url), status });
+        }
+      }
+    };
+    const consoleErrors: string[] = [];
+    const onConsole = (msg: import('playwright-core').ConsoleMessage) => {
+      if (msg.type() !== 'error') return;
+      const text = msg.text().trim();
+      if (text && !consoleErrors.includes(text) && consoleErrors.length < 20) consoleErrors.push(text);
+    };
+    const originalUntil = options.until;
+    const effectiveOptions: RunOptions = {
+      ...this.storedRunOptions(options),
+      ...(options.signal ? { signal: options.signal } : {}),
+      ...(networkSpecs.length
+        ? {
+            until: async (p, op) => {
+              if (matchedSpecIndexes.size < networkSpecs.length) return false;
+              return originalUntil ? (await originalUntil(p, op)) === true : true;
+            },
+          }
+        : {}),
+    };
+    if (networkSpecs.length) this.page.on('response', onResponse);
+    this.page.on('console', onConsole);
+    let result: RunResult;
+    try {
+      result = await this.exclusive({ ...effectiveOptions, timeoutMs: effectiveOptions.timeoutMs ?? this.options.timeoutMs ?? 60_000 }, async operation => {
+        await validateScopeSyntax(this.page, effectiveOptions.scope);
+        return this.attachContinuation(await this.executeGoal(operation, instruction, effectiveOptions), instruction, effectiveOptions);
+      });
+    } finally {
+      if (networkSpecs.length) this.page.off('response', onResponse);
+      this.page.off('console', onConsole);
+    }
+    if (networkSpecs.length && matchedNetwork.length) result.matchedNetwork = matchedNetwork;
+    if ((options.captureConsoleErrors || result.status !== 'complete') && consoleErrors.length) result.consoleErrors = consoleErrors;
     if (result.status === 'complete' && options.postAudit?.length) {
       result.audit = await this.assertSemanticBatch(options.postAudit, { signal: options.signal, scope: options.scope, timeoutMs: options.timeoutMs });
     }

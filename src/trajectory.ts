@@ -23,6 +23,8 @@ export interface SemanticLocatorSpec {
 
 export interface TrajectoryStep {
   route: string;
+  /** Passive normalized structural fingerprint (route + headings + form field names) to prevent wrong-page clicks. */
+  fingerprint?: string;
   kind: ActionKind;
   locator?: SemanticLocatorSpec;
   /** Input path from options.values (e.g. '/customer/email') or quoted_N key. Never stores private literals. */
@@ -89,6 +91,33 @@ export class JsonFileTrajectoryStore implements TrajectoryStore {
     delete this.records[key];
     this.persist();
   }
+}
+
+export function pageFingerprint(snapshot: Snapshot, normalizeOptions?: CacheNormalizeOptions): string {
+  const route = normalizeURLForCache(snapshot.url, normalizeOptions);
+  const headings = snapshot.texts
+    .filter(t => t.role === 'heading')
+    .slice(0, 8)
+    .map(t => normalizeTextForCache(t.text, normalizeOptions));
+  const fields = [...new Set(snapshot.elements.map(e => e.fieldName).filter((n): n is string => Boolean(n)))].sort().slice(0, 24);
+  return normalizedCacheKey({ route, headings, fields }, normalizeOptions);
+}
+
+export function actTrajectoryKeyFor(
+  instruction: string,
+  startURL: string,
+  valueKeys: string[],
+  normalizeOptions?: CacheNormalizeOptions,
+): string {
+  return normalizedCacheKey(
+    {
+      kind: 'act',
+      instruction: normalizeTextForCache(instruction, normalizeOptions),
+      startRoute: normalizeURLForCache(startURL, normalizeOptions),
+      valueKeys: [...valueKeys].sort(),
+    },
+    normalizeOptions,
+  );
 }
 
 export function trajectoryKeyFor(
@@ -351,16 +380,22 @@ export async function attemptTrajectoryReplay(
       let captured: Captured | undefined;
       let target: ElementInfo | undefined;
       const deadline = performance.now() + settleMs;
+      const pollIntervals = [25, 40, 60, 100];
 
-      for (;;) {
+      for (let pollAttempt = 0; ; pollAttempt++) {
         host.operation().signal.throwIfAborted();
         captured = await host.capture();
         captures.add(captured);
         if (!step.locator) break;
-        target = matchSemanticElement(captured.data, step.locator, normalizeOptions);
-        if (target) break;
+        const currentRoute = normalizeURLForCache(captured.data.url, normalizeOptions);
+        const routeMatches = !step.route || currentRoute === step.route;
+        if (routeMatches) {
+          target = matchSemanticElement(captured.data, step.locator, normalizeOptions);
+          if (target) break;
+        }
         if (performance.now() >= deadline) break;
-        await delay(Math.min(120, Math.max(10, deadline - performance.now())), undefined, { signal: host.operation().signal });
+        const waitMs = pollIntervals[Math.min(pollAttempt, pollIntervals.length - 1)]!;
+        await delay(Math.min(waitMs, Math.max(10, deadline - performance.now())), undefined, { signal: host.operation().signal });
       }
 
       if (!captured) return fail(i);
@@ -412,7 +447,7 @@ export async function attemptTrajectoryReplay(
         const ok = await options.until(host.page(), host.operation());
         if (ok === true) break;
         if (performance.now() >= verifyDeadline) return fail(record.steps.length);
-        await delay(Math.min(100, Math.max(10, verifyDeadline - performance.now())), undefined, { signal: host.operation().signal });
+        await delay(Math.min(35, Math.max(10, verifyDeadline - performance.now())), undefined, { signal: host.operation().signal });
       }
     }
     if (options.expect) {

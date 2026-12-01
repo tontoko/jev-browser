@@ -111,9 +111,17 @@ export interface SemanticComparisonResult { freshness?: 'snapshot' | 'verified' 
 export interface ExtractOptions extends OperationOptions { recordsScope?: string }
 /** Remaining operation budget at callback entry. Awaited callbacks must honor signal. */
 export interface OperationContext { readonly signal: AbortSignal; readonly timeoutMs: number }
-export interface ActOptions extends OperationOptions { values?: Record<string, string> }
+export interface ActOptions extends OperationOptions { values?: Record<string, string>; trajectory?: RunOptions['trajectory'] }
 export type RunValue = string | number | boolean | null | RunValue[] | { [key: string]: RunValue };
 export type RunAssertion = Omit<Extract<NativeCommand, { command: 'assert' }>, 'command'>;
+export interface NetworkExpectation {
+  /** HTTP method to match (case-insensitive); omit to match any method. */
+  method?: string;
+  /** Substring or RegExp matched against the response URL. */
+  url: string | RegExp;
+  /** Expected HTTP status code or inclusive range (default 200..299). */
+  status?: number | { min: number; max: number };
+}
 export interface RunOptions extends OperationOptions {
   values?: Record<string, RunValue>;
   /** Explicit disclosure permission and confidence threshold for native selection input paths. */
@@ -134,6 +142,10 @@ export interface RunOptions extends OperationOptions {
   postAudit?: SemanticComparisonRequest[];
   /** Optional post-run itemized visual/screen judge (up to 64 checks in 1 request) run after completion. */
   postJudge?: ScreenJudgeRequest & { requireAllPass?: boolean };
+  /** Optional network-response completion oracle(s) (e.g. POST /api/lessons 201) for instant verified completion. */
+  expectNetwork?: NetworkExpectation | NetworkExpectation[];
+  /** Always attach observed console error messages to RunResult (automatically attached on non-complete runs). */
+  captureConsoleErrors?: boolean;
 }
 export interface RunReplayInfo { hit: boolean; replayedSteps: number; repairedSteps?: number; fallbackSteps: number; key: string }
 export interface RunTimings { totalMs: number; observationMs: number; providerMs: number; actionMs: number; waitMs: number; replayMs?: number }
@@ -166,6 +178,8 @@ export interface RunResult {
   timings?: RunTimings;
   audit?: SemanticComparisonResult[];
   judge?: ScreenJudgeResult;
+  matchedNetwork?: { method: string; url: string; status: number }[];
+  consoleErrors?: string[];
   status: 'complete' | 'unverified' | 'stopped';
   reason: RunReason;
   steps: ActResult[];
