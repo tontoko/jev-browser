@@ -1,0 +1,288 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { createServer } from 'node:http';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import {
+  JevBrowser,
+  CachedDecisionEngine,
+  MemoryDecisionCache,
+  JsonFileTrajectoryStore,
+  SqliteDecisionCache,
+  SqliteTrajectoryStore,
+  normalizeURLForCache,
+  normalizeTextForCache,
+  normalizedCacheKey,
+} from '../dist/index.js';
+import { engine, fixtureBrowser } from './helpers.mjs';
+
+let browser;
+test.before(async () => { browser = await fixtureBrowser(); });
+test.after(async () => { await browser.close(); });
+
+test('cache key normalization collapses dynamic ports, UUIDs, ULIDs, CSRF/JWT tokens, and dates', () => {
+  const urlA = 'http://127.0.0.1:41234/lessons/550e8400-e29b-41d4-a716-446655440000/edit?csrf=abc123xyz789&tab=main&ts=1796087196';
+  const urlB = 'http://127.0.0.1:59876/lessons/6ba7b810-9dad-11d1-80b4-00c04fd430c8/edit?tab=main&csrf=zzz999qqq111&ts=1799999999';
+  assert.equal(normalizeURLForCache(urlA), normalizeURLForCache(urlB));
+  assert.equal(normalizeURLForCache(urlA), 'http://127.0.0.1:<port>/lessons/<uuid>/edit?tab=main');
+
+  const textA = 'Session 01M8QHEBCD7V3KH182G6SDB2SN on 2026-12-01 09:30 csrf=abcdef0123456789abcdef0123456789 token eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3OCJ9.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c';
+  const textB = 'Session 01M8ZZZZZZZZZZZZZZZZZZZZZZ on 2026-12-31 18:45 csrf=99999999999999999999999999999999 token eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiI5OTk5OTk5OSJ9.DifferentSignatureValueHere1234567890';
+  assert.equal(normalizeTextForCache(textA), normalizeTextForCache(textB));
+
+  const keyA = normalizedCacheKey({ url: urlA, text: '予約日: 2026年12月1日', nonce: 'abcdef0123456789abcdef0123456789' });
+  const keyB = normalizedCacheKey({ nonce: '11111111111111111111111111111111', text: '予約日: 2027年1月15日', url: urlB });
+  assert.equal(keyA, keyB);
+});
+
+test('CachedDecisionEngine hits cache across volatile URLs/dates/tokens and misses when criteria change', async () => {
+  let innerCalls = 0;
+  const inner = {
+    async decide(req) {
+      innerCalls++;
+      const firstKey = Object.keys(req.questions.action.criteria)[0];
+      return { answers: { action: { choice: firstKey, confidence: 0.95 } }, model: 'test-model', usage: { input_tokens: 100, output_tokens: 10 } };
+    },
+  };
+  const cached = new CachedDecisionEngine(inner, { store: new MemoryDecisionCache() });
+  const baseReq = (port, uuid, date) => ({
+    state: {
+      task: 'Save booking',
+      page: { url: `http://localhost:${port}/bookings/${uuid}`, title: `Booking ${date}`, texts: [{ text: `CSRF: ${uuid}` }] },
+    },
+    questions: { action: { type: 'choice', instructions: 'pick', criteria: { a0: 'Save', a1: 'Cancel' } } },
+  });
+
+  const r1 = await cached.decide(baseReq(31001, '550e8400-e29b-41d4-a716-446655440000', '2026-12-01'));
+  const r2 = await cached.decide(baseReq(58999, '6ba7b810-9dad-11d1-80b4-00c04fd430c8', '2026-12-02'));
+  assert.equal(innerCalls, 1);
+  assert.equal(cached.stats.hits, 1);
+  assert.equal(cached.stats.misses, 1);
+  assert.equal(r1.answers.action.choice, 'a0');
+  assert.equal(r2.answers.action.choice, 'a0');
+  assert.equal(r2.usage.input_tokens, 0);
+
+  // If criteria changed so cached choice 'a0' is no longer valid, it must not return stale choice.
+  const changedReq = {
+    state: baseReq(58999, '6ba7b810-9dad-11d1-80b4-00c04fd430c8', '2026-12-02').state,
+    questions: { action: { type: 'choice', instructions: 'pick', criteria: { b0: 'Confirm', b1: 'Back' } } },
+  };
+  const r3 = await cached.decide(changedReq);
+  assert.equal(innerCalls, 2);
+  assert.equal(r3.answers.action.choice, 'b0');
+});
+
+async function startBookingServer(t, { uuid, csrf, today, submitLabel }) {
+  const server = createServer((req, res) => {
+    res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+    res.end(`<!doctype html>
+      <html><body>
+        <h1>Lesson ${uuid} (${today})</h1>
+        <form id="f">
+          <input type="hidden" name="csrf" value="${csrf}">
+          <label>Lesson date <input name="date" type="date" value="2026-01-01" required></label>
+          <label>Student name <input name="student" type="text" required></label>
+          <button type="submit">${submitLabel}</button>
+        </form>
+        <p id="out"></p>
+        <script>
+          document.getElementById('f').onsubmit = e => {
+            e.preventDefault();
+            const fd = new FormData(e.target);
+            document.getElementById('out').textContent = 'SAVED:' + fd.get('date') + ':' + fd.get('student');
+          };
+        </script>
+      </body></html>`);
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  const addr = server.address();
+  return `http://127.0.0.1:${addr.port}/lessons/${uuid}?csrf=${csrf}`;
+}
+
+test('semantic trajectory replays with zero LLM calls across dynamic ports/UUIDs/CSRF/dates and falls back on DOM drift', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'jev-traj-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const store = new JsonFileTrajectoryStore(join(dir, 'trajectories.json'));
+
+  let llmCalls = 0;
+  const decider = {
+    async decide(request, opts) {
+      llmCalls++;
+      const inner = engine((q, r, id) => {
+        if (id.startsWith('bind_')) {
+          const idx = Number(id.slice(5));
+          const names = ['Lesson date', 'Student name'];
+          return r.state.page.elements.find(e => e.name === names[idx])?.id ?? '__none__';
+        }
+        if (id.startsWith('effect_')) return r.state.actions?.[id.slice(7)]?.kind === 'click' ? 'commit' : 'advance';
+        if (id === 'action') return c => c?.kind === 'click';
+        return '__none__';
+      });
+      return inner.decide(request, opts);
+    },
+  };
+
+  // Run 1: cold run on server 1 -> uses LLM, records semantic trajectory
+  const url1 = await startBookingServer(t, {
+    uuid: '550e8400-e29b-41d4-a716-446655440000',
+    csrf: 'csrf_token_aaaaaaaaaaaaaaaaaaaaaa',
+    today: '2026-12-01',
+    submitLabel: 'Save booking',
+  });
+  const page = await browser.newPage();
+  const core = new JevBrowser({ page, engine: decider });
+  t.after(async () => { await core.close(); await page.close(); });
+
+  await page.goto(url1);
+  const run1 = await core.run('Fill the lesson date and student name, then submit.', {
+    values: { date: '2026-12-10', student: 'Alice' },
+    trajectory: store,
+    until: async p => (await p.locator('#out').textContent()) === 'SAVED:2026-12-10:Alice',
+    settleTimeoutMs: 500,
+    timeoutMs: 8000,
+  });
+  assert.equal(run1.status, 'complete');
+  assert.equal(run1.replay?.hit, false);
+  assert.ok(llmCalls > 0);
+
+  // Run 2: different ephemeral port, UUID, CSRF, date, and new values -> ZERO LLM calls!
+  const callsAfterRun1 = llmCalls;
+  const url2 = await startBookingServer(t, {
+    uuid: '6ba7b810-9dad-11d1-80b4-00c04fd430c8',
+    csrf: 'csrf_token_bbbbbbbbbbbbbbbbbbbbbb',
+    today: '2026-12-05',
+    submitLabel: 'Save booking',
+  });
+  await page.goto(url2);
+  const run2 = await core.run('Fill the lesson date and student name, then submit.', {
+    values: { date: '2026/12/20', student: 'Bob' },
+    trajectory: store,
+    until: async p => (await p.locator('#out').textContent()) === 'SAVED:2026-12-20:Bob',
+    settleTimeoutMs: 500,
+    timeoutMs: 8000,
+  });
+  assert.equal(run2.status, 'complete');
+  assert.equal(run2.replay?.hit, true);
+  assert.equal(run2.usage.requests, 0);
+  assert.equal(llmCalls, callsAfterRun1, 'Run 2 must invoke zero LLM calls');
+
+  // Run 3: DOM drift (submit button renamed) -> replays unchanged fields, falls back to LLM only for changed step, updates trajectory
+  const url3 = await startBookingServer(t, {
+    uuid: '7ba7b810-9dad-11d1-80b4-00c04fd430c9',
+    csrf: 'csrf_token_cccccccccccccccccccccc',
+    today: '2026-12-09',
+    submitLabel: 'Confirm reservation',
+  });
+  await page.goto(url3);
+  const run3 = await core.run('Fill the lesson date and student name, then submit.', {
+    values: { date: '2026-12-25', student: 'Carol' },
+    trajectory: store,
+    until: async p => (await p.locator('#out').textContent()) === 'SAVED:2026-12-25:Carol',
+    settleTimeoutMs: 500,
+    timeoutMs: 8000,
+  });
+  assert.equal(run3.status, 'complete');
+  assert.equal(run3.replay?.hit, false);
+  assert.ok(run3.replay.replayedSteps >= 2, 'Unchanged fields should be replayed before fallback');
+  assert.ok(run3.replay.fallbackSteps >= 1, 'Renamed submit button should recover via LLM fallback');
+  assert.ok(llmCalls > callsAfterRun1);
+
+  // Run 4: updated trajectory now replays the renamed button with ZERO LLM calls again!
+  const callsAfterRun3 = llmCalls;
+  await page.goto(url3);
+  const run4 = await core.run('Fill the lesson date and student name, then submit.', {
+    values: { date: '2026-12-28', student: 'Dave' },
+    trajectory: store,
+    until: async p => (await p.locator('#out').textContent()) === 'SAVED:2026-12-28:Dave',
+    settleTimeoutMs: 500,
+    timeoutMs: 8000,
+  });
+  assert.equal(run4.status, 'complete');
+  assert.equal(run4.replay?.hit, true);
+  assert.equal(llmCalls, callsAfterRun3, 'Run 4 should replay updated trajectory with zero LLM calls');
+});
+
+test('SqliteDecisionCache and SqliteTrajectoryStore persist ACID records concurrently in WAL mode', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'jev-sqlite-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const cachePath = join(dir, 'cache.sqlite');
+  const trajPath = join(dir, 'trajectories.db');
+
+  const cacheA = new SqliteDecisionCache(cachePath);
+  const cacheB = new SqliteDecisionCache(cachePath);
+  const trajA = new SqliteTrajectoryStore(trajPath);
+  const trajB = new SqliteTrajectoryStore(trajPath);
+  t.after(async () => {
+    await Promise.all([cacheA.close(), cacheB.close(), trajA.close(), trajB.close()]);
+  });
+
+  await Promise.all([
+    cacheA.set('k1', { answers: { a: { choice: 'x', confidence: 0.9 } }, model: 'm1' }),
+    cacheB.set('k2', { answers: { a: { choice: 'y', confidence: 0.8 } }, model: 'm2' }),
+    trajA.set('t1', { version: 1, key: 't1', instruction: 'i1', startRoute: 'http://localhost:<port>/a', steps: [], recordedAt: '2026-12-01T00:00:00Z' }),
+    trajB.set('t2', { version: 1, key: 't2', instruction: 'i2', startRoute: 'http://localhost:<port>/b', steps: [], recordedAt: '2026-12-01T00:00:00Z' }),
+  ]);
+
+  assert.equal((await cacheA.get('k2'))?.answers.a.choice, 'y');
+  assert.equal((await cacheB.get('k1'))?.answers.a.choice, 'x');
+  assert.equal((await trajA.get('t2'))?.instruction, 'i2');
+  assert.equal((await trajB.get('t1'))?.instruction, 'i1');
+  assert.equal(await cacheA.count(), 2);
+  assert.equal(await trajA.count(), 2);
+  // Prune with 1h maxAge deletes nothing; prune with 0ms deletes entries created earlier
+  assert.equal(await cacheA.prune(3_600_000), 0);
+  await new Promise(r => setTimeout(r, 15));
+  assert.equal(await cacheA.prune(1), 2);
+  assert.equal(await cacheA.count(), 0);
+
+  // JevBrowser auto-selects SQLite stores when trajectoryFile ends with .sqlite
+  const url = await startBookingServer(t, {
+    uuid: '11111111-2222-3333-4444-555555555555',
+    csrf: 'csrf_token_sqlite_1111111111111111',
+    today: '2026-12-01',
+    submitLabel: 'Save booking',
+  });
+  let calls = 0;
+  const decider = {
+    async decide(request, opts) {
+      calls++;
+      return engine((q, r, id) => {
+        if (id.startsWith('bind_')) {
+          const names = ['Lesson date', 'Student name'];
+          return r.state.page.elements.find(e => e.name === names[Number(id.slice(5))])?.id ?? '__none__';
+        }
+        if (id.startsWith('effect_')) return r.state.actions?.[id.slice(7)]?.kind === 'click' ? 'commit' : 'advance';
+        if (id === 'action') return c => c?.kind === 'click';
+        return '__none__';
+      }).decide(request, opts);
+    },
+  };
+  const page = await browser.newPage();
+  const core = new JevBrowser({ page, engine: decider, trajectoryFile: join(dir, 'auto.sqlite') });
+  t.after(async () => { await core.close(); await page.close(); });
+
+  await page.goto(url);
+  const r1 = await core.run('Fill the lesson date and student name, then submit.', {
+    values: { date: '2026-12-11', student: 'Eve' },
+    until: async p => (await p.locator('#out').textContent()) === 'SAVED:2026-12-11:Eve',
+    settleTimeoutMs: 500,
+    timeoutMs: 8000,
+  });
+  assert.equal(r1.status, 'complete');
+  assert.equal(typeof r1.timings?.totalMs, 'number');
+  assert.equal(typeof r1.timings?.observationMs, 'number');
+  const callsAfter1 = calls;
+  await page.goto(url);
+  const r2 = await core.run('Fill the lesson date and student name, then submit.', {
+    values: { date: '2026-12-12', student: 'Frank' },
+    until: async p => (await p.locator('#out').textContent()) === 'SAVED:2026-12-12:Frank',
+    settleTimeoutMs: 500,
+    timeoutMs: 8000,
+  });
+  assert.equal(r2.status, 'complete');
+  assert.equal(r2.replay?.hit, true);
+  assert.equal(typeof r2.timings?.replayMs, 'number');
+  assert.equal(calls, callsAfter1);
+});

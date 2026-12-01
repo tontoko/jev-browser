@@ -3,6 +3,9 @@ import type { NativeCommand } from './native-schemas.js';
 import type { DecisionEngine, DecisionResult, JevOptions } from './decision.js';
 import type { ImageUnderstanding, ImageUnderstandingOptions } from './image-understanding.js';
 import type { ScreenJudge, ScreenJudgeOptions } from './screen-judge.js';
+import type { CacheNormalizeOptions } from './cache-key.js';
+import type { TrajectoryStore } from './trajectory.js';
+import type { Captured } from './observation.js';
 
 export interface ElementInfo {
   id: string;
@@ -121,8 +124,21 @@ export interface RunOptions extends OperationOptions {
   /** Read-only provider retries per logical decision, 0..2. Browser effects are never replayed. */
   decisionRetries?: number;
   settleTimeoutMs?: number;
+  /** Stop early after this many consecutive identical actions that produce no visible DOM change (default 3). */
+  maxNoProgressSteps?: number;
   /** Must be a read-only, deterministic check. True is the only verified completion. */
   until?: (page: Page, operation: OperationContext) => Promise<boolean> | boolean;
+  /** Optional semantic trajectory store for zero-LLM replay with automatic LLM recovery on DOM drift. */
+  trajectory?: TrajectoryStore | { store: TrajectoryStore; normalize?: CacheNormalizeOptions; record?: boolean };
+}
+export interface RunReplayInfo { hit: boolean; replayedSteps: number; fallbackSteps: number; key: string }
+export interface RunTimings { totalMs: number; observationMs: number; providerMs: number; actionMs: number; waitMs: number; replayMs?: number }
+export interface RunHostLike {
+  page(): Page;
+  capture(): Promise<Captured>;
+  operation(): OperationContext;
+  perform(plan: ActionPlan, captured: Captured, values: Record<string, string>, started: () => void): Promise<ActResult>;
+  assert(condition: RunAssertion): Promise<void>;
 }
 export interface ResumeOptions extends OperationOptions { values?: Record<string, RunValue> }
 export interface SelectionResolution { source: 'semantic'; model?: string; models?: string[]; confidence: number; threshold: number; options: { index: number; label: string; value: string }[] }
@@ -131,7 +147,7 @@ export interface RunInput { path: string; applied: boolean; readback: boolean; t
 export interface RunEffect { id: string; kind: 'input' | 'advance' | 'commit'; status: 'attempted' | 'observed' | 'unknown'; input?: string }
 export interface RunVerification { source: 'caller' | 'inferred'; basis: 'ui-readback' | 'assertion' | 'condition'; recordId?: string; readback: string[]; unobserved: string[]; semanticInputs?: string[] }
 export interface GoalCheckpoint { id: string; effectId: string; verification: RunVerification; inputPaths: string[]; resultRecordId?: string }
-export type RunReason = 'verified' | 'ui-readback' | 'model-complete' | 'no-match' | 'step-limit' | 'dialog' | 'ambiguous' | 'missing-input' | 'unresolved-input' | 'permission-required' | 'validation' | 'value-mismatch' | 'effect-unknown' | 'error' | 'observation-limit' | 'condition-unmet';
+export type RunReason = 'verified' | 'ui-readback' | 'model-complete' | 'no-match' | 'step-limit' | 'dialog' | 'ambiguous' | 'missing-input' | 'unresolved-input' | 'permission-required' | 'validation' | 'value-mismatch' | 'effect-unknown' | 'error' | 'observation-limit' | 'condition-unmet' | 'no-progress';
 export interface GoalContinuation { id: string; reason: RunReason; pendingEffect?: 'commit' }
 export interface RunResult {
   blockers?: RunBlocker[];
@@ -142,6 +158,8 @@ export interface RunResult {
   checkpoints?: GoalCheckpoint[];
   continuation?: GoalContinuation;
   usage?: { requests: number; questions: number; serialDecisionDepth: number; inputTokens: number; outputTokens: number; providerMs: number };
+  replay?: RunReplayInfo;
+  timings?: RunTimings;
   status: 'complete' | 'unverified' | 'stopped';
   reason: RunReason;
   steps: ActResult[];
@@ -162,6 +180,10 @@ export interface BrowserOptions extends JevOptions {
   screenFollowPopups?: boolean;
   allowCommand?: (command: BrowserCommand, operation: OperationContext) => boolean | Promise<boolean>;
   engine?: DecisionEngine;
+  /** Optional JSON file path for normalized-key decision caching (also configurable via JEV_DECISION_CACHE_FILE). */
+  decisionCacheFile?: string;
+  /** Optional JSON file path for semantic trajectory replay across run() calls (also configurable via JEV_TRAJECTORY_FILE). */
+  trajectoryFile?: string;
   /**
    * Opt-in image understanding for `screenDecide` (CLI/MCP `screen_decide`): an OpenAI-compatible Chat Completions
    * endpoint, or your own adapter. Screenshots go only to this endpoint and only when `screenDecide` is called.

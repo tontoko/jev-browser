@@ -11,7 +11,7 @@ const definitions = {
   'allow-evaluate': { type: 'boolean' }, caps: { type: 'string', multiple: true }, 'screen-only': { type: 'boolean' }, 'screen-follow-popups': { type: 'boolean' }, session: { type: 'string', short: 's' },
   url: { type: 'string' }, scope: { type: 'string' }, frame: { type: 'string' }, args: { type: 'string' },
   values: { type: 'string' }, fields: { type: 'string' }, schema: { type: 'string' }, 'records-scope': { type: 'string' },
-  'plan-id': { type: 'string' }, 'max-steps': { type: 'string' }, 'timeout-ms': { type: 'string' }, model: { type: 'string' },
+  'plan-id': { type: 'string' }, 'max-steps': { type: 'string' }, 'timeout-ms': { type: 'string' }, model: { type: 'string' }, provider: { type: 'string' }, 'base-url': { type: 'string' }, 'trajectory-file': { type: 'string' }, 'decision-cache-file': { type: 'string' },
   'max-elements': { type: 'string' }, 'max-texts': { type: 'string' }, 'max-candidates': { type: 'string' }, exclude: { type: 'string', multiple: true },
   browser: { type: 'string' }, 'cdp-endpoint': { type: 'string' }, 'ws-endpoint': { type: 'string' },
   'user-data-dir': { type: 'string' }, 'storage-state': { type: 'string' }, 'output-dir': { type: 'string' },
@@ -73,6 +73,7 @@ export function parseCLI(argv = process.argv.slice(2)) {
   const file = values['options-file'] === undefined ? {} : readOptionsFile(values['options-file']);
   const browserName = values.browser ?? file.browser ?? process.env.JEV_BROWSER ?? 'chromium';
   if (!['chromium', 'firefox', 'webkit'].includes(browserName)) throw new BrowserError('INVALID_ARGUMENT', 'Browser must be chromium, firefox or webkit.');
+  if (values.provider !== undefined && !['jev', 'openai'].includes(values.provider)) throw new BrowserError('INVALID_ARGUMENT', '--provider must be jev or openai.');
   const contextOptions = { ...file.contextOptions, ...contextFlags(values) };
   // --allow-evaluate is the older spelling of --caps evaluate.
   const capabilities = parseCapabilities(values.caps, values['allow-evaluate']);
@@ -83,7 +84,7 @@ export function parseCLI(argv = process.argv.slice(2)) {
   if (values['screen-follow-popups'] && !values['screen-only']) throw new BrowserError('INVALID_ARGUMENT', '--screen-follow-popups requires --screen-only.');
   const options: BrowserLaunchOptions = {
     ...file, browser: browserName as BrowserLaunchOptions['browser'], headless: values.headed ? false : file.headless ?? true,
-    timeoutMs: positive(values['timeout-ms'], '--timeout-ms'), model: values.model,
+    timeoutMs: positive(values['timeout-ms'], '--timeout-ms'), model: values.model, ...(values.provider ? { provider: values.provider as 'jev' | 'openai' } : {}), ...(values['base-url'] ? { baseURL: values['base-url'] } : {}), ...(values['trajectory-file'] ? { trajectoryFile: values['trajectory-file'] } : {}), ...(values['decision-cache-file'] ? { decisionCacheFile: values['decision-cache-file'] } : {}),
     maxElements: positive(values['max-elements'], '--max-elements'), maxTexts: positive(values['max-texts'], '--max-texts'), maxCandidates: positive(values['max-candidates'], '--max-candidates'),
     cdpEndpoint: values['cdp-endpoint'] ?? file.cdpEndpoint, wsEndpoint: values['ws-endpoint'] ?? file.wsEndpoint, cdpHeaders: file.cdpHeaders, userDataDir: values['user-data-dir'] ?? file.userDataDir,
     storageState: values['storage-state'] ?? file.storageState, outputDir: values['output-dir'],

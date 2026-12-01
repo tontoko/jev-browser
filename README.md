@@ -299,3 +299,26 @@ Default tests use real browsers, deterministic injected choices, and local HTTP 
 ## Supplied values with different option wording
 
 For native selects, `run(..., {values:{country:"Japan"}, semanticInputs:{"/country":0.8}})` permits Jev to map that value to an observed option such as `日本` / `JP`. The JSON Pointer is both an explicit disclosure grant and a confidence policy. Ordinary named values remain local; there is no synonym dictionary. Unresolved supplied values return `unresolved-input` with grounded blockers rather than pretending the caller supplied nothing. See [progress and input resolution](docs/observed-input-resolution.md).
+
+## OpenAI-Compatible Providers, Trajectory Replay & Normalized Cache
+
+### Provider-Agnostic OpenAI-Compatible Engine (DeepSeek / GLM / OpenRouter / Local)
+
+`@typesafe-ai/sdk` is an optional dependency. Set `provider: 'openai'` (or `JEV_PROVIDER=openai` / `--provider openai`) to run against any OpenAI-compatible Chat Completions endpoint without `JEV_API_KEY`:
+
+```sh
+export JEV_PROVIDER=openai
+export JEV_OPENAI_BASE_URL=https://api.deepseek.com/v1
+export JEV_OPENAI_API_KEY=...
+export JEV_OPENAI_MODEL=deepseek-chat
+```
+
+`OpenAIDecisionEngine` automatically collapses fanned-out `effect_*` questions into a single `action_effect` question and strips duplicate `state.actions` on the wire, supports `extraBody` (e.g. `{ thinking: { type: 'disabled' } }`), and falls back cleanly if an endpoint rejects `response_format` with HTTP 400.
+
+### Semantic Trajectory Replay & Normalized Decision Cache (SQLite WAL / JSON)
+
+Pass `trajectoryFile` / `decisionCacheFile` (or CLI `--trajectory-file` / `--decision-cache-file`, env `JEV_TRAJECTORY_FILE` / `JEV_DECISION_CACHE_FILE`) to record semantic locator trajectories (role/name/fieldName/route, never private literal values) and replay them with **zero LLM calls**, automatically falling back to the LLM from the first diverged step on DOM drift.
+
+* Paths ending in `.sqlite`, `.sqlite3`, or `.db` automatically use Node.js built-in `node:sqlite` in WAL mode (`SqliteTrajectoryStore` / `SqliteDecisionCache`) with `count()` and `prune(maxAgeMs)` for parallel Playwright CI workers; `.json` paths use atomic temp-file + rename writes.
+* Dynamic localhost ports, UUIDs/ULIDs, CSRF/JWT/hex tokens, and dates/times are normalized automatically before hashing cache and trajectory keys.
+* Pre-filled `<input type="date">`, `<input type="time">`, and `<input type="datetime-local">` controls are normalized, cleared, and overwritten reliably; unchanged-DOM action loops inject a `stuckAction` recovery hint and stop early with `reason: 'no-progress'` at `maxNoProgressSteps` (default 3). `RunResult.timings` reports `totalMs`, `observationMs`, `providerMs`, `actionMs`, `waitMs`, and `replayMs`.

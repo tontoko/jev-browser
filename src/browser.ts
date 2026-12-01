@@ -1,10 +1,14 @@
+import { CachedDecisionEngine, JsonFileDecisionCache } from './cache-key.js';
+import { SqliteDecisionCache, SqliteTrajectoryStore, isSqlitePath } from './sqlite-store.js';
+import { JsonFileTrajectoryStore, attemptTrajectoryReplay, buildReplayedRunResult, extractTrajectory, trajectoryKeyFor, type TrajectoryStore } from './trajectory.js';
 import { runGoal, type PendingCommitState, type RunSeed, type ResolvedInput } from './runner.js';
 import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import type { Page, ElementHandle } from 'playwright-core';
 import { z } from 'zod';
 import type { EntryType } from '@typesafe-ai/sdk';
-import { DECISION_REQUEST_BYTES, JevDecisionEngine, decisionRequestBytes, type DecisionEngine, type DecisionRequest } from './decision.js';
+import { DECISION_REQUEST_BYTES, decisionRequestBytes, type DecisionEngine, type DecisionRequest } from './decision.js';
+import { createDecisionEngine } from './openai-decision.js';
 import { assertPlaywrightCore } from './playwright-core-version.js';
 import { BrowserError, browserError, diagnostic, launchError, obscuredTarget } from './errors.js';
 import { capture, publicURL, verifyTarget, verifyCapturedTarget, currentSemanticEvidence, readLocatorEvidence, semanticWithinScope, captureComboboxChoice, captureRegions, verifyOwnedOption, assertScope, validateScopeSyntax, type Captured, type Scope } from './observation.js';
@@ -17,7 +21,7 @@ import { judgeFromScreen, screenJudge, validateJudgeRequest, type ScreenJudge, t
 import { decideFromScreen, imageUnderstanding, validateVisualRequest, type ImageUnderstanding, type ScreenDecideRequest, type VisualDecisionResult } from './image-understanding.js';
 import { compareSemanticWork, elementEvidence, locateSemanticTargets, semanticThreshold } from './semantic.js';
 import { parseNative, nativeSchemas, nativeReadOnly, type NativeCommand } from './native-schemas.js';
-import type { ActionPlan, ActOptions, ActResult, BrowserOptions, BrowserLaunchOptions, ExtractResult, ExtractOptions, GoalCheckpoint, OperationOptions, ResumeOptions, RunOptions, RunResult, RunValue, Snapshot, SemanticEvidence, SemanticLocateOptions, SemanticTarget, SemanticActual, SemanticCompareOptions, SemanticComparisonRequest, SemanticComparisonResult } from './types.js';
+import type { ActionPlan, ActOptions, ActResult, BrowserOptions, BrowserLaunchOptions, ExtractResult, ExtractOptions, GoalCheckpoint, OperationOptions, ResumeOptions, RunAssertion, RunOptions, RunResult, RunValue, Snapshot, SemanticEvidence, SemanticLocateOptions, SemanticTarget, SemanticActual, SemanticCompareOptions, SemanticComparisonRequest, SemanticComparisonResult } from './types.js';
 
 interface Operation { signal: AbortSignal; budget: AbortSignal; deadline: number; timeoutMs: number; effect?: boolean }
 const pageLeases = new WeakMap<Page, JevBrowser>();
@@ -119,7 +123,14 @@ export class JevBrowser {
     // Validated now, so a bad image endpoint fails at launch rather than at the first screenDecide.
     if (vision !== undefined) this.#vision = imageUnderstanding(vision);
     if (judge !== undefined) this.#judge = screenJudge(judge);
-    this.engineInstance = options.engine;
+    const cacheFile = options.decisionCacheFile?.trim() || process.env.JEV_DECISION_CACHE_FILE?.trim();
+    if (options.engine && cacheFile && !(options.engine instanceof CachedDecisionEngine)) {
+      const store = isSqlitePath(cacheFile) ? new SqliteDecisionCache(cacheFile) : new JsonFileDecisionCache(cacheFile);
+      if ('close' in store) this.ownedStores.push(store);
+      this.engineInstance = new CachedDecisionEngine(options.engine, { store });
+    } else {
+      this.engineInstance = options.engine;
+    }
     if (options.screenFollowPopups && !options.screenOnly) throw new BrowserError('CONFIG', 'screenFollowPopups requires screenOnly; without it, the tabs tool selects new tabs.');
     this.timeoutMs = positiveInteger(options.timeoutMs ?? 30_000, 'timeoutMs');
     this.limits = {
@@ -290,8 +301,21 @@ export class JevBrowser {
         });
     } finally { await this.invalidatePlan(); }
   }
+  private defaultTrajectoryStore?: TrajectoryStore;
+  private ownedStores: { close(): Promise<void> }[] = [];
   private engine(): DecisionEngine {
-    return this.engineInstance ??= new JevDecisionEngine({ ...this.options, apiKey: this.#apiKey });
+    if (!this.engineInstance) {
+      const base = createDecisionEngine({ ...this.options, apiKey: this.#apiKey });
+      const cacheFile = this.options.decisionCacheFile?.trim() || process.env.JEV_DECISION_CACHE_FILE?.trim();
+      if (cacheFile) {
+        const store = isSqlitePath(cacheFile) ? new SqliteDecisionCache(cacheFile) : new JsonFileDecisionCache(cacheFile);
+        if ('close' in store) this.ownedStores.push(store);
+        this.engineInstance = new CachedDecisionEngine(base, { store });
+      } else {
+        this.engineInstance = base;
+      }
+    }
+    return this.engineInstance;
   }
   private async exclusive<T>(options: OperationOptions, fn: (operation: Operation) => Promise<T>, command?: string): Promise<T> {
     if (this.closed) throw new BrowserError('CLOSED', 'This browser session is closed.');
@@ -579,29 +603,78 @@ export class JevBrowser {
     const verifiedActionKeys=new Set(seed.verifiedActionKeys??[]);
     let carriedInputs:string[]=[];
     let resolutions=structuredClone(seed.resolutions??[]);
-    let result:RunResult, failure:BrowserError|undefined;
-    try {result=await runGoal({
+    const startURL=this.page.url();
+    const defaultTrajFile = this.options.trajectoryFile?.trim() || process.env.JEV_TRAJECTORY_FILE?.trim();
+    let defaultTraj: TrajectoryStore | undefined;
+    if (!options.trajectory && defaultTrajFile) {
+      if (!this.defaultTrajectoryStore) {
+        const store = isSqlitePath(defaultTrajFile) ? new SqliteTrajectoryStore(defaultTrajFile) : new JsonFileTrajectoryStore(defaultTrajFile);
+        if ('close' in store) this.ownedStores.push(store);
+        this.defaultTrajectoryStore = store;
+      }
+      defaultTraj = this.defaultTrajectoryStore;
+    }
+    const trajOpt = options.trajectory ?? defaultTraj;
+    const trajCfg = trajOpt ? ('store' in trajOpt ? trajOpt : { store: trajOpt }) : undefined;
+    const trajStore=trajCfg?.store;
+    const trajNormalize=trajCfg?.normalize;
+    const trajRecord=trajCfg?.record!==false;
+    const trajKey=trajStore&&!seed.pendingUnknown&&!seed.checkpoints?.length?trajectoryKeyFor(instruction,startURL,options,trajNormalize):undefined;
+    const hostBase={
       page: () => this.page, capture: () => capture(this.page,{...observation,scope:options.scope,signal:operation.signal,deadline:operation.deadline}),
-      regions: () => captureRegions(this.page),
-      captureRegion: ref => capture(this.page,{...observation,selection:{frame:ref.frame,roots:[ref.handle]},signal:operation.signal}),
-      captureChoice: (ref,value,anchor) => captureComboboxChoice(this.page,ref,value,view,{signal:operation.signal,timeoutMs:Math.min(this.remaining(operation),options.settleTimeoutMs??2000)},anchor),
-      engine: () => this.engine(), operation: () => ({signal:operation.signal,timeoutMs:this.remaining(operation)}),
-      perform: (plan,observed,values,started) => this.executeCaptured(plan,observed,values,operation,started),
-      assert: async condition => {
+      operation: () => ({signal:operation.signal,timeoutMs:this.remaining(operation)}),
+      perform: (plan: ActionPlan, observed: Captured, values: Record<string,string>, started: () => void) => this.executeCaptured(plan,observed,values,operation,started),
+      assert: async (condition: RunAssertion) => {
         const command=parseNative({...condition,command:'assert'});
         if(this.options.allowCommand && await this.options.allowCommand(command,{signal:operation.signal,timeoutMs:this.remaining(operation)})!==true)
           throw new BrowserError('ACTION_DENIED','The caller policy denied the assertion.');
         await this.nativeBrowser.execute(command,{signal:operation.signal,timeoutMs:this.remaining(operation)});
       },
-      rememberPendingCommit: state => { pendingUnknown=state; },
-      rememberCarriedInputs: paths => { carriedInputs=paths; },
-      rememberResolutions: resolved => { resolutions=resolved; },
-      rememberCheckpointAction: key => { verifiedActionKeys.add(key);pendingUnknown=undefined; },
-      candidateLimit:view.maxCandidates,
-    },instruction,options,seed);
-    }catch(error){
-      if(!(error instanceof BrowserError)||!error.partial)throw error;
-      result=error.partial;failure=error;
+    };
+    let replayedSteps: ActResult[] = [];
+    let replayedAppliedInputs: string[] = [];
+    let result:RunResult | undefined, failure:BrowserError|undefined;
+    if (trajStore && trajKey) {
+      const saved = await trajStore.get(trajKey);
+      if (saved && saved.steps.length) {
+        const replayStart = performance.now();
+        const attempt = await attemptTrajectoryReplay(hostBase, saved, instruction, options, trajNormalize);
+        const replayMs = performance.now() - replayStart;
+        replayedSteps = attempt.steps;
+        replayedAppliedInputs = attempt.appliedInputPaths;
+        if (attempt.completed) {
+          result = buildReplayedRunResult(trajKey, attempt.steps, options, replayMs);
+        }
+      }
+    }
+    if (!result) {
+      const effectiveSeed: RunSeed = replayedAppliedInputs.length
+        ? { ...seed, carriedInputs: [...new Set([...(seed.carriedInputs ?? []), ...replayedAppliedInputs])] }
+        : seed;
+      try {result=await runGoal({
+        ...hostBase,
+        regions: () => captureRegions(this.page),
+        captureRegion: ref => capture(this.page,{...observation,selection:{frame:ref.frame,roots:[ref.handle]},signal:operation.signal}),
+        captureChoice: (ref,value,anchor) => captureComboboxChoice(this.page,ref,value,view,{signal:operation.signal,timeoutMs:Math.min(this.remaining(operation),options.settleTimeoutMs??2000)},anchor),
+        engine: () => this.engine(),
+        rememberPendingCommit: state => { pendingUnknown=state; },
+        rememberCarriedInputs: paths => { carriedInputs=paths; },
+        rememberResolutions: resolved => { resolutions=resolved; },
+        rememberCheckpointAction: key => { verifiedActionKeys.add(key);pendingUnknown=undefined; },
+        candidateLimit:view.maxCandidates,
+      },instruction,options,effectiveSeed);
+      }catch(error){
+        if(!(error instanceof BrowserError)||!error.partial)throw error;
+        result=error.partial;failure=error;
+      }
+      if (trajStore && trajKey) {
+        const fallbackSteps = result.steps.length;
+        if (replayedSteps.length) result = { ...result, steps: [...replayedSteps, ...result.steps] };
+        result = { ...result, replay: { hit: false, replayedSteps: replayedSteps.length, fallbackSteps, key: trajKey } };
+        if (!failure && result.status === 'complete' && trajRecord && result.steps.length) {
+          await trajStore.set(trajKey, extractTrajectory(trajKey, instruction, startURL, result.steps, trajNormalize));
+        }
+      }
     }
     // Uncommitted wizard values are reusable only while the paused browser view
     // remains unchanged. They are never promoted to saved checkpoint evidence.
@@ -791,6 +864,7 @@ export class JevBrowser {
     return {status:'executed',plan:structuredClone(plan),url:publicURL(this.page.url())};
   }
   async close(): Promise<void> {
+    await Promise.allSettled(this.ownedStores.splice(0).map(s => s.close()));
     return this.closePromise ??= (async () => {
       this.closed = true;
       this.lifetime.abort();

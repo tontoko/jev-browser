@@ -1,0 +1,354 @@
+import { randomUUID } from 'node:crypto';
+import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { dirname } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
+import { inputBindings } from './actions.js';
+import { flattenInputs, inputAction } from './bindings.js';
+import { normalizeTextForCache, normalizeURLForCache, normalizedCacheKey, type CacheNormalizeOptions } from './cache-key.js';
+import type { Captured } from './observation.js';
+import type { ActionKind, ActionPlan, ActResult, ElementInfo, GroundedAction, RunHostLike, RunOptions, RunResult, Snapshot } from './types.js';
+
+export interface SemanticLocatorSpec {
+  frame: number;
+  role: string;
+  name: string;
+  tag: string;
+  inputType?: string;
+  fieldName?: string;
+  formName?: string;
+  /** Normalized surrounding context (dynamic dates/UUIDs/tokens stripped). */
+  context?: string;
+}
+
+export interface TrajectoryStep {
+  route: string;
+  kind: ActionKind;
+  locator?: SemanticLocatorSpec;
+  /** Input path from options.values (e.g. '/customer/email') or quoted_N key. Never stores private literals. */
+  valueKey?: string;
+  option?: { label: string; value: string };
+  options?: { label: string; value: string }[];
+  key?: 'Enter';
+  direction?: 'up' | 'down';
+}
+
+export interface TrajectoryRecord {
+  version: 1;
+  key: string;
+  instruction: string;
+  startRoute: string;
+  steps: TrajectoryStep[];
+  recordedAt: string;
+}
+
+export interface TrajectoryStore {
+  get(key: string): Promise<TrajectoryRecord | undefined> | TrajectoryRecord | undefined;
+  set(key: string, record: TrajectoryRecord): Promise<void> | void;
+  delete?(key: string): Promise<void> | void;
+}
+
+export class MemoryTrajectoryStore implements TrajectoryStore {
+  private readonly records = new Map<string, TrajectoryRecord>();
+  get(key: string): TrajectoryRecord | undefined {
+    const rec = this.records.get(key);
+    return rec ? structuredClone(rec) : undefined;
+  }
+  set(key: string, record: TrajectoryRecord): void {
+    this.records.set(key, structuredClone(record));
+  }
+  delete(key: string): void {
+    this.records.delete(key);
+  }
+  get size(): number { return this.records.size; }
+}
+
+export class JsonFileTrajectoryStore implements TrajectoryStore {
+  private records: Record<string, TrajectoryRecord>;
+  constructor(private readonly filePath: string) {
+    try { this.records = JSON.parse(readFileSync(filePath, 'utf8')) as Record<string, TrajectoryRecord>; }
+    catch { this.records = {}; }
+  }
+  get(key: string): TrajectoryRecord | undefined {
+    const rec = this.records[key];
+    return rec ? structuredClone(rec) : undefined;
+  }
+  private persist(): void {
+    mkdirSync(dirname(this.filePath), { recursive: true });
+    const tmp = `${this.filePath}.tmp.${process.pid}.${randomUUID()}`;
+    writeFileSync(tmp, JSON.stringify(this.records, null, 2), 'utf8');
+    renameSync(tmp, this.filePath);
+  }
+  set(key: string, record: TrajectoryRecord): void {
+    try { this.records = { ...(JSON.parse(readFileSync(this.filePath, 'utf8')) as Record<string, TrajectoryRecord>), ...this.records }; }
+    catch { /* fresh file */ }
+    this.records[key] = structuredClone(record);
+    this.persist();
+  }
+  delete(key: string): void {
+    delete this.records[key];
+    this.persist();
+  }
+}
+
+export function trajectoryKeyFor(
+  instruction: string,
+  startURL: string,
+  options: RunOptions,
+  normalizeOptions?: CacheNormalizeOptions,
+): string {
+  const inputPaths = options.values ? flattenInputs(options.values).map(i => i.path) : [];
+  return normalizedCacheKey(
+    {
+      instruction: normalizeTextForCache(instruction, normalizeOptions),
+      startRoute: normalizeURLForCache(startURL, normalizeOptions),
+      inputPaths,
+    },
+    normalizeOptions,
+  );
+}
+
+export function extractTrajectory(
+  key: string,
+  instruction: string,
+  startURL: string,
+  steps: ActResult[],
+  normalizeOptions?: CacheNormalizeOptions,
+): TrajectoryRecord {
+  const recorded: TrajectoryStep[] = [];
+  for (const step of steps) {
+    const action = step.plan.action;
+    const target = action.target;
+    recorded.push({
+      route: normalizeURLForCache(step.url, normalizeOptions),
+      kind: action.kind,
+      ...(target
+        ? {
+            locator: {
+              frame: target.frame,
+              role: target.role,
+              name: normalizeTextForCache(target.name, normalizeOptions),
+              tag: target.tag,
+              ...(target.inputType ? { inputType: target.inputType } : {}),
+              ...(target.fieldName ? { fieldName: target.fieldName } : {}),
+              ...(target.formName ? { formName: normalizeTextForCache(target.formName, normalizeOptions) } : {}),
+              ...(target.context ? { context: normalizeTextForCache(target.context, normalizeOptions) } : {}),
+            },
+          }
+        : {}),
+      ...(action.valueKey !== undefined ? { valueKey: action.valueKey } : {}),
+      ...(action.option ? { option: { label: action.option.label, value: action.option.value } } : {}),
+      ...(action.optionIndices?.length && target?.options ? { options: action.optionIndices.map(idx => target.options!.find(o => o.index === idx)).filter((o): o is NonNullable<typeof o> => Boolean(o)).map(o => ({ label: o.label, value: o.value })) } : {}),
+      ...(action.key ? { key: action.key } : {}),
+      ...(action.direction ? { direction: action.direction } : {}),
+    });
+  }
+  return {
+    version: 1,
+    key,
+    instruction,
+    startRoute: normalizeURLForCache(startURL, normalizeOptions),
+    steps: recorded,
+    recordedAt: new Date().toISOString(),
+  };
+}
+
+/**
+ * Resolves a semantic locator against the current live Snapshot without CSS selectors or LLM calls.
+ * Returns undefined if zero or multiple ambiguous elements match (triggering safe LLM fallback).
+ */
+export function matchSemanticElement(
+  snapshot: Snapshot,
+  spec: SemanticLocatorSpec,
+  normalizeOptions?: CacheNormalizeOptions,
+): ElementInfo | undefined {
+  const enabled = snapshot.elements.filter(el => !el.disabled && el.frame === spec.frame);
+  const norm = (s: string | undefined) => normalizeTextForCache(s ?? '', normalizeOptions);
+
+  const filters: ((el: ElementInfo) => boolean)[] = [
+    el => el.role === spec.role && norm(el.name) === spec.name && el.tag === spec.tag && (el.fieldName ?? '') === (spec.fieldName ?? '') && (el.inputType ?? '') === (spec.inputType ?? '') && norm(el.formName) === (spec.formName ?? ''),
+    el => el.role === spec.role && norm(el.name) === spec.name && el.tag === spec.tag && (el.fieldName ?? '') === (spec.fieldName ?? ''),
+    el => el.role === spec.role && norm(el.name) === spec.name && el.tag === spec.tag && norm(el.context) === (spec.context ?? ''),
+    el => el.role === spec.role && norm(el.name) === spec.name && el.tag === spec.tag,
+    el => Boolean(spec.fieldName) && el.tag === spec.tag && el.fieldName === spec.fieldName && (el.inputType ?? '') === (spec.inputType ?? ''),
+    el => Boolean(spec.name) && el.role === spec.role && norm(el.name) === spec.name,
+  ];
+
+  for (const predicate of filters) {
+    const matches = enabled.filter(predicate);
+    if (matches.length === 1) return matches[0];
+  }
+  return undefined;
+}
+
+function buildReplayAction(
+  step: TrajectoryStep,
+  target: ElementInfo | undefined,
+  inputsMap: Map<string, ReturnType<typeof flattenInputs>[number]>,
+  quotedValues: Record<string, string>,
+): { action: GroundedAction; values: Record<string, string> } | undefined {
+  if (step.kind === 'scroll') {
+    return { action: { kind: 'scroll', direction: step.direction ?? 'down' }, values: {} };
+  }
+  if (!target) return undefined;
+
+  if (step.valueKey !== undefined && inputsMap.has(step.valueKey)) {
+    const binding = inputsMap.get(step.valueKey)!;
+    const op = inputAction(binding, target);
+    if (!op) return undefined;
+    return {
+      action: op.action,
+      values: op.value !== undefined ? { [step.valueKey]: op.value } : {},
+    };
+  }
+
+  if (step.kind === 'fill') {
+    if (step.valueKey === undefined || !Object.hasOwn(quotedValues, step.valueKey)) return undefined;
+    return { action: { kind: 'fill', target, valueKey: step.valueKey }, values: { [step.valueKey]: quotedValues[step.valueKey]! } };
+  }
+  if (step.kind === 'select' || step.kind === 'deselect') {
+    if (!target.options) return undefined;
+    if (step.options?.length) {
+      const indices: number[] = [];
+      for (const wanted of step.options) {
+        const m = target.options.find(o => !o.disabled && (o.label === wanted.label || o.value === wanted.value));
+        if (!m) return undefined;
+        indices.push(m.index);
+      }
+      return { action: { kind: step.kind, target, optionIndices: indices }, values: {} };
+    }
+    if (!step.option) return undefined;
+    const match = target.options.find(o => !o.disabled && (o.label === step.option!.label || o.value === step.option!.value));
+    if (!match) return undefined;
+    return {
+      action: { kind: step.kind, target, option: { index: match.index, label: match.label, value: match.value } },
+      values: {},
+    };
+  }
+  if (step.kind === 'press') {
+    return { action: { kind: 'press', target, key: step.key ?? 'Enter' }, values: {} };
+  }
+  if (step.kind === 'click' || step.kind === 'hover' || step.kind === 'check' || step.kind === 'uncheck') {
+    return { action: { kind: step.kind, target }, values: {} };
+  }
+  return undefined;
+}
+
+export interface ReplayAttemptResult {
+  completed: boolean;
+  steps: ActResult[];
+  appliedInputPaths: string[];
+  failedStepIndex?: number;
+}
+
+/**
+ * Replays a recorded semantic trajectory with zero LLM calls.
+ * Stops cleanly at the first step whose semantic target cannot be uniquely resolved or executed,
+ * allowing the caller to fall back to the LLM runner from that exact live browser state.
+ */
+export async function attemptTrajectoryReplay(
+  host: RunHostLike,
+  record: TrajectoryRecord,
+  instruction: string,
+  options: RunOptions,
+  normalizeOptions?: CacheNormalizeOptions,
+): Promise<ReplayAttemptResult> {
+  const inputs = options.values ? flattenInputs(options.values) : [];
+  const inputsMap = new Map(inputs.map(input => [input.path, input]));
+  const quoted = inputs.length ? {} : inputBindings(instruction).values;
+  const settleMs = Math.max(500, Math.min(options.settleTimeoutMs ?? 2000, 10_000));
+  const replayedSteps: ActResult[] = [];
+  const appliedInputPaths = new Set<string>();
+  const captures = new Set<Captured>();
+
+  try {
+    for (let i = 0; i < record.steps.length; i++) {
+      host.operation().signal.throwIfAborted();
+      const step = record.steps[i]!;
+      let captured: Captured | undefined;
+      let target: ElementInfo | undefined;
+      const deadline = performance.now() + settleMs;
+
+      for (;;) {
+        host.operation().signal.throwIfAborted();
+        captured = await host.capture();
+        captures.add(captured);
+        if (!step.locator) break;
+        target = matchSemanticElement(captured.data, step.locator, normalizeOptions);
+        if (target) break;
+        if (performance.now() >= deadline) break;
+        await delay(Math.min(120, Math.max(10, deadline - performance.now())), undefined, { signal: host.operation().signal });
+      }
+
+      if (!captured) return { completed: false, steps: replayedSteps, appliedInputPaths: [...appliedInputPaths], failedStepIndex: i };
+      if (step.locator && !target) return { completed: false, steps: replayedSteps, appliedInputPaths: [...appliedInputPaths], failedStepIndex: i };
+
+      const built = buildReplayAction(step, target, inputsMap, quoted);
+      if (!built) return { completed: false, steps: replayedSteps, appliedInputPaths: [...appliedInputPaths], failedStepIndex: i };
+
+      const plan: ActionPlan = {
+        id: randomUUID(),
+        snapshotId: captured.data.id,
+        action: built.action,
+        confidence: 1,
+        decision: { model: 'trajectory-replay', usage: { input_tokens: 0, output_tokens: 0 }, elapsedMs: 0 },
+      };
+
+      try {
+        const result = await host.perform(plan, captured, built.values, () => undefined);
+        replayedSteps.push(result);
+        if (step.valueKey !== undefined && inputsMap.has(step.valueKey)) appliedInputPaths.add(step.valueKey);
+        if (result.status === 'dialog') {
+          return { completed: false, steps: replayedSteps, appliedInputPaths: [...appliedInputPaths], failedStepIndex: i };
+        }
+      } catch {
+        return { completed: false, steps: replayedSteps, appliedInputPaths: [...appliedInputPaths], failedStepIndex: i };
+      }
+    }
+
+    // Verify completion conditions if provided.
+    const verifyDeadline = performance.now() + settleMs;
+    if (options.until) {
+      for (;;) {
+        host.operation().signal.throwIfAborted();
+        const ok = await options.until(host.page(), host.operation());
+        if (ok === true) break;
+        if (performance.now() >= verifyDeadline) return { completed: false, steps: replayedSteps, appliedInputPaths: [...appliedInputPaths], failedStepIndex: record.steps.length };
+        await delay(Math.min(100, Math.max(10, verifyDeadline - performance.now())), undefined, { signal: host.operation().signal });
+      }
+    }
+    if (options.expect) {
+      const conditions = Array.isArray(options.expect) ? options.expect : [options.expect];
+      try {
+        for (const cond of conditions) await host.assert(cond);
+      } catch {
+        return { completed: false, steps: replayedSteps, appliedInputPaths: [...appliedInputPaths], failedStepIndex: record.steps.length };
+      }
+    }
+
+    return { completed: true, steps: replayedSteps, appliedInputPaths: [...appliedInputPaths] };
+  } finally {
+    await Promise.allSettled([...captures].map(c => c.dispose()));
+  }
+}
+
+export function buildReplayedRunResult(
+  key: string,
+  steps: ActResult[],
+  options: RunOptions,
+  replayMs = 0,
+): RunResult {
+  const inputs = options.values ? flattenInputs(options.values) : [];
+  return {
+    status: 'complete',
+    reason: options.until || options.expect ? 'verified' : 'ui-readback',
+    steps,
+    inputs: inputs.map(i => ({ path: i.path, applied: true, readback: false })),
+    effects: steps.map(s => ({ id: s.plan.id, kind: s.plan.action.kind === 'fill' ? 'input' : 'advance', status: 'observed' })),
+    usage: { requests: 0, questions: 0, serialDecisionDepth: 0, inputTokens: 0, outputTokens: 0, providerMs: 0 },
+    replay: { hit: true, replayedSteps: steps.length, fallbackSteps: 0, key },
+    timings: { totalMs: Math.round(replayMs), observationMs: 0, providerMs: 0, actionMs: Math.round(replayMs), waitMs: 0, replayMs: Math.round(replayMs) },
+    ...(options.until || options.expect
+      ? { verification: { source: 'caller', basis: options.until ? 'condition' : 'assertion', readback: [], unobserved: inputs.map(i => i.path) } }
+      : {}),
+  };
+}

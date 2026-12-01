@@ -56,7 +56,8 @@ Options:
   --allow-evaluate           Same as --caps evaluate: trusted page JS, never Node code
   --screen-only              Immutable session mode: screen pixels/physical inputs and close only
   --screen-follow-popups     With --screen-only: a new tab the page opens becomes the observed page
-  --model NAME  --idle-timeout-ms N  --help  --version
+  --model NAME  --provider jev|openai  --base-url URL  --idle-timeout-ms N  --help  --version
+  --trajectory-file FILE  --decision-cache-file FILE (.json or .sqlite/.db)
   --vision-base-url URL  --vision-model NAME
                              Opt-in screen_decide: an OpenAI-compatible Chat Completions
                              endpoint (https, or http to loopback) and image-capable model.

@@ -155,3 +155,40 @@ Jevは観測済みの候補から操作を選び、Playwrightが実行します�
 ## 入力値と選択肢の表記が異なる場合
 
 native selectでは、`run(..., {values:{country:"Japan"}, semanticInputs:{"/country":0.8}})`と指定すると、その値だけをJevへ渡して実際の選択肢（例：`日本` / `JP`）との意味対応を判断します。JSON Pointerでの明示許可が必要で、他の入力値は通常のローカル入力のままです。対応できない値は「未提供」と混同せず、`unresolved-input`と観測した対象を返します。正規化・辞書による意味の代用はしません。[仕様](docs/observed-input-resolution.md)。
+
+## OpenAI 互換モデル・軌道リプレイ・正規化キャッシュ
+
+### OpenAI 互換プロバイダ（DeepSeek / GLM / OpenRouter / ローカル等）
+
+`@typesafe-ai/sdk`（Clef）は任意依存（`optionalDependencies`）です。`provider: 'openai'`（または環境変数 `JEV_PROVIDER=openai` / CLI `--provider openai`）を指定すると、任意の OpenAI 互換 Chat Completions エンドポイントで `JEV_API_KEY` なしに動作します。
+
+```sh
+export JEV_PROVIDER=openai
+export JEV_OPENAI_BASE_URL=https://api.deepseek.com/v1
+export JEV_OPENAI_API_KEY=...
+export JEV_OPENAI_MODEL=deepseek-chat
+```
+
+`OpenAIDecisionEngine` は候補ごとの `effect_*` 質問を 1 問（`action_effect`）へ自動圧縮し、重複する `state.actions` も除去して入出力トークンを抑えます。`extraBody`（例: `{ thinking: { type: 'disabled' } }`）や `response_format` の HTTP 400 自動フォールバックにも対応します。
+
+### セマンティック軌道リプレイ & 正規化キャッシュ（SQLite WAL / JSON）
+
+```ts
+import { JevBrowser, SqliteTrajectoryStore, SqliteDecisionCache, CachedDecisionEngine, createDecisionEngine } from '@tontoko/jev-browser';
+
+const engine = new CachedDecisionEngine(
+  createDecisionEngine({ provider: 'openai', baseURL: 'https://api.deepseek.com/v1', apiKey: process.env.JEV_OPENAI_API_KEY, model: 'deepseek-chat' }),
+  { store: new SqliteDecisionCache('.jev-cache.sqlite') },
+);
+const browser = new JevBrowser({ page, engine, trajectoryFile: '.jev-trajectories.sqlite' });
+
+// 1回目: LLM で実行しセマンティック locator 軌道を記録
+// 2回目以降: 動的ポート・UUID・CSRF・日付が変わっても LLM 0 回で高速リプレイ（DOM 変化時のみ失敗ステップから自動 LLM フォールバック）
+const result = await browser.run('予約日時と生徒名を入力して保存する', {
+  values: { date: '2026/12/5', time: '9:05', student: 'Alice' },
+});
+console.log(result.replay, result.timings);
+```
+
+* CLI / MCP でも `--trajectory-file` / `--decision-cache-file`（環境変数 `JEV_TRAJECTORY_FILE` / `JEV_DECISION_CACHE_FILE`）を指定できます。拡張子が `.sqlite` / `.sqlite3` / `.db` の場合は Node.js 組み込み `node:sqlite`（WAL モード）を自動選択するため、並列 Playwright ワーカーでも安全に共有できます。
+* 初期値入り `<input type="date">` / `<input type="time">` / `<input type="datetime-local">` はフォーマット正規化と明示クリア＋ネイティブイベント発火で確実に上書きされ、DOM 変化のない同一操作ループは回復ヒント（`stuckAction`）注入後に `maxNoProgressSteps`（既定 3）で早期停止（`reason: 'no-progress'`）します。
