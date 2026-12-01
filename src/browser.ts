@@ -619,6 +619,9 @@ export class JevBrowser {
     const trajStore=trajCfg?.store;
     const trajNormalize=trajCfg?.normalize;
     const trajRecord=trajCfg?.record!==false;
+    const trajSelfHeal=trajCfg?.selfHeal!==false;
+    const trajRepairEngine=trajSelfHeal?(trajCfg?.repairEngine??this.engineInstance):undefined;
+    const trajMinRepairConfidence=trajCfg?.minRepairConfidence;
     const trajKey=trajStore&&!seed.pendingUnknown&&!seed.checkpoints?.length?trajectoryKeyFor(instruction,startURL,options,trajNormalize):undefined;
     const hostBase={
       page: () => this.page, capture: () => capture(this.page,{...observation,scope:options.scope,signal:operation.signal,deadline:operation.deadline}),
@@ -638,12 +641,18 @@ export class JevBrowser {
       const saved = await trajStore.get(trajKey);
       if (saved && saved.steps.length) {
         const replayStart = performance.now();
-        const attempt = await attemptTrajectoryReplay(hostBase, saved, instruction, options, trajNormalize);
+        const attempt = await attemptTrajectoryReplay(
+          hostBase, saved, instruction, options, trajNormalize,
+          trajRepairEngine ? { engine: trajRepairEngine, minConfidence: trajMinRepairConfidence } : undefined,
+        );
         const replayMs = performance.now() - replayStart;
         replayedSteps = attempt.steps;
         replayedAppliedInputs = attempt.appliedInputPaths;
         if (attempt.completed) {
-          result = buildReplayedRunResult(trajKey, attempt.steps, options, replayMs);
+          result = buildReplayedRunResult(trajKey, attempt.steps, options, replayMs, attempt.repairedSteps, attempt.repairUsage);
+          if (attempt.repairedSteps > 0 && trajRecord && attempt.steps.length) {
+            await trajStore.set(trajKey, extractTrajectory(trajKey, instruction, startURL, attempt.steps, trajNormalize));
+          }
         }
       }
     }
@@ -722,10 +731,21 @@ export class JevBrowser {
   async run(instruction: string, options: RunOptions = {}): Promise<RunResult> {
     this.validateRunOptions(options);
     options={...this.storedRunOptions(options),...(options.signal?{signal:options.signal}:{})};
-    return this.exclusive({ ...options, timeoutMs: options.timeoutMs ?? this.options.timeoutMs ?? 60_000 }, async operation => {
+    const result = await this.exclusive({ ...options, timeoutMs: options.timeoutMs ?? this.options.timeoutMs ?? 60_000 }, async operation => {
       await validateScopeSyntax(this.page,options.scope);
       return this.attachContinuation(await this.executeGoal(operation,instruction,options),instruction,options);
     });
+    if (result.status === 'complete' && options.postAudit?.length) {
+      result.audit = await this.assertSemanticBatch(options.postAudit, { signal: options.signal, scope: options.scope, timeoutMs: options.timeoutMs });
+    }
+    if (result.status === 'complete' && options.postJudge) {
+      const { requireAllPass, ...judgeReq } = options.postJudge;
+      result.judge = await this.screenJudge(judgeReq, { signal: options.signal, timeoutMs: options.timeoutMs });
+      if (requireAllPass && !result.judge.passed) {
+        throw new BrowserError('ASSERTION_FAILED', `Post-run screenJudge failed (${result.judge.failed.length}/${Object.keys(result.judge.items).length} items failed: ${result.judge.failed.join(', ')}).`);
+      }
+    }
+    return result;
   }
   async resume(continuationId: string, options: ResumeOptions = {}): Promise<RunResult> {
     if(!continuationId.trim())throw new BrowserError('INVALID_ARGUMENT','A continuation ID is required.');

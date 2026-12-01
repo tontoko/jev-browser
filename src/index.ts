@@ -19,3 +19,5 @@ export type { CacheNormalizer, CacheNormalizeOptions, DecisionCacheStore } from 
 export { MemoryTrajectoryStore, JsonFileTrajectoryStore, trajectoryKeyFor, extractTrajectory, matchSemanticElement } from './trajectory.js';
 export type { SemanticLocatorSpec, TrajectoryStep, TrajectoryRecord, TrajectoryStore } from './trajectory.js';
 export { SqliteDecisionCache, SqliteTrajectoryStore, isSqlitePath } from './sqlite-store.js';
+export { TieredDecisionEngine } from './tiered-decision.js';
+export type { TieredDecisionOptions, TieredDecisionStats } from './tiered-decision.js';

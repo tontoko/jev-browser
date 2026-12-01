@@ -2,7 +2,7 @@ import type { Page, Locator, LaunchOptions, BrowserContextOptions } from 'playwr
 import type { NativeCommand } from './native-schemas.js';
 import type { DecisionEngine, DecisionResult, JevOptions } from './decision.js';
 import type { ImageUnderstanding, ImageUnderstandingOptions } from './image-understanding.js';
-import type { ScreenJudge, ScreenJudgeOptions } from './screen-judge.js';
+import type { ScreenJudge, ScreenJudgeOptions, ScreenJudgeRequest, ScreenJudgeResult } from './screen-judge.js';
 import type { CacheNormalizeOptions } from './cache-key.js';
 import type { TrajectoryStore } from './trajectory.js';
 import type { Captured } from './observation.js';
@@ -128,10 +128,14 @@ export interface RunOptions extends OperationOptions {
   maxNoProgressSteps?: number;
   /** Must be a read-only, deterministic check. True is the only verified completion. */
   until?: (page: Page, operation: OperationContext) => Promise<boolean> | boolean;
-  /** Optional semantic trajectory store for zero-LLM replay with automatic LLM recovery on DOM drift. */
-  trajectory?: TrajectoryStore | { store: TrajectoryStore; normalize?: CacheNormalizeOptions; record?: boolean };
+  /** Optional semantic trajectory store for zero-LLM replay with optional 1-step Decision self-healing and automatic LLM recovery on DOM drift. */
+  trajectory?: TrajectoryStore | { store: TrajectoryStore; normalize?: CacheNormalizeOptions; record?: boolean; selfHeal?: boolean; repairEngine?: DecisionEngine; minRepairConfidence?: number };
+  /** Optional post-run parallel semantic audit (up to 64 checks in 1 Decision frontier) run after completion (including zero-LLM trajectory replay). */
+  postAudit?: SemanticComparisonRequest[];
+  /** Optional post-run itemized visual/screen judge (up to 64 checks in 1 request) run after completion. */
+  postJudge?: ScreenJudgeRequest & { requireAllPass?: boolean };
 }
-export interface RunReplayInfo { hit: boolean; replayedSteps: number; fallbackSteps: number; key: string }
+export interface RunReplayInfo { hit: boolean; replayedSteps: number; repairedSteps?: number; fallbackSteps: number; key: string }
 export interface RunTimings { totalMs: number; observationMs: number; providerMs: number; actionMs: number; waitMs: number; replayMs?: number }
 export interface RunHostLike {
   page(): Page;
@@ -160,6 +164,8 @@ export interface RunResult {
   usage?: { requests: number; questions: number; serialDecisionDepth: number; inputTokens: number; outputTokens: number; providerMs: number };
   replay?: RunReplayInfo;
   timings?: RunTimings;
+  audit?: SemanticComparisonResult[];
+  judge?: ScreenJudgeResult;
   status: 'complete' | 'unverified' | 'stopped';
   reason: RunReason;
   steps: ActResult[];

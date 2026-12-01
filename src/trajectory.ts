@@ -6,6 +6,7 @@ import { inputBindings } from './actions.js';
 import { flattenInputs, inputAction } from './bindings.js';
 import { normalizeTextForCache, normalizeURLForCache, normalizedCacheKey, type CacheNormalizeOptions } from './cache-key.js';
 import type { Captured } from './observation.js';
+import type { DecisionEngine, DecisionRequest } from './decision.js';
 import type { ActionKind, ActionPlan, ActResult, ElementInfo, GroundedAction, RunHostLike, RunOptions, RunResult, Snapshot } from './types.js';
 
 export interface SemanticLocatorSpec {
@@ -233,10 +234,89 @@ function buildReplayAction(
   return undefined;
 }
 
+export interface TrajectoryRepairOptions {
+  /** Decision engine used for single-step lightweight self-healing when one locator drifts (defaults to the browser engine). */
+  engine?: DecisionEngine;
+  /** Minimum calibrated confidence required to accept a single-step repair (default 0.85). */
+  minConfidence?: number;
+}
+
+function compatibleForStep(el: ElementInfo, step: TrajectoryStep): boolean {
+  if (el.disabled) return false;
+  if (step.kind === 'fill') return el.fillable && !el.readOnly;
+  if (step.kind === 'select' || step.kind === 'deselect') return el.tag === 'select';
+  if (step.kind === 'check' || step.kind === 'uncheck') return ['checkbox', 'radio', 'switch'].includes(el.role);
+  return true;
+}
+
+/**
+ * Lightweight 1-question self-healing for a drifted semantic locator during trajectory replay.
+ * Uses a fast Decision model to pick the renamed/moved equivalent among compatible live elements
+ * (~200ms) so the remaining trajectory steps continue replaying with zero LLM calls.
+ */
+async function repairStepTarget(
+  snapshot: Snapshot,
+  step: TrajectoryStep,
+  instruction: string,
+  repairEngine: DecisionEngine,
+  minConfidence: number,
+  signal: AbortSignal,
+): Promise<{ element: ElementInfo; confidence: number; usage?: { input_tokens: number; output_tokens: number }; elapsedMs?: number } | undefined> {
+  if (!step.locator) return undefined;
+  const candidates = snapshot.elements.filter(el => el.frame === step.locator!.frame && compatibleForStep(el, step));
+  if (!candidates.length || candidates.length > 64) return undefined;
+
+  const criteria: DecisionRequest['questions'][string]['criteria'] = {
+    __none__: 'No observed control on this page corresponds to the original step target.',
+    __ambiguous__: 'Multiple controls are indistinguishable.',
+  };
+  const byId = new Map<string, ElementInfo>();
+  for (const [idx, el] of candidates.entries()) {
+    const cid = `c${idx}`;
+    byId.set(cid, el);
+    criteria[cid] = {
+      role: el.role,
+      name: el.name,
+      tag: el.tag,
+      ...(el.inputType ? { inputType: el.inputType } : {}),
+      ...(el.fieldName ? { fieldName: el.fieldName } : {}),
+      ...(el.formName ? { formName: el.formName } : {}),
+      ...(el.context ? { context: el.context.slice(0, 200) } : {}),
+    };
+  }
+  const request: DecisionRequest = {
+    state: JSON.parse(JSON.stringify({
+      task: instruction,
+      originalStep: { kind: step.kind, route: step.route, locator: step.locator },
+      page: { url: snapshot.url, title: snapshot.title },
+    })) as DecisionRequest['state'],
+    questions: {
+      repair_target: {
+        type: 'choice',
+        instructions: 'A recorded UI step no longer matched verbatim due to a label or layout change. Select the single current control that is the equivalent of originalStep.locator for this task. Choose __none__ if absent or __ambiguous__ if uncertain.',
+        criteria,
+      },
+    },
+  };
+  try {
+    const res = await repairEngine.decide(request, { signal, maxRetries: 0 });
+    const ans = res.answers.repair_target;
+    if (!ans || ans.choice === '__none__' || ans.choice === '__ambiguous__' || ans.confidence < minConfidence) return undefined;
+    const matched = byId.get(ans.choice);
+    if (!matched) return undefined;
+    return { element: matched, confidence: ans.confidence, usage: res.usage, elapsedMs: res.elapsedMs };
+  } catch {
+    signal.throwIfAborted();
+    return undefined;
+  }
+}
+
 export interface ReplayAttemptResult {
   completed: boolean;
   steps: ActResult[];
   appliedInputPaths: string[];
+  repairedSteps: number;
+  repairUsage: { requests: number; inputTokens: number; outputTokens: number; providerMs: number };
   failedStepIndex?: number;
 }
 
@@ -251,6 +331,7 @@ export async function attemptTrajectoryReplay(
   instruction: string,
   options: RunOptions,
   normalizeOptions?: CacheNormalizeOptions,
+  repair?: TrajectoryRepairOptions,
 ): Promise<ReplayAttemptResult> {
   const inputs = options.values ? flattenInputs(options.values) : [];
   const inputsMap = new Map(inputs.map(input => [input.path, input]));
@@ -258,6 +339,9 @@ export async function attemptTrajectoryReplay(
   const settleMs = Math.max(500, Math.min(options.settleTimeoutMs ?? 2000, 10_000));
   const replayedSteps: ActResult[] = [];
   const appliedInputPaths = new Set<string>();
+  let repairedSteps = 0;
+  const repairUsage = { requests: 0, inputTokens: 0, outputTokens: 0, providerMs: 0 };
+  const fail = (failedStepIndex: number): ReplayAttemptResult => ({ completed: false, steps: replayedSteps, appliedInputPaths: [...appliedInputPaths], repairedSteps, repairUsage, failedStepIndex });
   const captures = new Set<Captured>();
 
   try {
@@ -279,18 +363,33 @@ export async function attemptTrajectoryReplay(
         await delay(Math.min(120, Math.max(10, deadline - performance.now())), undefined, { signal: host.operation().signal });
       }
 
-      if (!captured) return { completed: false, steps: replayedSteps, appliedInputPaths: [...appliedInputPaths], failedStepIndex: i };
-      if (step.locator && !target) return { completed: false, steps: replayedSteps, appliedInputPaths: [...appliedInputPaths], failedStepIndex: i };
+      if (!captured) return fail(i);
+      let stepConfidence = 1;
+      let stepModel = 'trajectory-replay';
+      if (step.locator && !target && repair?.engine) {
+        const repaired = await repairStepTarget(captured.data, step, instruction, repair.engine, repair.minConfidence ?? 0.85, host.operation().signal);
+        if (repaired) {
+          target = repaired.element;
+          stepConfidence = repaired.confidence;
+          stepModel = 'trajectory-repair';
+          repairedSteps++;
+          repairUsage.requests++;
+          repairUsage.inputTokens += repaired.usage?.input_tokens ?? 0;
+          repairUsage.outputTokens += repaired.usage?.output_tokens ?? 0;
+          repairUsage.providerMs += repaired.elapsedMs ?? 0;
+        }
+      }
+      if (step.locator && !target) return fail(i);
 
       const built = buildReplayAction(step, target, inputsMap, quoted);
-      if (!built) return { completed: false, steps: replayedSteps, appliedInputPaths: [...appliedInputPaths], failedStepIndex: i };
+      if (!built) return fail(i);
 
       const plan: ActionPlan = {
         id: randomUUID(),
         snapshotId: captured.data.id,
         action: built.action,
-        confidence: 1,
-        decision: { model: 'trajectory-replay', usage: { input_tokens: 0, output_tokens: 0 }, elapsedMs: 0 },
+        confidence: stepConfidence,
+        decision: { model: stepModel, usage: { input_tokens: 0, output_tokens: 0 }, elapsedMs: 0 },
       };
 
       try {
@@ -298,10 +397,10 @@ export async function attemptTrajectoryReplay(
         replayedSteps.push(result);
         if (step.valueKey !== undefined && inputsMap.has(step.valueKey)) appliedInputPaths.add(step.valueKey);
         if (result.status === 'dialog') {
-          return { completed: false, steps: replayedSteps, appliedInputPaths: [...appliedInputPaths], failedStepIndex: i };
+          return fail(i);
         }
       } catch {
-        return { completed: false, steps: replayedSteps, appliedInputPaths: [...appliedInputPaths], failedStepIndex: i };
+        return fail(i);
       }
     }
 
@@ -312,7 +411,7 @@ export async function attemptTrajectoryReplay(
         host.operation().signal.throwIfAborted();
         const ok = await options.until(host.page(), host.operation());
         if (ok === true) break;
-        if (performance.now() >= verifyDeadline) return { completed: false, steps: replayedSteps, appliedInputPaths: [...appliedInputPaths], failedStepIndex: record.steps.length };
+        if (performance.now() >= verifyDeadline) return fail(record.steps.length);
         await delay(Math.min(100, Math.max(10, verifyDeadline - performance.now())), undefined, { signal: host.operation().signal });
       }
     }
@@ -321,11 +420,11 @@ export async function attemptTrajectoryReplay(
       try {
         for (const cond of conditions) await host.assert(cond);
       } catch {
-        return { completed: false, steps: replayedSteps, appliedInputPaths: [...appliedInputPaths], failedStepIndex: record.steps.length };
+        return fail(record.steps.length);
       }
     }
 
-    return { completed: true, steps: replayedSteps, appliedInputPaths: [...appliedInputPaths] };
+    return { completed: true, steps: replayedSteps, appliedInputPaths: [...appliedInputPaths], repairedSteps, repairUsage };
   } finally {
     await Promise.allSettled([...captures].map(c => c.dispose()));
   }
@@ -336,6 +435,8 @@ export function buildReplayedRunResult(
   steps: ActResult[],
   options: RunOptions,
   replayMs = 0,
+  repairedSteps = 0,
+  repairUsage = { requests: 0, inputTokens: 0, outputTokens: 0, providerMs: 0 },
 ): RunResult {
   const inputs = options.values ? flattenInputs(options.values) : [];
   return {
@@ -344,9 +445,16 @@ export function buildReplayedRunResult(
     steps,
     inputs: inputs.map(i => ({ path: i.path, applied: true, readback: false })),
     effects: steps.map(s => ({ id: s.plan.id, kind: s.plan.action.kind === 'fill' ? 'input' : 'advance', status: 'observed' })),
-    usage: { requests: 0, questions: 0, serialDecisionDepth: 0, inputTokens: 0, outputTokens: 0, providerMs: 0 },
-    replay: { hit: true, replayedSteps: steps.length, fallbackSteps: 0, key },
-    timings: { totalMs: Math.round(replayMs), observationMs: 0, providerMs: 0, actionMs: Math.round(replayMs), waitMs: 0, replayMs: Math.round(replayMs) },
+    usage: {
+      requests: repairUsage.requests,
+      questions: repairUsage.requests,
+      serialDecisionDepth: repairUsage.requests,
+      inputTokens: repairUsage.inputTokens,
+      outputTokens: repairUsage.outputTokens,
+      providerMs: repairUsage.providerMs,
+    },
+    replay: { hit: true, replayedSteps: steps.length - repairedSteps, repairedSteps, fallbackSteps: 0, key },
+    timings: { totalMs: Math.round(replayMs), observationMs: 0, providerMs: Math.round(repairUsage.providerMs), actionMs: Math.round(Math.max(0, replayMs - repairUsage.providerMs)), waitMs: 0, replayMs: Math.round(replayMs) },
     ...(options.until || options.expect
       ? { verification: { source: 'caller', basis: options.until ? 'condition' : 'assertion', readback: [], unobserved: inputs.map(i => i.path) } }
       : {}),

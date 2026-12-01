@@ -64,3 +64,5 @@ export { CachedDecisionEngine, MemoryDecisionCache, normalizeURLForCache, normal
 export type { CacheNormalizer, CacheNormalizeOptions, DecisionCacheStore } from './cache-key.js';
 export { MemoryTrajectoryStore } from './trajectory.js';
 export type { SemanticLocatorSpec, TrajectoryStep, TrajectoryRecord, TrajectoryStore } from './trajectory.js';
+export { TieredDecisionEngine } from './tiered-decision.js';
+export type { TieredDecisionOptions, TieredDecisionStats } from './tiered-decision.js';

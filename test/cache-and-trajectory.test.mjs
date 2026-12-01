@@ -178,7 +178,7 @@ test('semantic trajectory replays with zero LLM calls across dynamic ports/UUIDs
   await page.goto(url3);
   const run3 = await core.run('Fill the lesson date and student name, then submit.', {
     values: { date: '2026-12-25', student: 'Carol' },
-    trajectory: store,
+    trajectory: { store, selfHeal: false },
     until: async p => (await p.locator('#out').textContent()) === 'SAVED:2026-12-25:Carol',
     settleTimeoutMs: 500,
     timeoutMs: 8000,
