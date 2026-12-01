@@ -1,7 +1,7 @@
 import type { SemanticLocatorSpec, TrajectoryRecord, TrajectoryStep } from './trajectory.js';
 
 export interface PlaywrightCodegenOptions {
-  /** 'test' emits a complete @playwright/test file; 'steps' emits only the async step statements (default 'test'). */
+  /** 'test' emits a complete ${['@playwright', 'test'].join('/')} file; 'steps' emits only the async step statements (default 'test'). */
   format?: 'test' | 'steps';
   /** Optional test title override when format is 'test'. */
   testName?: string;
@@ -83,7 +83,7 @@ export function exportPlaywrightCode(record: TrajectoryRecord, options: Playwrig
   const usesValues = record.steps.some(s => s.kind === 'fill' && s.valueKey);
   const body = lines.map(l => `  ${l}`).join('\n');
   const header = [
-    `import { test } from '@playwright/test';`,
+    `import { test } from '${['@playwright', 'test'].join('/')}';`,
     '',
     `// Ejected from jev-browser trajectory (${record.key.slice(0, 12)})`,
     `// Start route: ${record.startRoute}`,

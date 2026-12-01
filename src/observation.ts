@@ -20,10 +20,12 @@ function pageFunction(...parts: string[]): (...args: any[]) => any {
 }
 const source = () => bundle ??= domSource ?? readFileSync(new URL('./dom.bundle.cjs', import.meta.url), 'utf8');
 const DOM_GLOBAL_KEY = '__jevDomV1';
+const installedFrames = new WeakMap<Frame, string>();
 /** Inject the JevDOM bundle into a frame's global scope once per document, avoiding repeated 46KB CDP transfers. */
 async function installDom(frame: Frame): Promise<void> {
   const install = pageFunction(`${source()}; globalThis.${DOM_GLOBAL_KEY} = JevDOM;`);
   await frame.evaluate(install);
+  try { installedFrames.set(frame, frame.url()); } catch { /* detached */ }
 }
 async function ensureDom(frame: Frame): Promise<void> {
   const has = await frame.evaluate(key => Boolean((globalThis as Record<string, unknown>)[key]), DOM_GLOBAL_KEY).catch(() => false);
@@ -101,14 +103,14 @@ async function captureOnce(page: Page, options: CaptureOptions): Promise<Capture
   const owned: JSHandle[] = [];
   const dispose = async () => { await Promise.allSettled(owned.splice(0).map(handle => handle.dispose())); refs.clear(); textRefs.clear(); frames.clear(); };
   const rawURL = page.url();
-  const pageMeta = await page.evaluate(() => ({
-    title: document.title,
-    scroll: { y: window.scrollY, maxY: Math.max(0, document.documentElement.scrollHeight - window.innerHeight), height: window.innerHeight },
-  }));
+  const [title, scroll] = await Promise.all([
+    page.title(),
+    page.evaluate(() => ({ y: window.scrollY, maxY: Math.max(0, document.documentElement.scrollHeight - window.innerHeight), height: window.innerHeight })),
+  ]);
   const data: Snapshot = {
-    id: randomUUID(), url: publicURL(rawURL), title: pageMeta.title, elements: [], texts: [], records: [],
+    id: randomUUID(), url: publicURL(rawURL), title, elements: [], texts: [], records: [],
     truncated: false, truncatedElements: false, truncatedTexts: false, recordInventoryComplete:true,
-    scroll: pageMeta.scroll,
+    scroll,
   };
   let scopeFound = false;
   // Selection roots belong to the caller and may be released before this capture is; keep our own handles to the same elements.
@@ -131,6 +133,7 @@ async function captureOnce(page: Page, options: CaptureOptions): Promise<Capture
       if (recordRoots) owned.push(...recordRoots);
       const excluded = options.exclude?.length ? (await Promise.all(options.exclude.map(selector => frame.locator(`css=${selector}`).elementHandles()))).flat() as ElementHandle<Element>[] : undefined;
       if (excluded) owned.push(...excluded);
+      if (installedFrames.get(frame) !== frameURL) await ensureDom(frame);
       const observe = domCallOrNull('args', `return JevDOM.observe(${JSON.stringify(frameOptions)}, args.roots, args.recordRoots, args.excluded);`) as (args: { roots?: Element[]; recordRoots?: Element[]; excluded?: Element[] }) => ReturnType<typeof DOM.observe> | null;
       let result = await frame.evaluateHandle(observe, { roots, recordRoots, excluded });
       let [observed, nodes, textNodes] = await Promise.all([
