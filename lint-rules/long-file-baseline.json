@@ -1,0 +1,9 @@
+{
+  "limits": {
+    "prod": 600,
+    "test": 750
+  },
+  "longFile": {
+    "src/browser.ts": 1393
+  }
+}

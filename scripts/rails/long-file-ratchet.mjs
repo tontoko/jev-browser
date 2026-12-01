@@ -1,0 +1,76 @@
+import { existsSync, readFileSync } from 'node:fs';
+import path from 'node:path';
+import { trackedFiles } from './source-scanner.mjs';
+
+export const PROD_MAX_LINES = 600;
+export const TEST_MAX_LINES = 750;
+
+const CODE_FILE_RE = /^(?:src|test|scripts)\/.*\.[cm]?[jt]s$/;
+const TEST_FILE_RE = /^test\//;
+
+export function lineLimitForPath(rel, limits = { prod: PROD_MAX_LINES, test: TEST_MAX_LINES }) {
+  return TEST_FILE_RE.test(rel) ? limits.test : limits.prod;
+}
+
+export function loadLongFileBaseline(baselinePath) {
+  if (!existsSync(baselinePath)) {
+    return { limits: { prod: PROD_MAX_LINES, test: TEST_MAX_LINES }, longFile: {} };
+  }
+  const parsed = JSON.parse(readFileSync(baselinePath, 'utf8'));
+  return {
+    limits: {
+      prod: typeof parsed?.limits?.prod === 'number' ? parsed.limits.prod : PROD_MAX_LINES,
+      test: typeof parsed?.limits?.test === 'number' ? parsed.limits.test : TEST_MAX_LINES,
+    },
+    longFile: parsed?.longFile && typeof parsed.longFile === 'object' ? parsed.longFile : {},
+  };
+}
+
+export function evaluateLongFileRatchet(lineCounts, baseline) {
+  const limits = baseline.limits ?? { prod: PROD_MAX_LINES, test: TEST_MAX_LINES };
+  const longFile = baseline.longFile ?? {};
+  const growth = [];
+  const drift = [];
+
+  for (const [file, lines] of [...lineCounts.entries()].sort(([a], [b]) => a.localeCompare(b))) {
+    const limit = lineLimitForPath(file, limits);
+    const recorded = longFile[file];
+    if (typeof recorded === 'number') {
+      if (lines > recorded) {
+        growth.push(`${file}: ${lines} lines exceeds baseline cap ${recorded} (limit ${limit})`);
+      } else if (lines < recorded) {
+        drift.push(`${file}: shrank to ${lines} lines below baseline ${recorded}; tighten lint-rules/long-file-baseline.json`);
+      }
+    } else if (lines > limit) {
+      growth.push(`${file}: ${lines} lines exceeds limit ${limit}`);
+    }
+  }
+
+  for (const [file, recorded] of Object.entries(longFile).sort(([a], [b]) => a.localeCompare(b))) {
+    if (!lineCounts.has(file)) {
+      drift.push(`${file}: listed in baseline (${recorded}) but file no longer exists`);
+    } else if (lineCounts.get(file) <= lineLimitForPath(file, limits)) {
+      drift.push(`${file}: ${lineCounts.get(file)} lines is now under limit ${lineLimitForPath(file, limits)}; remove from baseline`);
+    }
+  }
+
+  return { growth, drift };
+}
+
+export function checkRepoLongFileRatchet(repoRoot) {
+  const baselinePath = path.join(repoRoot, 'lint-rules', 'long-file-baseline.json');
+  const baseline = loadLongFileBaseline(baselinePath);
+  const files = trackedFiles(repoRoot, rel => CODE_FILE_RE.test(rel) && !rel.endsWith('.d.ts'));
+  const lineCounts = new Map();
+  for (const file of files) {
+    const full = path.join(repoRoot, file);
+    if (!existsSync(full)) continue;
+    const text = readFileSync(full, 'utf8');
+    const lines = text.length === 0 ? 0 : text.replace(/\n$/, '').split('\n').length;
+    lineCounts.set(file, lines);
+  }
+  return {
+    fileCount: lineCounts.size,
+    ...evaluateLongFileRatchet(lineCounts, baseline),
+  };
+}

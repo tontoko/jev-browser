@@ -28,15 +28,19 @@ export function redactString(input: string): string {
 }
 
 /** Recursively masks known secret token patterns in JSON-compatible values. */
-export function redactSecrets<T>(value: T): T {
-  if (typeof value === 'string') return redactString(value) as T;
-  if (Array.isArray(value)) return value.map(item => redactSecrets(item)) as T;
-  if (value && typeof value === 'object') {
-    const out: Record<string, unknown> = {};
-    for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
-      out[key] = redactSecrets(entry);
-    }
-    return out as T;
+function redactSecretsInner(value: unknown, seen: WeakSet<object>): unknown {
+  if (typeof value === 'string') return redactString(value);
+  if (!value || typeof value !== 'object') return value;
+  if (seen.has(value)) return '[Circular]';
+  seen.add(value);
+  if (Array.isArray(value)) return value.map(item => redactSecretsInner(item, seen));
+  const out: Record<string, unknown> = {};
+  for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
+    out[key] = redactSecretsInner(entry, seen);
   }
-  return value;
+  return out;
+}
+
+export function redactSecrets<T>(value: T): T {
+  return redactSecretsInner(value, new WeakSet()) as T;
 }

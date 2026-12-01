@@ -134,8 +134,12 @@ export function evaluateSafetyPolicy(
   const url = request.url;
 
   if (request.isNavigation && policy.allowedOrigins?.length) {
-    if ((url.startsWith('http://') || url.startsWith('https://')) && !matchesAllowedDomain(url, policy.allowedOrigins)) {
-      return `Navigation to ${url} is outside allowedOrigins.`;
+    const trimmed = url.trim();
+    const lower = trimmed.toLowerCase();
+    if (lower !== 'about:blank') {
+      if (!(lower.startsWith('http://') || lower.startsWith('https://')) || !matchesAllowedDomain(trimmed, policy.allowedOrigins)) {
+        return `Navigation to ${url} is outside allowedOrigins.`;
+      }
     }
   }
 
