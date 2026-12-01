@@ -78,8 +78,10 @@ test('browser_gpu_info and browser_canvas_inspect detect blank vs animated canva
   });
   assert.notEqual(sceneRes.isError, true);
   assert.equal(sceneRes.structuredContent.visual.status, 'ok');
-  assert.equal(sceneRes.structuredContent.motion.animated, true);
-  assert.ok(sceneRes.structuredContent.motion.fps > 0);
+  const motion = sceneRes.structuredContent.motion;
+  // Name the measured values: a headless engine that renders no frames or reads back a stale canvas must say so.
+  assert.equal(motion.animated, true, `expected an animated canvas, measured ${JSON.stringify(motion)}`);
+  assert.ok(motion.fps > 0, `expected rAF frames during the motion window, measured ${JSON.stringify(motion)}`);
   assert.ok(['gpu_fill_bound', 'cpu_or_draw_bound', 'vsync_capped', 'inconclusive'].includes(sceneRes.structuredContent.bottleneck.verdict));
   assert.equal(sceneRes.structuredContent.orbitSweep.length, 3);
   // Original canvas dimensions must be restored after 0.5x bottleneck probe

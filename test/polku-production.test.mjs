@@ -153,7 +153,7 @@ test('perf_audit aggregates Server-Timing, detects HTTP 5xx & console errors, an
 test('storageState TTL freshness check and SafetyPolicy block checkout/destructive POST requests', async t => {
   // 1. TTL check
   const dir = mkdtempSync(join(tmpdir(), 'jev-ttl-'));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 8, retryDelay: 125 }));
   const statePath = join(dir, 'auth.json');
   writeFileSync(statePath, JSON.stringify({ cookies: [], origins: [] }));
   assert.equal(checkStorageStateFreshness(statePath, 60_000).fresh, true);
@@ -202,4 +202,86 @@ test('storageState TTL freshness check and SafetyPolicy block checkout/destructi
   await page.waitForTimeout(100);
   assert.equal(deleteHitServer, false, 'Destructive POST must never reach the server');
   assert.ok(core.getBlockedPolicyEvents().some(e => e.method === 'POST' && e.reason.includes('Destructive')));
+});
+
+test('SafetyPolicy rules treat a literal ? as the query separator and case or percent-encoding cannot evade them', () => {
+  const query = {
+    blockedUrlPatterns: ['*/users/delete?id=*', '**/account/delete?confirm=true**', '**/stripe.com/**'],
+    blockedRequests: [{ method: 'POST', urlPattern: '*/api/users/*/destroy?hard=true*', reason: 'Destructive' }],
+  };
+  const blocked = (policy, url, method) => assert.ok(evaluateSafetyPolicy(policy, { url, method }), `${method ?? 'GET'} ${url} must be blocked`);
+  // `?` is literal. It used to compile into a regex quantifier, so a rule holding one silently matched nothing.
+  blocked(query, 'https://app.example.com/users/delete?id=5');
+  blocked(query, 'https://app.example.com/account/delete?confirm=true');
+  blocked(query, 'https://app.example.com/api/users/42/destroy?hard=true', 'POST');
+  // Matching ignores case.
+  blocked(query, 'https://APP.example.com/USERS/delete?ID=5');
+  blocked(query, 'https://STRIPE.COM/v3/');
+  // The rules stay precise: another path, the same rule's URL without its query, or a POST-only URL fetched with GET.
+  assert.equal(evaluateSafetyPolicy(query, { url: 'https://app.example.com/users/list?id=5' }), undefined);
+  assert.equal(evaluateSafetyPolicy(query, { url: 'https://app.example.com/users/delete' }), undefined);
+  assert.equal(evaluateSafetyPolicy(query, { url: 'https://app.example.com/api/users/42/destroy?hard=true', method: 'GET' }), undefined);
+  assert.equal(evaluateSafetyPolicy(query, { url: 'https://app.example.com/api/users/42/destroy?hard=true', method: 'POST' }), 'Destructive');
+
+  const encoded = { blockedUrlPatterns: ['**/account/delete**'] };
+  // A percent-encoded path (also %3F for ?, double encoding, or a stray malformed escape) decodes to the blocked path.
+  blocked(encoded, 'https://app.example.com/account/%64elete?confirm=true');
+  blocked(encoded, 'https://app.example.com/account/delete%3Fconfirm=true');
+  blocked(encoded, 'https://app.example.com/%61ccount/%2564elete');
+  blocked(encoded, 'https://app.example.com/account/%64elete%ZZ');
+  assert.equal(evaluateSafetyPolicy(encoded, { url: 'https://app.example.com/account/undelete' }), undefined);
+  assert.equal(evaluateSafetyPolicy(encoded, { url: 'https://app.example.com/help/deleting-your-account' }), undefined);
+});
+
+test('SafetyPolicy stops a percent-encoded click before it leaves the browser', async t => {
+  let deleteHitServer = false;
+  const server = http.createServer((req, res) => {
+    if (req.url.startsWith('/%64elete') || req.url.startsWith('/delete')) { deleteHitServer = true; res.writeHead(200); res.end('deleted'); return; }
+    res.writeHead(200, { 'content-type': 'text/html' });
+    res.end('<html><body><a id="l" href="/%64elete?id=7">go</a></body></html>');
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+  t.after(() => server.close());
+
+  const browser = await fixtureBrowser();
+  const context = await browser.newContext();
+  const page = await context.newPage();
+  const core = new JevBrowser({ page, safetyPolicy: { blockedUrlPatterns: ['**/delete**'] } });
+  t.after(async () => { await core.close(); await context.close(); await browser.close(); });
+
+  await core.goto(`http://127.0.0.1:${port}/dashboard`);
+  await core.native({ command: 'click', target: '#l' }).catch(() => undefined);
+  await page.waitForTimeout(200);
+  assert.equal(deleteHitServer, false, 'The encoded destructive navigation must never reach the server');
+  assert.ok(core.getBlockedPolicyEvents().some(e => e.reason.includes('blockedUrlPatterns')));
+});
+
+// Known gap, kept executable so the fix lands with this test already in place: Playwright never pauses a
+// redirect hop for context.route(), so the policy cannot see it in any engine. Chromium needs a CDP session
+// with Fetch.enable({ handleRedirects: true }); Firefox and WebKit have no equivalent.
+test('SafetyPolicy stops a server redirect into a blocked path before it leaves the browser', {
+  todo: 'Redirect hops bypass context.route (PR #89 review); the redirected request currently reaches the server.',
+}, async t => {
+  let checkoutHitServer = false;
+  const server = http.createServer((req, res) => {
+    if (req.url === '/redir') { res.writeHead(302, { location: '/checkout/start' }); res.end(); return; }
+    if (req.url.startsWith('/checkout')) { checkoutHitServer = true; res.writeHead(200); res.end('checkout'); return; }
+    res.writeHead(200, { 'content-type': 'text/html' });
+    res.end('<html><body><a id="l" href="/redir">go</a></body></html>');
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+  t.after(() => server.close());
+
+  const browser = await fixtureBrowser();
+  const context = await browser.newContext();
+  const page = await context.newPage();
+  const core = new JevBrowser({ page, safetyPolicy: { blockedUrlPatterns: ['**/checkout**'] } });
+  t.after(async () => { await core.close(); await context.close(); await browser.close(); });
+
+  await core.goto(`http://127.0.0.1:${port}/dashboard`);
+  await assert.rejects(core.goto(`http://127.0.0.1:${port}/redir`));
+  assert.equal(checkoutHitServer, false, 'The redirected navigation must never reach the server');
+  assert.ok(core.getBlockedPolicyEvents().some(e => e.url.includes('/checkout')));
 });

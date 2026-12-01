@@ -13,9 +13,10 @@ test.after(async () => { await browser.close(); });
 
 test('atomic act() caches semantic locator in SQLite and replays with zero LLM calls on subsequent runs', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'jev-act-'));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
   const store = new SqliteTrajectoryStore(join(dir, 'act.sqlite'));
   t.after(() => store.close());
+  // Windows cannot delete an open WAL file: this hook runs after the store is closed.
+  t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 8, retryDelay: 125 }));
 
   let llmCalls = 0;
   const decider = {

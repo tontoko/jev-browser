@@ -84,14 +84,42 @@ export function checkStorageStateFreshness(path: string, ttlMs: number): Storage
   }
 }
 
-/** Converts a simple glob pattern (* and **) into a case-insensitive RegExp. */
+/**
+ * Converts a simple glob pattern (* and **) into a case-insensitive RegExp.
+ * Only `*` and `**` are wildcards; every other regex metacharacter is literal, including `?`,
+ * which in a URL rule is always the query separator and must never act as a quantifier.
+ */
 export function globToRegExp(pattern: string): RegExp {
   const escaped = pattern
-    .replace(/[.+^${}()|[\]\\]/g, '\\$&')
+    .replace(/[.+?^${}()|[\]\\]/g, '\\$&')
     .replace(/\*\*/g, '___DOUBLE_STAR___')
     .replace(/\*/g, '[^/]*')
     .replace(/___DOUBLE_STAR___/g, '.*');
   return new RegExp(escaped, 'i');
+}
+
+/** A URL plus its percent-decoded forms (double encoding included), so `/%64elete` cannot slip past a `*delete*` rule. */
+function urlVariants(url: string): string[] {
+  const variants = [url];
+  let current = url;
+  // Byte-wise: never throws on a malformed escape, which would otherwise disable the check for that URL.
+  for (let round = 0; round < 2; round++) {
+    const decoded = current.replace(/%([0-9a-f]{2})/gi, (_, hex: string) => String.fromCharCode(Number.parseInt(hex, 16)));
+    if (decoded === current) break;
+    variants.push(decoded);
+    current = decoded;
+  }
+  return variants;
+}
+
+/** The first pattern that matches the URL or any of its decoded forms, or undefined. */
+function blockedPattern(patterns: readonly string[], url: string): string | undefined {
+  const variants = urlVariants(url);
+  for (const pattern of patterns) {
+    const re = globToRegExp(pattern);
+    if (variants.some(variant => re.test(variant))) return pattern;
+  }
+  return undefined;
 }
 
 /**
@@ -112,17 +140,14 @@ export function evaluateSafetyPolicy(
   }
 
   if (policy.blockedUrlPatterns?.length) {
-    for (const pattern of policy.blockedUrlPatterns) {
-      if (globToRegExp(pattern).test(url)) {
-        return `URL matched blockedUrlPatterns (${pattern}).`;
-      }
-    }
+    const pattern = blockedPattern(policy.blockedUrlPatterns, url);
+    if (pattern) return `URL matched blockedUrlPatterns (${pattern}).`;
   }
 
   if (policy.blockedRequests?.length) {
     for (const rule of policy.blockedRequests) {
       if (rule.method && rule.method.toUpperCase() !== method) continue;
-      if (globToRegExp(rule.urlPattern).test(url)) {
+      if (blockedPattern([rule.urlPattern], url)) {
         return rule.reason ?? `${method} request matched blockedRequests (${rule.urlPattern}).`;
       }
     }

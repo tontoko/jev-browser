@@ -103,7 +103,7 @@ async function startBookingServer(t, { uuid, csrf, today, submitLabel }) {
 
 test('semantic trajectory replays with zero LLM calls across dynamic ports/UUIDs/CSRF/dates and falls back on DOM drift', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'jev-traj-'));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 8, retryDelay: 125 }));
   const store = new JsonFileTrajectoryStore(join(dir, 'trajectories.json'));
 
   let llmCalls = 0;
@@ -206,17 +206,22 @@ test('semantic trajectory replays with zero LLM calls across dynamic ports/UUIDs
 
 test('SqliteDecisionCache and SqliteTrajectoryStore persist ACID records concurrently in WAL mode', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'jev-sqlite-'));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  // Windows refuses to delete an open WAL file. Hooks run in registration order and a throwing hook
+  // skips the rest, so one hook releases every handle before removing the directory, with retries.
+  let page, core, cacheA, cacheB, trajA, trajB;
+  t.after(async () => {
+    await core?.close();
+    await page?.close();
+    await Promise.all([cacheA, cacheB, trajA, trajB].map(store => store?.close()));
+    rmSync(dir, { recursive: true, force: true, maxRetries: 8, retryDelay: 125 });
+  });
   const cachePath = join(dir, 'cache.sqlite');
   const trajPath = join(dir, 'trajectories.db');
 
-  const cacheA = new SqliteDecisionCache(cachePath);
-  const cacheB = new SqliteDecisionCache(cachePath);
-  const trajA = new SqliteTrajectoryStore(trajPath);
-  const trajB = new SqliteTrajectoryStore(trajPath);
-  t.after(async () => {
-    await Promise.all([cacheA.close(), cacheB.close(), trajA.close(), trajB.close()]);
-  });
+  cacheA = new SqliteDecisionCache(cachePath);
+  cacheB = new SqliteDecisionCache(cachePath);
+  trajA = new SqliteTrajectoryStore(trajPath);
+  trajB = new SqliteTrajectoryStore(trajPath);
 
   await Promise.all([
     cacheA.set('k1', { answers: { a: { choice: 'x', confidence: 0.9 } }, model: 'm1' }),
@@ -259,9 +264,8 @@ test('SqliteDecisionCache and SqliteTrajectoryStore persist ACID records concurr
       }).decide(request, opts);
     },
   };
-  const page = await browser.newPage();
-  const core = new JevBrowser({ page, engine: decider, trajectoryFile: join(dir, 'auto.sqlite') });
-  t.after(async () => { await core.close(); await page.close(); });
+  page = await browser.newPage();
+  core = new JevBrowser({ page, engine: decider, trajectoryFile: join(dir, 'auto.sqlite') });
 
   await page.goto(url);
   const r1 = await core.run('Fill the lesson date and student name, then submit.', {

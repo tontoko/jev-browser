@@ -81,7 +81,7 @@ test('matchSemanticElement tolerates dynamic numeric counters in button labels w
 
 test('renderRunReportHtml and writeRunReport generate escaped self-contained HTML reports', t => {
   const dir = mkdtempSync(join(tmpdir(), 'jev-report-'));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 8, retryDelay: 125 }));
   const outPath = join(dir, 'report.html');
 
   const fakeResult = {

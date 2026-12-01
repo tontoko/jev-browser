@@ -112,9 +112,10 @@ async function startMultiStepServer(t, { submitLabel, statusText }) {
 
 test('trajectory 1-step self-healing repairs a renamed button in 1 Decision call and postAudit/postJudge validate final screen', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'jev-heal-'));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
   const store = new SqliteTrajectoryStore(join(dir, 'traj.sqlite'));
   t.after(() => store.close());
+  // Windows cannot delete an open WAL file: this hook runs after the store is closed.
+  t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 8, retryDelay: 125 }));
 
   let repairCalls = 0;
   let fullRunCalls = 0;
