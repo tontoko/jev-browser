@@ -67,6 +67,8 @@ Options:
   --tool-profile full|compact|minimal  MCP startup tool catalog profile (default full)
   --block-resources LIST       Abort resource types for speed (image,font,media,stylesheet,other)
   --allowed-domains LIST       Allow navigation only to listed hosts (exact or *.domain.tld)
+  --gpu auto|hardware|swiftshader  Configure Chromium WebGL/WebGPU flags + shader telemetry hook
+  --gpu-inspect                Install lightweight WebGL/WebGPU shader & draw-call telemetry hook
   --vision-base-url URL  --vision-model NAME
                              Opt-in screen_decide: an OpenAI-compatible Chat Completions
                              endpoint (https, or http to loopback) and image-capable model.

@@ -208,6 +208,10 @@ export interface BrowserOptions extends JevOptions {
   blockResources?: readonly BlockableResourceType[];
   /** Hostname allowlist (exact match or *.domain.tld). Blocks navigation and redirects outside these hosts. */
   allowedDomains?: readonly string[];
+  /** Preset Chromium GPU/WebGPU launch flags: auto, hardware (Vulkan), or swiftshader. */
+  gpu?: "auto" | "hardware" | "swiftshader";
+  /** Auto-install lightweight WebGL/WebGPU shader-error and draw-call telemetry hook on new documents. */
+  gpuInspect?: boolean;
   /**
    * Opt-in image understanding for `screenDecide` (CLI/MCP `screen_decide`): an OpenAI-compatible Chat Completions
    * endpoint, or your own adapter. Screenshots go only to this endpoint and only when `screenDecide` is called.

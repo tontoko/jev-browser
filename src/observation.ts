@@ -224,9 +224,13 @@ export async function waitForFrameProgress(frame: Frame, baseline: string, timeo
 export async function verifyTarget(ref: ElementRef, signal?: AbortSignal): Promise<void> {
   let current: ReturnType<typeof DOM.describe>;
   try {
-    await ensureDom(ref.frame);
-    const describe = domCallFast('element', `return JevDOM.describe(element);`) as (element: Element) => ReturnType<typeof DOM.describe>;
-    current = await ref.handle.evaluate(describe);
+    const describe = domCallOrNull('element', `return JevDOM.describe(element);`) as (element: Element) => ReturnType<typeof DOM.describe> | null;
+    let described = await ref.handle.evaluate(describe);
+    if (described === null) {
+      await installDom(ref.frame);
+      described = await ref.handle.evaluate(describe);
+    }
+    current = described!;
   } catch (error) {
     signal?.throwIfAborted();
     throw new BrowserError('STALE_TARGET', 'The observed element is no longer available. Observe again.', { cause: error });

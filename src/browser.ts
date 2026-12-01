@@ -1,5 +1,8 @@
 import { CachedDecisionEngine, JsonFileDecisionCache } from './cache-key.js';
 import { diffSnapshots, type SnapshotDiff } from './snapshot-diff.js';
+import { GPU_INSPECT_INIT_SCRIPT, gpuLaunchArgs, inspectCanvas, inspectGpuInfo, type CanvasInspectOptions, type CanvasInspectResult, type GpuInfoResult } from './gpu-lab.js';
+import { applyPreviewCss, runDesignAudit, type DesignAuditOptions, type DesignAuditResult } from './design-audit.js';
+import { runPerfAudit, type PerfAuditOptions, type PerfAuditResult } from './perf-audit.js';
 import { SqliteDecisionCache, SqliteTrajectoryStore, isSqlitePath } from './sqlite-store.js';
 import { JsonFileTrajectoryStore, actTrajectoryKeyFor, attemptTrajectoryReplay, buildReplayedRunResult, extractTrajectory, trajectoryKeyFor, type TrajectoryStore } from './trajectory.js';
 import { runGoal, type PendingCommitState, type RunSeed, type ResolvedInput } from './runner.js';
@@ -132,6 +135,7 @@ export class JevBrowser {
   private policyReady?: Promise<void>;
   private policyRouteCleanup?: () => Promise<void>;
   private lastScreenshotHash?: string;
+  private previousPerfAudit?: PerfAuditResult;
 
   constructor(options: BrowserOptions) {
     // A Page from another Playwright build (Cloudflare Browser Run through @cloudflare/playwright) is attached by attachExternal,
@@ -164,7 +168,7 @@ export class JevBrowser {
       resolve: (target, frame) => this.resolveNative(target, frame),
       validateURL: async url => { await this.ensureNetworkPolicies(); return this.validURL(url); },
     }, this.options);
-    if (this.options.blockResources?.length || this.options.allowedDomains?.length) {
+    if (this.options.blockResources?.length || this.options.allowedDomains?.length || this.options.gpuInspect || this.options.gpu) {
       this.policyReady = this.installNetworkPolicies();
       void this.policyReady.catch(() => undefined);
     }
@@ -172,8 +176,11 @@ export class JevBrowser {
   private async installNetworkPolicies(): Promise<void> {
     const blocked = new Set<string>(this.options.blockResources ?? []);
     const allowed = this.options.allowedDomains?.filter(Boolean) ?? [];
-    if (!blocked.size && !allowed.length) return;
     const context = this.page.context();
+    if (this.options.gpuInspect || this.options.gpu) {
+      await context.addInitScript({ content: GPU_INSPECT_INIT_SCRIPT }).catch(() => undefined);
+    }
+    if (!blocked.size && !allowed.length) return;
     const handler = async (route: import("playwright-core").Route) => {
       const req = route.request();
       if (blocked.size && blocked.has(req.resourceType())) {
@@ -239,7 +246,9 @@ export class JevBrowser {
           ? type.connect({ wsEndpoint: options.wsEndpoint, headers })
           : type.connect(options.wsEndpoint);
       }
-      return type.launch({ headless: options.headless ?? true, ...options.launchOptions });
+      const gpuArgs = (options.browser ?? 'chromium') === 'chromium' ? gpuLaunchArgs(options.gpu) : [];
+      const mergedArgs = [...gpuArgs, ...(options.launchOptions?.args ?? [])];
+      return type.launch({ headless: options.headless ?? true, ...options.launchOptions, ...(mergedArgs.length ? { args: mergedArgs } : {}) });
     });
     try {
       const attached = !!(options.cdpEndpoint || options.wsEndpoint);
@@ -637,6 +646,30 @@ export class JevBrowser {
       }, { name: request.name, args: request.args ?? {} });
       return { ...res, untrusted: true };
     }, "webmcp");
+  }
+  /** Inspects WebGPU / WebGL2 capabilities, adapter limits, shader-f16 support, and Cache/OPFS storage quota. */
+  async gpuInfo(options: OperationOptions = {}): Promise<GpuInfoResult> {
+    return this.exclusive(options, () => inspectGpuInfo(this.page), "gpu_info");
+  }
+  /** Inspects Three.js / WebGL / WebGPU canvas rendering, blank/motion detection, shader errors, CPU vs GPU bottleneck, and Orbit sweep. */
+  async canvasInspect(options: OperationOptions & CanvasInspectOptions = {}): Promise<CanvasInspectResult> {
+    return this.exclusive(options, () => inspectCanvas(this.page, options), "canvas_inspect");
+  }
+  /** Deterministic design/layout audit (overflow, clipping, overlap, WCAG contrast, touch targets, broken images) with multi-viewport & dark-mode matrix support. */
+  async designAudit(options: OperationOptions & DesignAuditOptions = {}): Promise<DesignAuditResult> {
+    return this.exclusive(options, () => runDesignAudit(this.page, options), "design_audit");
+  }
+  /** Applies or clears temporary live CSS patches without rebuilding or reloading the page. */
+  async previewCss(request: { action: "apply" | "clear"; css?: string; id?: string }, options: OperationOptions = {}): Promise<{ status: "applied" | "cleared"; id: string; activeCount: number }> {
+    return this.exclusive(options, () => applyPreviewCss(this.page, request), "preview_css");
+  }
+  /** Measures Core Web Vitals, rAF FPS/jank, asset transfer breakdown, optional mobile CPU throttling, and baseline diff. */
+  async perfAudit(options: OperationOptions & PerfAuditOptions = {}): Promise<PerfAuditResult> {
+    return this.exclusive(options, async () => {
+      const result = await runPerfAudit(this.page, options, this.previousPerfAudit);
+      this.previousPerfAudit = result;
+      return result;
+    }, "perf_audit");
   }
   /** Single-call page diagnostic: DOM structure, visible modals, headings, console errors, and failed requests. */
   async diagnose(options: OperationOptions = {}): Promise<DiagnoseResult> {

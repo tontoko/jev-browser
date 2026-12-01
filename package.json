@@ -58,7 +58,8 @@
     "test:live:resume": "node --test --test-concurrency=1 --test-timeout=90000 test/live-resume.mjs",
     "test:live:refinement": "node --test --test-concurrency=1 --test-timeout=90000 test/live-refinement.mjs",
     "test:live:observed": "node --test --test-concurrency=1 --test-timeout=90000 test/live-observed-selection.mjs",
-    "prebuild": "node --input-type=module -e \"import { rmSync } from 'node:fs'; rmSync('dist', { recursive: true, force: true });\""
+    "prebuild": "node --input-type=module -e \"import { rmSync } from 'node:fs'; rmSync('dist', { recursive: true, force: true });\"",
+    "check:arch": "node scripts/check-architecture.mjs"
   },
   "dependencies": {
     "@modelcontextprotocol/server": "2.4.0"

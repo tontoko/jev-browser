@@ -203,3 +203,10 @@ console.log(result.replay, result.timings);
 - **超圧縮スナップショット＆本文抽出**: `snapshot` / `snapshot_diff` / `find_elements` に `format: "compact"` を渡すと 1 要素 1 行の `@ref` 形式になりトークンを約 60〜75% 削減できます。記事やドキュメントの本文取得には `browser_read` が使えます。
 - **Set-of-Marks ＆ 変化時のみスクショ**: `take_screenshot` の `annotate: true` で要素上に番号バッジ（`[1]`, `[2]`...）を重ねて `annotations` ref マップ付きで撮影でき、`ifChanged: true` で前回と同一画面なら画像バイナリを省略して Vision トークンを 0 に抑えます。
 - **高速化・セキュリティガード・WebMCP**: `--block-resources image,font,media` で不要リソースを一括遮断して高速化、`--allowed-domains` で未許可ドメインへの遷移・リダイレクトを遮断、`--caps webmcp` で `navigator.modelContext` 連携（`browser_webmcp`・`untrusted: true` 明示）を利用できます。
+
+## Autonomous Browser Lab（Three.js / WebGPU・デザイン監査・パフォーマンス実験ループ）
+
+- **Three.js / WebGL / WebGPU ラボ（`--gpu`・`browser_canvas_inspect`・`browser_gpu_info`）**: `--gpu=auto|hardware|swiftshader` で Headless Chromium の WebGL/WebGPU 起動フラグと軽量シェーダー／ドローコール計測フック（`--gpu-inspect`）を自動構成します。`browser_canvas_inspect` で真っ黒／白飛び・静止検知・rAF FPS・GLSL/WGSL シェーダーエラー行抽出に加え、一時的な 0.5x 解像度スケーリングによる **CPU 律速 vs GPU 律速の自動切り分け（`checkBottleneck: true`）** や多角度 Orbit スイープ（`orbitSweep: true`）を実行できます。
+- **デザイン監査＆ライブ CSS 仮修正（`browser_design_audit`・`browser_preview_css`）**: 水平はみ出し・文字切れ・要素重なり・WCAG AA コントラスト不足・タップ領域不足・極小フォント・壊れた画像を、計算済みスタイルと React コンポーネント名付きで検出します（`mobile|tablet|desktop` × `light|dark` 一括スイープ対応）。ソース編集前に `browser_preview_css` で CSS 修正案を 50ms で仮適用し、再監査で崩れゼロを確認できます。
+- **パフォーマンス＆ベースライン差分（`browser_perf_audit`）**: TTFB / FCP / LCP（犯人要素付き）/ CLS / Long Tasks / rAF FPS・ドロップフレーム / アセット転送内訳 / 4x モバイル CPU スロットリングに加え、前回計測との改善・劣化デルタ（`compareBaseline: true`）を返します。
+- **決定論的アーキテクチャ検査（`npm run check:arch`）**: Workers ランタイム境界、`#private` 認証情報保護、モジュール循環依存禁止、全 MCP コマンド定義の完全性をコードで自動検証します。
