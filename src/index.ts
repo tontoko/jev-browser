@@ -28,3 +28,4 @@ export type { SnapshotDiff, ElementChange } from './snapshot-diff.js';
 export { renderRunReportHtml, writeRunReport } from './report.js';
 export type { RunReportMeta } from './report.js';
 export { pageFingerprint, actTrajectoryKeyFor } from './trajectory.js';
+export { redactSecrets, redactString } from './redact.js';

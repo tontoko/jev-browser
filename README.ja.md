@@ -192,3 +192,11 @@ console.log(result.replay, result.timings);
 
 * CLI / MCP でも `--trajectory-file` / `--decision-cache-file`（環境変数 `JEV_TRAJECTORY_FILE` / `JEV_DECISION_CACHE_FILE`）を指定できます。拡張子が `.sqlite` / `.sqlite3` / `.db` の場合は Node.js 組み込み `node:sqlite`（WAL モード）を自動選択するため、並列 Playwright ワーカーでも安全に共有できます。
 * 初期値入り `<input type="date">` / `<input type="time">` / `<input type="datetime-local">` はフォーマット正規化と明示クリア＋ネイティブイベント発火で確実に上書きされ、DOM 変化のない同一操作ループは回復ヒント（`stuckAction`）注入後に `maxNoProgressSteps`（既定 3）で早期停止（`reason: 'no-progress'`）します。
+
+## 高速 MCP ツール・バッチ実行・ページ診断
+
+- **Adaptive MCP Tool Catalog（`--tool-profile=full|compact|minimal`）**: MCP 起動時のツール定義トークンを約 70〜90% 削減します。`compact` は主要ツール＋`browser_tools` / `browser_query` / `browser_execute` の 13 ツール、`minimal` はゲートウェイ 3 種＋`browser_close` の 4 ツールのみを登録し、全コマンドへオンデマンドでアクセスできます（デフォルトは互換性維持のため `full`）。
+- **バッチ実行（`browser_batch_execute`）**: 最大 50 ステップのコマンドを 1 ラウンドトリップで順次実行します。`stopOnFirstError`（デフォルト `true`）による途中停止・継続の切替に対応し、`--caps` 制限も各ステップで厳格に適用します。
+- **差分スナップショット・軽量検索・1 コール診断**: `browser_snapshot_diff` で前回スナップショットからの追加・削除・変更のみを取得、`browser_find_elements` でロール/テキスト/タグ/属性フィルタ付きのライブ ref を取得、`browser_diagnose` でフォーム・iframe・モーダル・見出し・コンソールエラー・失敗リクエストを一括診断できます。
+- **JPEG `quality` とシークレット自動マスク**: `take_screenshot` の JPEG 出力で `quality`（1〜100）を指定でき、MCP のテキスト／構造化レスポンスでは Bearer トークン・JWT・各種 API キーを自動マスクします。
+- **Playwright コード出力・HTML レポート**: `jev-browser export-playwright <trajectory.sqlite|json> [key]` で学習済み軌道から Playwright テストコードを出力でき、`writeRunReport()` で自己完結 HTML レポートを生成できます。

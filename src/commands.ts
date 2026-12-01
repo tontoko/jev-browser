@@ -1,7 +1,8 @@
 import { z } from 'zod';
 import type { JevBrowser } from './browser.js';
 import type { DecisionRequest } from './decision.js';
-import { BrowserError } from './errors.js';
+import { BrowserError, publicError } from './errors.js';
+import { requireCapability, type Capability } from './capabilities.js';
 import { nativeSchemas, nativeReadOnly, type NativeCommand, type NativeName } from './native-schemas.js';
 import { captureSchema, invalidScreenRequest, screenSchema } from './screen.js';
 
@@ -47,6 +48,26 @@ export const commandSchemas = {
   }).strict(),
   goto: z.object({ url: z.url().describe('Absolute HTTP(S) URL.') }).strict(),
   snapshot: z.object({ scope, ...observation }).strict(),
+  snapshot_diff: z.object({ scope, ...observation }).strict(),
+  find_elements: z.object({
+    role: z.string().min(1).optional().describe('Filter by ARIA role, e.g. button, textbox, link.'),
+    text: z.string().min(1).optional().describe('Case-insensitive substring matched against element name, context, fieldName or formName.'),
+    tag: z.string().min(1).optional().describe('Filter by HTML tag name, e.g. input, button, a.'),
+    fieldName: z.string().min(1).optional().describe('Case-insensitive substring matched against HTML name attribute.'),
+    inputType: z.string().min(1).optional().describe('Filter by input type, e.g. email, checkbox, date.'),
+    disabled: z.boolean().optional().describe('Filter by disabled state.'),
+    limit: z.number().int().min(1).max(200).optional().describe('Maximum matching elements to return (default 20, max 200).'),
+    scope, ...observation,
+  }).strict(),
+  diagnose: z.object({ scope, ...observation }).strict(),
+  batch_execute: z.object({
+    steps: z.array(z.object({
+      command: z.string().min(1).describe('Browser command name without the browser_ prefix, e.g. goto, click, type, snapshot.'),
+      args: z.record(z.string(), z.unknown()).optional().describe('Arguments object for the command.'),
+    }).strict()).min(1).max(50).describe('Ordered browser commands to execute sequentially in one round-trip (max 50). Nested batch_execute is rejected.'),
+    stopOnFirstError: z.boolean().optional().describe('Stop immediately on the first failed step (default true). Set false to continue on error.'),
+    timeoutMs,
+  }).strict(),
   observe: z.object({ instruction: instruction.describe('One action to plan, e.g. click Save.'), values, scope, ...observation }).strict(),
   act: z.object({ instruction: instruction.optional().describe('One action to perform. Provide exactly one of instruction or planId.'), planId: z.string().min(1).optional().describe('Single-use plan id from browser_observe. Provide exactly one of instruction or planId.'), values, scope, ...observation }).strict()
     .refine(v => Number(v.instruction !== undefined) + Number(v.planId !== undefined) === 1, { message: 'Provide exactly one of instruction or planId.' }),
@@ -83,6 +104,10 @@ const descriptions: Partial<Record<CommandName, string>> = {
   goto: 'Navigate to an HTTP(S) URL. Alias for navigate.',
   navigate: 'Navigate the selected tab to an HTTP(S) URL.',
   snapshot: 'Read accessible controls and source text, with short-lived element references. Replaces earlier refs and any pending observe plan; the page is unchanged. No model call.',
+  snapshot_diff: 'Capture a fresh snapshot and return only added, removed and changed elements/texts relative to the previous snapshot. Reduces token usage for incremental checks. No model call.',
+  find_elements: 'Capture a fresh snapshot and return only elements matching lightweight role, text, tag, fieldName, inputType or disabled filters. Refs are live and ready for click/type. No model call.',
+  diagnose: 'Single-call page diagnostic returning URL, title, readyState, DOM/form/iframe/dialog counts, visible modals, headings, activeElement, recent console errors and failed network requests. No model call.',
+  batch_execute: 'Execute an ordered list of up to 50 browser commands sequentially in one round-trip, with stopOnFirstError (default true) or continue-on-error. Respects active --caps restrictions.',
   observe: 'Use Jev to choose one grounded action without executing it. Values are explicit named local inputs. Returns a single-use plan or null.',
   act: 'Use Jev to execute one instruction, or execute a previous planId. Literal input text belongs in named values. No automatic mutation retries.',
   extract: 'Copy source-grounded data. Use fields for scalar fields or JSON Schema for nested objects and arrays. recordsScope selects repeated DOM rows/cards. Returns data and source evidence.',
@@ -114,7 +139,7 @@ const descriptions: Partial<Record<CommandName, string>> = {
 };
 export const commandDescriptions = Object.fromEntries(Object.keys(commandSchemas).map(name => [name, descriptions[name as CommandName] ?? `Execute native Playwright ${name.replaceAll('_', ' ')} on the selected browser session. No model call.`])) as Record<CommandName, string>;
 export function commandReadOnly(name: CommandName): boolean {
-  return ['screen_decide', 'snapshot', 'observe', 'extract', 'semantic_locate', 'semantic_locate_batch', 'semantic_compare', 'semantic_assert', 'semantic_compare_batch', 'semantic_assert_batch', 'screenshot'].includes(name) || nativeReadOnly.has(name as NativeName);
+  return ['screen_decide', 'snapshot', 'snapshot_diff', 'find_elements', 'diagnose', 'observe', 'extract', 'semantic_locate', 'semantic_locate_batch', 'semantic_compare', 'semantic_assert', 'semantic_compare_batch', 'semantic_assert_batch', 'screenshot'].includes(name) || nativeReadOnly.has(name as NativeName);
 }
 export function parseCommand(input: unknown): Command {
   if (typeof input !== 'object' || input === null || !('command' in input) || typeof input.command !== 'string' || !Object.hasOwn(commandSchemas, input.command))
@@ -125,7 +150,7 @@ export function parseCommand(input: unknown): Command {
   if (!parsed.success) throw name === 'screen' ? invalidScreenRequest(args, parsed.error.issues) : new BrowserError('INVALID_ARGUMENT', `Invalid arguments for ${name}. See --help or the tool input schema.`);
   return { command: name, ...parsed.data } as Command;
 }
-export async function executeCommand(browser: JevBrowser, request: Command, signal?: AbortSignal): Promise<object> {
+export async function executeCommand(browser: JevBrowser, request: Command, signal?: AbortSignal, capabilities?: readonly Capability[]): Promise<object> {
   // screen_decide reads only viewport pixels, so screen-only sessions allow it.
   if (browser.screenOnly && request.command !== 'screen' && request.command !== 'screen_decide' && request.command !== 'close') {
     try { await browser.recordScreenDenied(request.command); } catch { /* Recording cannot authorize a forbidden command. */ }
@@ -138,6 +163,48 @@ export async function executeCommand(browser: JevBrowser, request: Command, sign
     case 'screen_decide': return browser.screenDecide({ questions: Object.fromEntries(Object.entries(request.questions).map(([id, question]) => [id, { type: 'choice' as const, ...question }])), ...(request.state ? { state: request.state as DecisionRequest['state'] } : {}), ...(request.capture ? { capture: request.capture } : {}) }, { signal, timeoutMs: request.timeoutMs });
     case 'goto': return browser.goto(request.url, options);
     case 'snapshot': return browser.snapshot(options);
+    case 'snapshot_diff': return browser.snapshotDiff(options);
+    case 'find_elements': return browser.findElements({ role: request.role, text: request.text, tag: request.tag, fieldName: request.fieldName, inputType: request.inputType, disabled: request.disabled, limit: request.limit }, options);
+    case 'diagnose': return browser.diagnose(options);
+    case 'batch_execute': {
+      const started = performance.now();
+      const stopOnFirstError = request.stopOnFirstError !== false;
+      const results: Array<{ index: number; command: string; ok: boolean; result?: unknown; error?: unknown }> = [];
+      let succeeded = 0;
+      let failed = 0;
+      let stoppedEarly = false;
+      for (let i = 0; i < request.steps.length; i++) {
+        signal?.throwIfAborted();
+        const step = request.steps[i]!;
+        const stepName = step.command.startsWith('browser_') ? step.command.slice('browser_'.length) : step.command;
+        if (stepName === 'batch_execute') {
+          failed++;
+          results.push({ index: i, command: stepName, ok: false, error: publicError(new BrowserError('INVALID_ARGUMENT', 'Nested batch_execute is not allowed.')) });
+          if (stopOnFirstError) { stoppedEarly = i < request.steps.length - 1; break; }
+          continue;
+        }
+        try {
+          const parsedStep = parseCommand({ ...(step.args ?? {}), command: stepName });
+          if (!browser.screenOnly) requireCapability(capabilities, parsedStep.command);
+          const stepResult = await executeCommand(browser, parsedStep, signal, capabilities);
+          succeeded++;
+          results.push({ index: i, command: parsedStep.command, ok: true, result: stepResult });
+        } catch (error) {
+          failed++;
+          results.push({ index: i, command: stepName, ok: false, error: publicError(error) });
+          if (stopOnFirstError) { stoppedEarly = i < request.steps.length - 1; break; }
+        }
+      }
+      return {
+        status: failed === 0 ? 'complete' : 'partial',
+        total: request.steps.length,
+        succeeded,
+        failed,
+        stoppedEarly,
+        durationMs: Math.round(performance.now() - started),
+        results,
+      };
+    }
     case 'observe': return { plan: await browser.observe(request.instruction, options) };
     case 'act': return browser.act(request.planId ? { id: request.planId } : request.instruction!, options);
     case 'run': { const {command,instruction,...runOptions}=request;return browser.run(instruction,{...runOptions,signal}); }

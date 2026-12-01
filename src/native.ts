@@ -170,7 +170,7 @@ export class NativeBrowser extends BrowserEvents {
       }
       case 'take_screenshot': {
         const target = c.target || c.ref ? await this.target(c) : page;
-        const data = await target.screenshot({ ...time, type: c.type, ...(target === page ? { fullPage: c.fullPage } : {}) });
+        const data = await target.screenshot({ ...time, type: c.type, ...(c.type === 'jpeg' && c.quality !== undefined ? { quality: c.quality } : {}), ...(target === page ? { fullPage: c.fullPage } : {}) });
         const path = c.filename ? await this.files.write(data, c.filename, c.type) : undefined;
         return { mimeType: c.type === 'jpeg' ? 'image/jpeg' : 'image/png', data: data.toString('base64'), ...(path ? { path } : {}) };
       }

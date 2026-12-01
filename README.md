@@ -322,3 +322,11 @@ Pass `trajectoryFile` / `decisionCacheFile` (or CLI `--trajectory-file` / `--dec
 * Paths ending in `.sqlite`, `.sqlite3`, or `.db` automatically use Node.js built-in `node:sqlite` in WAL mode (`SqliteTrajectoryStore` / `SqliteDecisionCache`) with `count()` and `prune(maxAgeMs)` for parallel Playwright CI workers; `.json` paths use atomic temp-file + rename writes.
 * Dynamic localhost ports, UUIDs/ULIDs, CSRF/JWT/hex tokens, and dates/times are normalized automatically before hashing cache and trajectory keys.
 * Pre-filled `<input type="date">`, `<input type="time">`, and `<input type="datetime-local">` controls are normalized, cleared, and overwritten reliably; unchanged-DOM action loops inject a `stuckAction` recovery hint and stop early with `reason: 'no-progress'` at `maxNoProgressSteps` (default 3). `RunResult.timings` reports `totalMs`, `observationMs`, `providerMs`, `actionMs`, `waitMs`, and `replayMs`.
+
+## Fast MCP Tools, Batch Execution & Diagnostics
+
+- **Adaptive MCP Tool Catalog (`--tool-profile=full|compact|minimal`)**: Reduce MCP startup tool-definition tokens by 70–90% without losing any command. `compact` exposes core tools + `browser_tools` / `browser_query` / `browser_execute`; `minimal` exposes only those 3 gateway tools + `browser_close`. (`full` remains the default.)
+- **Multi-step batching (`browser_batch_execute`)**: Execute up to 50 sequential commands in one round-trip with `stopOnFirstError` (default `true`) or continue-on-error, respecting `--caps`.
+- **Incremental diffs & fast inspection**: `browser_snapshot_diff` returns only added/removed/changed elements and texts since the previous snapshot; `browser_find_elements` filters live snapshot refs by role/text/tag/fieldName/inputType/disabled; `browser_diagnose` returns DOM/form/iframe/dialog counts, visible modals, headings, console errors, and failed requests in one call.
+- **JPEG quality & automatic secret redaction**: `take_screenshot` accepts `quality` (1–100) for JPEG captures, and MCP text/structured responses automatically mask Bearer tokens, JWTs, and common API keys.
+- **Codegen eject & self-contained HTML reports**: Run `jev-browser export-playwright <trajectory.sqlite|json> [key]` to export zero-LLM Playwright tests, or `writeRunReport()` for standalone HTML run reports.

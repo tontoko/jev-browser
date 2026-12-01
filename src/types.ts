@@ -239,3 +239,43 @@ export interface ExtractResult<T> {
   decision?: Omit<DecisionResult, 'answers'>;
   decisions?: Omit<DecisionResult, 'answers'>[];
 }
+
+export interface FindElementsQuery {
+  role?: string;
+  text?: string;
+  tag?: string;
+  fieldName?: string;
+  inputType?: string;
+  disabled?: boolean;
+  limit?: number;
+}
+export interface FindElementsResult {
+  url: string;
+  title: string;
+  total: number;
+  elements: ElementInfo[];
+}
+export interface DiagnoseResult {
+  url: string;
+  title: string;
+  readyState: string;
+  counts: {
+    elements: number;
+    texts: number;
+    frames: number;
+    forms: number;
+    inputs: number;
+    buttons: number;
+    links: number;
+    iframes: number;
+    dialogs: number;
+  };
+  modals: string[];
+  headings: string[];
+  activeElement: { tag: string; id: string; role: string; name: string } | null;
+  consoleErrors: unknown[];
+  consoleWarnings: number;
+  failedRequests: unknown[];
+  truncated: boolean;
+  durationMs: number;
+}

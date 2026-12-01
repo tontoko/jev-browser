@@ -64,6 +64,7 @@ Options:
   --screen-follow-popups     With --screen-only: a new tab the page opens becomes the observed page
   --model NAME  --provider jev|openai  --base-url URL  --idle-timeout-ms N  --help  --version
   --trajectory-file FILE  --decision-cache-file FILE (.json or .sqlite/.db)
+  --tool-profile full|compact|minimal  MCP startup tool catalog profile (default full)
   --vision-base-url URL  --vision-model NAME
                              Opt-in screen_decide: an OpenAI-compatible Chat Completions
                              endpoint (https, or http to loopback) and image-capable model.
@@ -109,7 +110,7 @@ async function main(): Promise<void> {
     process.stdout.write(records.map(r => exportPlaywrightCode(r)).join('\n'));
     return;
   }
-  if (name === 'mcp') { startMcpStdio(options, values.url, capabilities); return; }
+  if (name === 'mcp') { startMcpStdio(options, values.url, capabilities, values['tool-profile'] as 'full' | 'compact' | 'minimal' | undefined); return; }
   if (name === 'sessions') { await write({ ok: true, result: await listSessions() }); return; }
   if (name === 'open') {
     const result = await openSession(values.session ?? 'default', options, words[0] ?? values.url, positive(values['idle-timeout-ms'], '--idle-timeout-ms'), capabilities);
@@ -127,7 +128,7 @@ async function main(): Promise<void> {
     // A named session enforces the capabilities fixed when it was opened.
     if (session) return sendSession(session, request, signal);
     if (!browser!.screenOnly) requireCapability(capabilities, request.command);
-    return executeCommand(browser!, request, signal);
+    return executeCommand(browser!, request, signal, capabilities);
   };
   try {
     if (values.url && !['goto', 'navigate'].includes(name!)) {

@@ -22,7 +22,7 @@ import { judgeFromScreen, screenJudge, validateJudgeRequest, type ScreenJudge, t
 import { decideFromScreen, imageUnderstanding, validateVisualRequest, type ImageUnderstanding, type ScreenDecideRequest, type VisualDecisionResult } from './image-understanding.js';
 import { compareSemanticWork, elementEvidence, locateSemanticTargets, semanticThreshold } from './semantic.js';
 import { parseNative, nativeSchemas, nativeReadOnly, type NativeCommand } from './native-schemas.js';
-import type { ActionPlan, ActOptions, ActResult, BrowserOptions, BrowserLaunchOptions, ExtractResult, ExtractOptions, GoalCheckpoint, OperationOptions, ResumeOptions, NetworkExpectation, RunAssertion, RunOptions, RunResult, RunValue, Snapshot, SemanticEvidence, SemanticLocateOptions, SemanticTarget, SemanticActual, SemanticCompareOptions, SemanticComparisonRequest, SemanticComparisonResult } from './types.js';
+import type { ActionPlan, ActOptions, ActResult, BrowserOptions, BrowserLaunchOptions, ExtractResult, ExtractOptions, GoalCheckpoint, OperationOptions, ResumeOptions, NetworkExpectation, RunAssertion, RunOptions, RunResult, RunValue, Snapshot, SemanticEvidence, SemanticLocateOptions, SemanticTarget, SemanticActual, SemanticCompareOptions, SemanticComparisonRequest, SemanticComparisonResult , DiagnoseResult, FindElementsQuery, FindElementsResult } from './types.js';
 
 interface Operation { signal: AbortSignal; budget: AbortSignal; deadline: number; timeoutMs: number; effect?: boolean }
 const pageLeases = new WeakMap<Page, JevBrowser>();
@@ -417,6 +417,100 @@ export class JevBrowser {
     const prev = this.previousSnapshot;
     const current = await this.snapshot(options);
     return diffSnapshots(prev, current);
+  }
+  /** Captures a fresh snapshot and returns elements matching lightweight role/text/tag/attribute filters. */
+  async findElements(query: FindElementsQuery = {}, options: OperationOptions = {}): Promise<FindElementsResult> {
+    const snap = await this.snapshot(options);
+    const role = query.role?.trim().toLowerCase();
+    const text = query.text?.trim().toLowerCase();
+    const tag = query.tag?.trim().toLowerCase();
+    const fieldName = query.fieldName?.trim().toLowerCase();
+    const inputType = query.inputType?.trim().toLowerCase();
+    const limit = Math.min(Math.max(query.limit ?? 20, 1), 200);
+    const matched = snap.elements.filter(el => {
+      if (role && el.role.toLowerCase() !== role) return false;
+      if (tag && el.tag.toLowerCase() !== tag) return false;
+      if (inputType && el.inputType.toLowerCase() !== inputType) return false;
+      if (query.disabled !== undefined && el.disabled !== query.disabled) return false;
+      if (fieldName && !(el.fieldName ?? "").toLowerCase().includes(fieldName)) return false;
+      if (text) {
+        const hay = [el.name, el.context, el.fieldName ?? "", el.formName ?? ""].join(" ").toLowerCase();
+        if (!hay.includes(text)) return false;
+      }
+      return true;
+    });
+    return { url: snap.url, title: snap.title, total: matched.length, elements: matched.slice(0, limit) };
+  }
+  /** Single-call page diagnostic: DOM structure, visible modals, headings, console errors, and failed requests. */
+  async diagnose(options: OperationOptions = {}): Promise<DiagnoseResult> {
+    const started = performance.now();
+    const snap = await this.snapshot(options);
+    const domInfo = await this.exclusive(options, async () => {
+      const frames = this.page.frames().length;
+      const stats = await this.page.evaluate(() => {
+        const dialogs = Array.from(document.querySelectorAll("dialog[open], [role=dialog], [role=alertdialog], [aria-modal=true]"))
+          .filter(el => {
+            const style = window.getComputedStyle(el);
+            return style.display !== "none" && style.visibility !== "hidden" && style.opacity !== "0";
+          });
+        const modals = dialogs.slice(0, 5).map(el => (el.getAttribute("aria-label") || el.textContent || "").replace(/\s+/g, " ").trim().slice(0, 140)).filter(Boolean);
+        const headings = Array.from(document.querySelectorAll("h1, h2, h3"))
+          .map(h => (h.textContent || "").replace(/\s+/g, " ").trim())
+          .filter(Boolean)
+          .slice(0, 10);
+        const ae = document.activeElement;
+        const activeElement = ae && ae !== document.body ? {
+          tag: ae.tagName.toLowerCase(),
+          id: ae.id || "",
+          role: ae.getAttribute("role") || "",
+          name: (ae.getAttribute("aria-label") || (ae as HTMLInputElement).name || "").slice(0, 80),
+        } : null;
+        return {
+          readyState: document.readyState,
+          forms: document.forms.length,
+          inputs: document.querySelectorAll("input, textarea, select").length,
+          buttons: document.querySelectorAll("button, [role=button], input[type=submit], input[type=button]").length,
+          links: document.querySelectorAll("a[href]").length,
+          iframes: document.querySelectorAll("iframe").length,
+          dialogs: dialogs.length,
+          modals,
+          headings,
+          activeElement,
+        };
+      });
+      return { frames, ...stats };
+    }, "diagnose");
+    const consoleRes = await this.native({ command: "console_messages", level: "warning" }, options);
+    const messages = (consoleRes.messages as Array<{ type?: string }> | undefined) ?? [];
+    const consoleErrors = messages.filter(m => m.type === "error").slice(-20);
+    const consoleWarnings = messages.filter(m => m.type === "warning" || m.type === "warn").length;
+    const netRes = await this.native({ command: "network_requests" }, options);
+    const requests = (netRes.requests as Array<{ status?: number; failure?: string }> | undefined) ?? [];
+    const failedRequests = requests.filter(r => (typeof r.status === "number" && r.status >= 400) || Boolean(r.failure)).slice(-20);
+    return {
+      url: snap.url,
+      title: snap.title,
+      readyState: domInfo.readyState,
+      counts: {
+        elements: snap.elements.length,
+        texts: snap.texts.length,
+        frames: domInfo.frames,
+        forms: domInfo.forms,
+        inputs: domInfo.inputs,
+        buttons: domInfo.buttons,
+        links: domInfo.links,
+        iframes: domInfo.iframes,
+        dialogs: domInfo.dialogs,
+      },
+      modals: domInfo.modals,
+      headings: domInfo.headings,
+      activeElement: domInfo.activeElement,
+      consoleErrors,
+      consoleWarnings,
+      failedRequests,
+      truncated: snap.truncated,
+      durationMs: Math.round(performance.now() - started),
+    };
   }
   async locateSemantic(description: string, options: SemanticLocateOptions = {}): Promise<SemanticTarget> {
     return (await this.locateSemanticBatch([description],options))[0]!;
