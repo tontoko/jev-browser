@@ -51,7 +51,7 @@ Options:
   --exclude CSS (repeatable)  Leave matching subtrees out of this command's observation
   --browser chromium|firefox|webkit  --headed
   --cdp-endpoint URL  --ws-endpoint URL  --user-data-dir DIR
-  --storage-state FILE  --output-dir DIR
+  --storage-state FILE  --storage-state-ttl-ms N  --safety-policy-file FILE  --output-dir DIR
   --file-root DIR            Upload read root (repeatable); uploads are refused without one.
                              --file-root . allows the working directory
   --caps LIST                Enable opt-in tools, comma-separated: storage (cookies, storage,
@@ -80,7 +80,7 @@ JEV_API_KEY (or TYPESAFE_API_KEY) for hosted Jev, or a compatible JEV_BASE_URL,
 which never receives hosted keys: set JEV_ENDPOINT_API_KEY if it needs one.
 Sessions and continuation IDs are local to the current directory and running
 browser core.
-Exit codes: 0 succeeded, 1 error, 2 stopped/unverified run or pending dialog.
+Exit codes: 0 succeeded, 1 error, 2 stopped/unverified/audit-failed/pending dialog, 3 self-healed (strictHeal).
 Mutation failures are never automatically retried. Input values may appear on the page.
 `;
 async function write(value: unknown): Promise<void> {
@@ -154,7 +154,9 @@ async function main(): Promise<void> {
       }
     } else {
       const result = await execute(request!); await write({ ok: true, result });
-      if ('status' in result && ['stopped', 'unverified', 'dialog'].includes(String(result.status))) process.exitCode = 2;
+      if ('status' in result && String(result.status) === 'healed') process.exitCode = 3;
+      else if ('status' in result && ['stopped', 'unverified', 'dialog'].includes(String(result.status))) process.exitCode = 2;
+      else if ('passed' in result && result.passed === false) process.exitCode = 2;
     }
   } finally {
     process.off('SIGINT', interrupt); process.off('SIGTERM', interrupt); await browser?.close();

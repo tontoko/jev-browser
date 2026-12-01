@@ -23,7 +23,8 @@ const esc = (value: unknown): string =>
 export function renderRunReportHtml(result: RunResult, meta: RunReportMeta = {}): string {
   const title = meta.title ?? 'jev-browser Run Report';
   const generatedAt = meta.generatedAt ?? new Date().toISOString();
-  const statusColor = result.status === 'complete' ? '#16a34a' : result.status === 'unverified' ? '#d97706' : '#dc2626';
+  const isHealed = result.status === 'healed' || result.replay?.verdict === 'healed';
+  const statusColor = isHealed ? '#d97706' : result.status === 'complete' ? '#16a34a' : result.status === 'unverified' ? '#d97706' : '#dc2626';
   const replayLabel = result.replay
     ? result.replay.hit
       ? result.replay.repairedSteps
@@ -57,6 +58,24 @@ export function renderRunReportHtml(result: RunResult, meta: RunReportMeta = {})
     ? `<section><h2>Matched Network Responses</h2><table><thead><tr><th>Method</th><th>Status</th><th>URL</th></tr></thead><tbody>${result.matchedNetwork
         .map(n => `<tr><td><code>${esc(n.method)}</code></td><td>${n.status}</td><td><code>${esc(n.url)}</code></td></tr>`)
         .join('')}</tbody></table></section>`
+    : '';
+
+  const healsSection = result.replay?.heals?.length
+    ? `<section style="border:1px solid #d9770688;border-radius:8px;padding:12px;margin-top:16px"><h2>HEALED Locator Diff Patches (${result.replay.heals.length})</h2><table><thead><tr><th>Step</th><th>Kind</th><th>Before (Recorded)</th><th>After (Healed)</th><th>Conf</th></tr></thead><tbody>${result.replay.heals
+        .map(h => `<tr><td>${h.stepIndex + 1}</td><td><code>${esc(h.kind)}</code></td><td><code>- ${esc(h.playwrightPatch.before)}</code></td><td><code>+ ${esc(h.playwrightPatch.after)}</code></td><td>${(h.confidence * 100).toFixed(0)}%</td></tr>`)
+        .join('')}</tbody></table></section>`
+    : '';
+
+  const designSection = result.designAudit
+    ? `<section><h2>Design Audit (${result.designAudit.passed ? 'PASSED' : 'FAILED'} · Score ${result.designAudit.score}/100)</h2><p>Errors: ${result.designAudit.totalErrors}, Warnings: ${result.designAudit.totalWarnings}</p></section>`
+    : '';
+
+  const perfSection = result.perfAudit
+    ? `<section><h2>Performance &amp; Server-Timing (${result.perfAudit.passed ? 'PASSED' : 'VIOLATIONS'})</h2><p>TTFB: ${result.perfAudit.timing.ttfbMs}ms · LCP: ${result.perfAudit.timing.lcpMs ?? '—'}ms · FPS: ${result.perfAudit.animation.fps} · 4xx: ${result.perfAudit.health.http4xxCount} · 5xx: ${result.perfAudit.health.http5xxCount} · Console Errors: ${result.perfAudit.health.consoleErrorCount}</p>${Object.keys(result.perfAudit.serverTimingSummary).length ? `<table><thead><tr><th>Server-Timing Metric</th><th>Count</th><th>Max (ms)</th><th>Total (ms)</th></tr></thead><tbody>${Object.entries(result.perfAudit.serverTimingSummary).map(([k, v]) => `<tr><td><code>${esc(k)}</code></td><td>${v.count}</td><td>${v.maxMs}</td><td>${v.totalMs}</td></tr>`).join('')}</tbody></table>` : ''}</section>`
+    : '';
+
+  const policySection = result.blockedPolicyEvents?.length
+    ? `<section><h2>Safety Policy Blocked Events (${result.blockedPolicyEvents.length})</h2><ul>${result.blockedPolicyEvents.map(ev => `<li><code>${esc(ev.method)} ${esc(ev.url)}</code> — ${esc(ev.reason)}</li>`).join('')}</ul></section>`
     : '';
 
   const errorsSection = result.consoleErrors?.length
@@ -111,6 +130,10 @@ export function renderRunReportHtml(result: RunResult, meta: RunReportMeta = {})
     <tbody>${stepRows || '<tr><td colspan="6">No steps executed.</td></tr>'}</tbody>
   </table>
 </section>
+${healsSection}
+${designSection}
+${perfSection}
+${policySection}
 ${auditSection}
 ${judgeSection}
 ${networkSection}

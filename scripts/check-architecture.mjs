@@ -46,7 +46,7 @@ check('no-debug-console-log', () => {
 
 // 4. Clean module boundaries: lab modules must stay self-contained without importing browser.ts or mcp.ts (no circular deps)
 check('no-lab-circular-deps', () => {
-  for (const file of ['src/gpu-lab.ts', 'src/design-audit.ts', 'src/perf-audit.ts', 'src/compact.ts', 'src/redact.ts']) {
+  for (const file of ['src/gpu-lab.ts', 'src/design-audit.ts', 'src/perf-audit.ts', 'src/compact.ts', 'src/redact.ts', 'src/safety-policy.ts']) {
     const src = readFileSync(file, 'utf8');
     assert.equal(/from\s+['"]\.\/(browser|mcp|commands|cli)\.js['"]/.test(src), false, `${file} must not import browser/mcp/commands/cli`);
   }

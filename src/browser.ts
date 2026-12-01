@@ -3,6 +3,7 @@ import { diffSnapshots, type SnapshotDiff } from './snapshot-diff.js';
 import { GPU_INSPECT_INIT_SCRIPT, gpuLaunchArgs, inspectCanvas, inspectGpuInfo, type CanvasInspectOptions, type CanvasInspectResult, type GpuInfoResult } from './gpu-lab.js';
 import { applyPreviewCss, runDesignAudit, type DesignAuditOptions, type DesignAuditResult } from './design-audit.js';
 import { runPerfAudit, type PerfAuditOptions, type PerfAuditResult } from './perf-audit.js';
+import { checkStorageStateFreshness, evaluateSafetyPolicy, matchesAllowedDomain, type BlockedPolicyEvent } from './safety-policy.js';
 import { SqliteDecisionCache, SqliteTrajectoryStore, isSqlitePath } from './sqlite-store.js';
 import { JsonFileTrajectoryStore, actTrajectoryKeyFor, attemptTrajectoryReplay, buildReplayedRunResult, extractTrajectory, trajectoryKeyFor, type TrajectoryStore } from './trajectory.js';
 import { runGoal, type PendingCommitState, type RunSeed, type ResolvedInput } from './runner.js';
@@ -90,22 +91,6 @@ const pageOrigin = (page: Page): string => new URL(page.url()).origin;
 const unknownNonCommit = (result: RunResult): boolean => !!result.effects?.some(effect=>effect.kind!=='commit'&&effect.status==='unknown');
 
 /** One Page and one decision/execution loop, shared by SDK, CLI and MCP. */
-export function matchesAllowedDomain(url: string, allowedDomains: readonly string[]): boolean {
-  let host: string;
-  try { host = new URL(url).hostname.toLowerCase(); } catch { return false; }
-  for (const raw of allowedDomains) {
-    const pattern = raw.trim().toLowerCase().replace(/^https?:\/\//, "").split("/")[0]?.split(":")[0] ?? "";
-    if (!pattern) continue;
-    if (pattern.startsWith("*.")) {
-      const suffix = pattern.slice(2);
-      if (host === suffix || host.endsWith("." + suffix)) return true;
-    } else if (host === pattern) {
-      return true;
-    }
-  }
-  return false;
-}
-
 export class JevBrowser {
   private currentPage: Page;
   private readonly leasedPages = new Set<Page>();
@@ -136,6 +121,7 @@ export class JevBrowser {
   private policyRouteCleanup?: () => Promise<void>;
   private lastScreenshotHash?: string;
   private previousPerfAudit?: PerfAuditResult;
+  private readonly blockedPolicyEvents: BlockedPolicyEvent[] = [];
 
   constructor(options: BrowserOptions) {
     // A Page from another Playwright build (Cloudflare Browser Run through @cloudflare/playwright) is attached by attachExternal,
@@ -168,7 +154,7 @@ export class JevBrowser {
       resolve: (target, frame) => this.resolveNative(target, frame),
       validateURL: async url => { await this.ensureNetworkPolicies(); return this.validURL(url); },
     }, this.options);
-    if (this.options.blockResources?.length || this.options.allowedDomains?.length || this.options.gpuInspect || this.options.gpu) {
+    if (this.options.blockResources?.length || this.options.allowedDomains?.length || this.options.safetyPolicy || this.options.gpuInspect || this.options.gpu) {
       this.policyReady = this.installNetworkPolicies();
       void this.policyReady.catch(() => undefined);
     }
@@ -180,7 +166,8 @@ export class JevBrowser {
     if (this.options.gpuInspect || this.options.gpu) {
       await context.addInitScript({ content: GPU_INSPECT_INIT_SCRIPT }).catch(() => undefined);
     }
-    if (!blocked.size && !allowed.length) return;
+    const safetyPolicy = this.options.safetyPolicy;
+    if (!blocked.size && !allowed.length && !safetyPolicy) return;
     const handler = async (route: import("playwright-core").Route) => {
       const req = route.request();
       if (blocked.size && blocked.has(req.resourceType())) {
@@ -190,6 +177,15 @@ export class JevBrowser {
       if (allowed.length && req.isNavigationRequest()) {
         const reqUrl = req.url();
         if ((reqUrl.startsWith("http://") || reqUrl.startsWith("https://")) && !matchesAllowedDomain(reqUrl, allowed)) {
+          await route.abort("blockedbyclient").catch(() => undefined);
+          return;
+        }
+      }
+      if (safetyPolicy) {
+        const reason = evaluateSafetyPolicy(safetyPolicy, { url: req.url(), method: req.method(), isNavigation: req.isNavigationRequest() });
+        if (reason) {
+          this.blockedPolicyEvents.push({ timestamp: new Date().toISOString(), method: req.method(), url: publicURL(req.url()), reason });
+          if (this.blockedPolicyEvents.length > 50) this.blockedPolicyEvents.shift();
           await route.abort("blockedbyclient").catch(() => undefined);
           return;
         }
@@ -228,6 +224,14 @@ export class JevBrowser {
     const { chromium, firefox, webkit } = await import(playwrightCoreModule) as typeof import('playwright-core');
     const type = { chromium, firefox, webkit }[name as 'chromium' | 'firefox' | 'webkit'];
     const start = <T>(open: () => Promise<T>): Promise<T> => open().catch(error => { throw launchError(error, name); });
+    if (typeof options.storageState === 'string' && options.storageStateTtlMs !== undefined) {
+      const check = checkStorageStateFreshness(options.storageState, options.storageStateTtlMs);
+      if (!check.fresh) {
+        throw new BrowserError('CONFIG', check.exists
+          ? `Saved storageState expired (age ${check.ageMs} ms > TTL ${check.ttlMs} ms): ${check.path}`
+          : `Saved storageState file not found: ${check.path}`);
+      }
+    }
     const contextOptions = { ...options.contextOptions, ...(options.storageState ? { storageState: options.storageState } : {}) };
     if (options.userDataDir) {
       const context = await start(() => type.launchPersistentContext(options.userDataDir!, { ...contextOptions, headless: options.headless ?? true, ...options.launchOptions }));
@@ -270,6 +274,13 @@ export class JevBrowser {
     if (!['http:', 'https:'].includes(parsed.protocol)) throw new BrowserError('INVALID_URL', 'Only HTTP(S) navigation is supported.');
     if (this.options.allowedDomains?.length && !matchesAllowedDomain(parsed.href, this.options.allowedDomains)) {
       throw new BrowserError('ACTION_DENIED', `Navigation to ${parsed.hostname} is blocked by allowedDomains.`);
+    }
+    if (this.options.safetyPolicy) {
+      const reason = evaluateSafetyPolicy(this.options.safetyPolicy, { url: parsed.href, method: 'GET', isNavigation: true });
+      if (reason) {
+        this.blockedPolicyEvents.push({ timestamp: new Date().toISOString(), method: 'GET', url: publicURL(parsed.href), reason });
+        throw new BrowserError('ACTION_DENIED', reason);
+      }
     }
     return parsed.href;
   }
@@ -665,11 +676,20 @@ export class JevBrowser {
   }
   /** Measures Core Web Vitals, rAF FPS/jank, asset transfer breakdown, optional mobile CPU throttling, and baseline diff. */
   async perfAudit(options: OperationOptions & PerfAuditOptions = {}): Promise<PerfAuditResult> {
+    const consoleRes = await this.native({ command: "console_messages", level: "error" }, options).catch(() => ({ messages: [] }));
+    const consoleErrors = ((consoleRes.messages as Array<{ text?: string }> | undefined) ?? []).map(m => String(m.text ?? "")).filter(Boolean);
+    const netRes = await this.native({ command: "network_requests" }, options).catch(() => ({ requests: [] }));
+    const failedRequests = ((netRes.requests as Array<{ url: string; method?: string; status?: number; failure?: string }> | undefined) ?? [])
+      .filter(r => (typeof r.status === "number" && r.status >= 400) || Boolean(r.failure));
     return this.exclusive(options, async () => {
-      const result = await runPerfAudit(this.page, options, this.previousPerfAudit);
+      const result = await runPerfAudit(this.page, options, this.previousPerfAudit, { consoleErrors, failedRequests });
       this.previousPerfAudit = result;
       return result;
     }, "perf_audit");
+  }
+  /** Returns any requests or navigations blocked by the active SafetyPolicy. */
+  getBlockedPolicyEvents(): BlockedPolicyEvent[] {
+    return [...this.blockedPolicyEvents];
   }
   /** Single-call page diagnostic: DOM structure, visible modals, headings, console errors, and failed requests. */
   async diagnose(options: OperationOptions = {}): Promise<DiagnoseResult> {
@@ -1037,7 +1057,7 @@ export class JevBrowser {
         replayedSteps = attempt.steps;
         replayedAppliedInputs = attempt.appliedInputPaths;
         if (attempt.completed) {
-          result = buildReplayedRunResult(trajKey, attempt.steps, options, replayMs, attempt.repairedSteps, attempt.repairUsage);
+          result = buildReplayedRunResult(trajKey, attempt.steps, options, replayMs, attempt.repairedSteps, attempt.repairUsage, attempt.heals);
           if (attempt.repairedSteps > 0 && trajRecord && attempt.steps.length) {
             await trajStore.set(trajKey, extractTrajectory(trajKey, instruction, startURL, attempt.steps, trajNormalize));
           }
@@ -1091,7 +1111,7 @@ export class JevBrowser {
     const {result,error,pendingUnknown,verifiedActionKeys,carried,resolutions}=execution;
     const finish=(value:RunResult):RunResult=>{if(error){error.partial=value;throw error;}return value;};
     // A closed Page cannot be resumed, so no continuation is kept for it.
-    if(result.status==='complete'||this.page.isClosed()){if(existingId)this.dropContinuation(existingId);return finish(result);}
+    if(result.status==='complete'||result.status==='healed'||this.page.isClosed()){if(existingId)this.dropContinuation(existingId);return finish(result);}
     const checkpoints=result.checkpoints??[];
     // Carried wizard input needs no checkpoint: resume first re-checks its paused view.
     const resumableMissing=(checkpoints.length>0||!!carried)&&!unknownNonCommit(result);
@@ -1177,10 +1197,15 @@ export class JevBrowser {
     }
     if (networkSpecs.length && matchedNetwork.length) result.matchedNetwork = matchedNetwork;
     if ((options.captureConsoleErrors || result.status !== 'complete') && consoleErrors.length) result.consoleErrors = consoleErrors;
-    if (result.status === 'complete' && options.postAudit?.length) {
+    const succeeded = result.status === 'complete' || result.status === 'healed';
+    if (this.blockedPolicyEvents.length) result.blockedPolicyEvents = [...this.blockedPolicyEvents];
+    if (succeeded && options.postAudit?.length) {
       result.audit = await this.assertSemanticBatch(options.postAudit, { signal: options.signal, scope: options.scope, timeoutMs: options.timeoutMs });
     }
-    if (result.status === 'complete' && options.postJudge) {
+    if (succeeded && options.postAuditPreset) {
+      result.designAudit = await this.designAudit({ preset: options.postAuditPreset, signal: options.signal, timeoutMs: options.timeoutMs });
+    }
+    if (succeeded && options.postJudge) {
       const { requireAllPass, ...judgeReq } = options.postJudge;
       result.judge = await this.screenJudge(judgeReq, { signal: options.signal, timeoutMs: options.timeoutMs });
       if (requireAllPass && !result.judge.passed) {

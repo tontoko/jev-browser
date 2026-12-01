@@ -11,7 +11,7 @@ const VIEWPORT_SIZES: Record<ViewportPreset, { width: number; height: number }> 
 };
 
 export interface DesignIssue {
-  kind: 'horizontal_overflow' | 'text_clipped' | 'element_overlap' | 'low_contrast' | 'small_touch_target' | 'broken_image' | 'tiny_font';
+  kind: 'horizontal_overflow' | 'text_clipped' | 'element_overlap' | 'low_contrast' | 'small_touch_target' | 'broken_image' | 'tiny_font' | 'sticky_occlusion' | 'reduced_motion_ignored';
   severity: 'error' | 'warning';
   selector: string;
   component?: string;
@@ -44,8 +44,10 @@ export interface DesignAuditResult {
 }
 
 export interface DesignAuditOptions {
+  preset?: 'mobile-one-hand';
   viewports?: readonly ViewportPreset[];
   colorSchemes?: readonly ColorSchemePreset[];
+  checkReducedMotion?: boolean;
   maxIssues?: number;
 }
 
@@ -228,6 +230,55 @@ async function auditCurrentView(page: Page, colorScheme: string, maxIssues: numb
       }
     }
 
+    // 6b. Sticky/fixed occlusion check (sticky bar covering interactive button/input center)
+    const stickyEls = allElements.filter(el => {
+      const st = window.getComputedStyle(el);
+      if (st.display === "none" || st.visibility === "hidden" || Number(st.opacity) === 0) return false;
+      return st.position === "fixed" || st.position === "sticky";
+    });
+    if (stickyEls.length) {
+      for (const item of interactiveRects) {
+        if (issues.length >= limit) break;
+        if (stickyEls.some(s => s !== item.el && s.contains(item.el))) continue;
+        const cx = item.rect.left + item.rect.width / 2;
+        const cy = item.rect.top + item.rect.height / 2;
+        if (cx < 0 || cy < 0 || cx > vw || cy > vh) continue;
+        const topEl = document.elementFromPoint(cx, cy);
+        if (topEl && topEl !== item.el && !item.el.contains(topEl)) {
+          const occluder = stickyEls.find(s => s !== item.el && !item.el.contains(s) && (s === topEl || s.contains(topEl)));
+          if (occluder) {
+            push({
+              kind: "sticky_occlusion",
+              severity: "error",
+              selector: item.sel,
+              message: `Interactive control is covered by sticky/fixed element ${shortSelector(occluder)} at viewport (${Math.round(cx)}, ${Math.round(cy)}).`,
+              styles: { occluder: shortSelector(occluder), position: window.getComputedStyle(occluder).position },
+            });
+          }
+        }
+      }
+    }
+
+    // 6c. Reduced-motion check when prefers-reduced-motion: reduce is active
+    if (window.matchMedia?.("(prefers-reduced-motion: reduce)").matches) {
+      for (const el of allElements) {
+        if (issues.length >= limit) break;
+        const st = window.getComputedStyle(el);
+        if (st.display === "none" || st.visibility === "hidden") continue;
+        const animName = st.animationName;
+        const durSec = Number.parseFloat(st.animationDuration || "0");
+        if (animName && animName !== "none" && st.animationPlayState === "running" && durSec > 0.05) {
+          push({
+            kind: "reduced_motion_ignored",
+            severity: "warning",
+            selector: shortSelector(el),
+            message: `CSS animation "${animName}" (${st.animationDuration}) still runs under prefers-reduced-motion: reduce.`,
+            styles: { animationName: animName, animationDuration: st.animationDuration, animationIterationCount: st.animationIterationCount },
+          });
+        }
+      }
+    }
+
     // 7. Pairwise overlap among interactive controls (skip ancestor/descendant)
     for (let i = 0; i < interactiveRects.length && issues.length < limit; i++) {
       for (let j = i + 1; j < interactiveRects.length && issues.length < limit; j++) {
@@ -277,9 +328,46 @@ export async function runDesignAudit(page: Page, options: DesignAuditOptions = {
   const colorSchemes = options.colorSchemes?.length ? [...options.colorSchemes] : undefined;
   const runs: DesignAuditSnapshot[] = [];
 
-  if (!viewports && !colorSchemes) {
-    const scheme = await page.evaluate(() => window.matchMedia?.('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
-    runs.push(await auditCurrentView(page, scheme, maxIssues));
+  if (options.preset === 'mobile-one-hand') {
+    const origViewport = page.viewportSize();
+    const origScrollY = await page.evaluate(() => window.scrollY).catch(() => 0);
+    try {
+      await page.setViewportSize({ width: 390, height: 844 });
+      await page.emulateMedia({ reducedMotion: 'reduce' });
+      await page.evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))));
+      const scheme = await page.evaluate(() => window.matchMedia?.('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
+      runs.push(await auditCurrentView(page, scheme, maxIssues));
+      // Also check mid-scroll sticky occlusion if the page is scrollable
+      const maxScroll = await page.evaluate(() => Math.max(0, document.documentElement.scrollHeight - window.innerHeight));
+      if (maxScroll > 120) {
+        await page.evaluate(y => window.scrollTo(0, y), Math.min(240, maxScroll));
+        await page.evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))));
+        const scrolledRun = await auditCurrentView(page, scheme, maxIssues);
+        // Merge any new sticky_occlusion issues found after scroll into the primary run
+        const seen = new Set(runs[0]!.issues.map(i => `${i.kind}:${i.selector}`));
+        for (const issue of scrolledRun.issues) {
+          if (issue.kind === 'sticky_occlusion' && !seen.has(`${issue.kind}:${issue.selector}`)) {
+            runs[0]!.issues.push(issue);
+            runs[0]!.summary.errors++;
+            runs[0]!.summary.byKind[issue.kind] = (runs[0]!.summary.byKind[issue.kind] ?? 0) + 1;
+            runs[0]!.passed = false;
+            runs[0]!.score = Math.max(0, runs[0]!.score - 15);
+          }
+        }
+      }
+    } finally {
+      await page.evaluate(y => window.scrollTo(0, y), origScrollY).catch(() => undefined);
+      if (origViewport) await page.setViewportSize(origViewport).catch(() => undefined);
+      await page.emulateMedia({ reducedMotion: null }).catch(() => undefined);
+    }
+  } else if (!viewports && !colorSchemes) {
+    if (options.checkReducedMotion) await page.emulateMedia({ reducedMotion: 'reduce' });
+    try {
+      const scheme = await page.evaluate(() => window.matchMedia?.('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
+      runs.push(await auditCurrentView(page, scheme, maxIssues));
+    } finally {
+      if (options.checkReducedMotion) await page.emulateMedia({ reducedMotion: null }).catch(() => undefined);
+    }
   } else {
     const origViewport = page.viewportSize();
     const vpList = viewports ?? [undefined];

@@ -346,11 +346,29 @@ async function repairStepTarget(
   }
 }
 
+export interface HealEvent {
+  stepIndex: number;
+  kind: ActionKind;
+  before: SemanticLocatorSpec;
+  after: { role: string; name: string; tag: string; fieldName?: string; formName?: string };
+  confidence: number;
+  playwrightPatch: { before: string; after: string };
+}
+
+function formatLocatorPatch(spec: { role?: string; name?: string; tag?: string; fieldName?: string }): string {
+  const q = (s: string) => JSON.stringify(s);
+  if (spec.role && spec.name) return `page.getByRole(${q(spec.role)}, { name: ${q(spec.name)}, exact: true })`;
+  if (spec.fieldName) return `page.locator(${q(`[name=${JSON.stringify(spec.fieldName)}]`)})`;
+  if (spec.role) return `page.getByRole(${q(spec.role)})`;
+  return `page.locator(${q(spec.tag || "*")})`;
+}
+
 export interface ReplayAttemptResult {
   completed: boolean;
   steps: ActResult[];
   appliedInputPaths: string[];
   repairedSteps: number;
+  heals: HealEvent[];
   repairUsage: { requests: number; inputTokens: number; outputTokens: number; providerMs: number };
   failedStepIndex?: number;
 }
@@ -375,8 +393,9 @@ export async function attemptTrajectoryReplay(
   const replayedSteps: ActResult[] = [];
   const appliedInputPaths = new Set<string>();
   let repairedSteps = 0;
+  const heals: HealEvent[] = [];
   const repairUsage = { requests: 0, inputTokens: 0, outputTokens: 0, providerMs: 0 };
-  const fail = (failedStepIndex: number): ReplayAttemptResult => ({ completed: false, steps: replayedSteps, appliedInputPaths: [...appliedInputPaths], repairedSteps, repairUsage, failedStepIndex });
+  const fail = (failedStepIndex: number): ReplayAttemptResult => ({ completed: false, steps: replayedSteps, appliedInputPaths: [...appliedInputPaths], repairedSteps, heals, repairUsage, failedStepIndex });
   const captures = new Set<Captured>();
 
   let reusableCapture: Captured | undefined;
@@ -430,6 +449,23 @@ export async function attemptTrajectoryReplay(
           stepConfidence = repaired.confidence;
           stepModel = 'trajectory-repair';
           repairedSteps++;
+          heals.push({
+            stepIndex: i,
+            kind: step.kind,
+            before: step.locator,
+            after: {
+              role: repaired.element.role,
+              name: repaired.element.name,
+              tag: repaired.element.tag,
+              ...(repaired.element.fieldName ? { fieldName: repaired.element.fieldName } : {}),
+              ...(repaired.element.formName ? { formName: repaired.element.formName } : {}),
+            },
+            confidence: repaired.confidence,
+            playwrightPatch: {
+              before: formatLocatorPatch(step.locator),
+              after: formatLocatorPatch(repaired.element),
+            },
+          });
           repairUsage.requests++;
           repairUsage.inputTokens += repaired.usage?.input_tokens ?? 0;
           repairUsage.outputTokens += repaired.usage?.output_tokens ?? 0;
@@ -482,7 +518,7 @@ export async function attemptTrajectoryReplay(
       }
     }
 
-    return { completed: true, steps: replayedSteps, appliedInputPaths: [...appliedInputPaths], repairedSteps, repairUsage };
+    return { completed: true, steps: replayedSteps, appliedInputPaths: [...appliedInputPaths], repairedSteps, heals, repairUsage };
   } finally {
     await Promise.allSettled([...captures].map(c => c.dispose()));
   }
@@ -495,11 +531,13 @@ export function buildReplayedRunResult(
   replayMs = 0,
   repairedSteps = 0,
   repairUsage = { requests: 0, inputTokens: 0, outputTokens: 0, providerMs: 0 },
+  heals: HealEvent[] = [],
 ): RunResult {
   const inputs = options.values ? flattenInputs(options.values) : [];
+  const wasHealed = repairedSteps > 0 || heals.length > 0;
   return {
-    status: 'complete',
-    reason: options.until || options.expect ? 'verified' : 'ui-readback',
+    status: wasHealed && options.strictHeal ? 'healed' : 'complete',
+    reason: wasHealed && options.strictHeal ? 'self-healed' : (options.until || options.expect ? 'verified' : 'ui-readback'),
     steps,
     inputs: inputs.map(i => ({ path: i.path, applied: true, readback: false })),
     effects: steps.map(s => ({ id: s.plan.id, kind: s.plan.action.kind === 'fill' ? 'input' : 'advance', status: 'observed' })),
@@ -511,7 +549,7 @@ export function buildReplayedRunResult(
       outputTokens: repairUsage.outputTokens,
       providerMs: repairUsage.providerMs,
     },
-    replay: { hit: true, replayedSteps: steps.length - repairedSteps, repairedSteps, fallbackSteps: 0, key },
+    replay: { hit: true, replayedSteps: steps.length - repairedSteps, repairedSteps, fallbackSteps: 0, key, verdict: wasHealed ? 'healed' : 'pass', ...(heals.length ? { heals } : {}) },
     timings: { totalMs: Math.round(replayMs), observationMs: 0, providerMs: Math.round(repairUsage.providerMs), actionMs: Math.round(Math.max(0, replayMs - repairUsage.providerMs)), waitMs: 0, replayMs: Math.round(replayMs) },
     ...(options.until || options.expect
       ? { verification: { source: 'caller', basis: options.until ? 'condition' : 'assertion', readback: [], unobserved: inputs.map(i => i.path) } }

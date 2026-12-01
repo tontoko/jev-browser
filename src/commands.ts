@@ -71,7 +71,9 @@ export const commandSchemas = {
     timeoutMs,
   }).strict(),
   design_audit: z.object({
+    preset: z.enum(['mobile-one-hand']).optional().describe('Standard audit preset: mobile-one-hand checks 390x844 viewport, sticky-bar occlusion (initial + scrolled), <44px touch targets, horizontal overflow, and prefers-reduced-motion.'),
     viewports: z.array(z.enum(['mobile', 'tablet', 'desktop'])).min(1).max(3).optional().describe('Optional viewport presets to sweep (375px, 768px, 1440px); restores original viewport afterwards.'),
+    checkReducedMotion: z.boolean().optional().describe('Emulate prefers-reduced-motion: reduce and flag CSS animations that keep running.'),
     colorSchemes: z.array(z.enum(['light', 'dark'])).min(1).max(2).optional().describe('Optional color schemes to sweep (light, dark); restores original scheme afterwards.'),
     maxIssues: z.number().int().min(1).max(100).optional().describe('Maximum issues reported per viewport/scheme run (default 30, max 100).'),
     timeoutMs,
@@ -86,6 +88,13 @@ export const commandSchemas = {
     sampleFpsMs: z.number().int().min(100).max(2000).optional().describe('Duration in ms to sample rAF FPS and dropped frames (default 400, max 2000).'),
     throttle: z.enum(['none', 'mobile']).optional().describe('Apply CDP 4x CPU throttling for mobile emulation (default none).'),
     compareBaseline: z.boolean().optional().describe('Compare metrics against the previous perf_audit call in this session and return improved/regressed deltas.'),
+    budgets: z.object({
+      maxTtfbMs: positiveInteger.optional().describe('Fail budget if TTFB exceeds this many ms.'),
+      maxLcpMs: positiveInteger.optional().describe('Fail budget if LCP exceeds this many ms.'),
+      maxServerTimingMs: positiveInteger.optional().describe('Fail budget if any Server-Timing metric exceeds this many ms.'),
+      failOn5xx: z.boolean().optional().describe('Fail budget when any HTTP 5xx response occurred (default true).'),
+      failOnConsoleError: z.boolean().optional().describe('Fail budget when any console error occurred (default false).'),
+    }).strict().optional().describe('Optional latency and error budgets evaluated in the same pass.'),
     timeoutMs,
   }).strict(),
   read: z.object({
@@ -128,7 +137,7 @@ export const commandSchemas = {
     semanticInputs: z.record(z.string().regex(/^\/(?:[^~]|~[01])*$/),z.number().min(0).max(1)).optional().describe('JSON Pointer of a supplied value to a 0-1 threshold. Discloses that value so Jev may match it to differently worded options.'),
     scope: cssScope.describe('CSS selector limiting observation; refs are not accepted. Unlike browser_act, a scope matching nothing does not fail with SCOPE_NOT_FOUND.'), maxSteps: positiveInteger.optional().describe('Browser action budget (default 100).'), maxDecisions: positiveInteger.optional().describe('Decision request budget (default 32).'),
     decisionRetries: z.number().int().min(0).max(2).optional().describe('Retries per read-only decision request (default 2).'), settleTimeoutMs: positiveInteger.optional().describe('Longest wait for the page to settle after an action (default 2000).'), timeoutMs,
-    expect: z.union([nativeSchemas.assert,z.array(nativeSchemas.assert).min(1)]).optional().describe('browser_assert conditions that must pass for a verified completion.'), ...observation,
+    expect: z.union([nativeSchemas.assert,z.array(nativeSchemas.assert).min(1)]).optional().describe('browser_assert conditions that must pass for a verified completion.'), strictHeal: z.boolean().optional().describe('Return status=healed (instead of complete) when trajectory self-healing fires so CI never silently treats UI drift as plain PASS.'), postAuditPreset: z.enum(['mobile-one-hand']).optional().describe('Run a post-execution design audit preset (e.g. mobile-one-hand) and attach result.designAudit.'), ...observation,
   }).strict(),
   resume: z.object({ continuationId: z.string().min(1).describe('continuation.id from a stopped browser_run or browser_resume result.'), values: runValues.describe('Additional nested inputs; supplied values cannot change.'), scope: cssScope.describe('Must equal the original run scope when given.'), timeoutMs }).strict(),
   screenshot: z.object({}).strict(),
@@ -223,9 +232,9 @@ export async function executeCommand(browser: JevBrowser, request: Command, sign
     case 'read': return browser.readPage({ ...options, maxChars: request.maxChars });
     case 'gpu_info': return browser.gpuInfo(options);
     case 'canvas_inspect': return browser.canvasInspect({ ...options, selector: request.selector, motionWindowMs: request.motionWindowMs, checkBottleneck: request.checkBottleneck, orbitSweep: request.orbitSweep });
-    case 'design_audit': return browser.designAudit({ ...options, viewports: request.viewports, colorSchemes: request.colorSchemes, maxIssues: request.maxIssues });
+    case 'design_audit': return browser.designAudit({ ...options, preset: request.preset, viewports: request.viewports, colorSchemes: request.colorSchemes, checkReducedMotion: request.checkReducedMotion, maxIssues: request.maxIssues });
     case 'preview_css': return browser.previewCss({ action: request.action, css: request.css, id: request.id }, options);
-    case 'perf_audit': return browser.perfAudit({ ...options, sampleFpsMs: request.sampleFpsMs, throttle: request.throttle, compareBaseline: request.compareBaseline });
+    case 'perf_audit': return browser.perfAudit({ ...options, sampleFpsMs: request.sampleFpsMs, throttle: request.throttle, compareBaseline: request.compareBaseline, budgets: request.budgets });
     case 'webmcp': return browser.webmcp({ action: request.action, name: request.name, args: request.args }, options);
     case 'take_screenshot': {
       if (request.annotate || request.ifChanged) {

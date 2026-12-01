@@ -4,7 +4,10 @@ import type { DecisionEngine, DecisionResult, JevOptions } from './decision.js';
 import type { ImageUnderstanding, ImageUnderstandingOptions } from './image-understanding.js';
 import type { ScreenJudge, ScreenJudgeOptions, ScreenJudgeRequest, ScreenJudgeResult } from './screen-judge.js';
 import type { CacheNormalizeOptions } from './cache-key.js';
-import type { TrajectoryStore } from './trajectory.js';
+import type { HealEvent, TrajectoryStore } from './trajectory.js';
+import type { BlockedPolicyEvent, SafetyPolicy } from './safety-policy.js';
+import type { DesignAuditResult } from './design-audit.js';
+import type { PerfAuditResult } from './perf-audit.js';
 import type { Captured } from './observation.js';
 
 export interface ElementInfo {
@@ -146,8 +149,12 @@ export interface RunOptions extends OperationOptions {
   expectNetwork?: NetworkExpectation | NetworkExpectation[];
   /** Always attach observed console error messages to RunResult (automatically attached on non-complete runs). */
   captureConsoleErrors?: boolean;
+  /** When true, self-healed replays return status="healed" instead of "complete" so CI never silently treats UI drift as plain PASS. */
+  strictHeal?: boolean;
+  /** Optional post-run design audit preset (e.g. "mobile-one-hand") attached to RunResult.designAudit. */
+  postAuditPreset?: "mobile-one-hand";
 }
-export interface RunReplayInfo { hit: boolean; replayedSteps: number; repairedSteps?: number; fallbackSteps: number; key: string }
+export interface RunReplayInfo { hit: boolean; replayedSteps: number; repairedSteps?: number; fallbackSteps: number; key: string; verdict?: 'pass' | 'healed'; heals?: HealEvent[] }
 export interface RunTimings { totalMs: number; observationMs: number; providerMs: number; actionMs: number; waitMs: number; replayMs?: number }
 export interface RunHostLike {
   page(): Page;
@@ -163,7 +170,7 @@ export interface RunInput { path: string; applied: boolean; readback: boolean; t
 export interface RunEffect { id: string; kind: 'input' | 'advance' | 'commit'; status: 'attempted' | 'observed' | 'unknown'; input?: string }
 export interface RunVerification { source: 'caller' | 'inferred'; basis: 'ui-readback' | 'assertion' | 'condition'; recordId?: string; readback: string[]; unobserved: string[]; semanticInputs?: string[] }
 export interface GoalCheckpoint { id: string; effectId: string; verification: RunVerification; inputPaths: string[]; resultRecordId?: string }
-export type RunReason = 'verified' | 'ui-readback' | 'model-complete' | 'no-match' | 'step-limit' | 'dialog' | 'ambiguous' | 'missing-input' | 'unresolved-input' | 'permission-required' | 'validation' | 'value-mismatch' | 'effect-unknown' | 'error' | 'observation-limit' | 'condition-unmet' | 'no-progress';
+export type RunReason = 'verified' | 'ui-readback' | 'self-healed' | 'model-complete' | 'no-match' | 'step-limit' | 'dialog' | 'ambiguous' | 'missing-input' | 'unresolved-input' | 'permission-required' | 'validation' | 'value-mismatch' | 'effect-unknown' | 'error' | 'observation-limit' | 'condition-unmet' | 'no-progress';
 export interface GoalContinuation { id: string; reason: RunReason; pendingEffect?: 'commit' }
 export interface RunResult {
   blockers?: RunBlocker[];
@@ -180,7 +187,10 @@ export interface RunResult {
   judge?: ScreenJudgeResult;
   matchedNetwork?: { method: string; url: string; status: number }[];
   consoleErrors?: string[];
-  status: 'complete' | 'unverified' | 'stopped';
+  designAudit?: DesignAuditResult;
+  perfAudit?: PerfAuditResult;
+  blockedPolicyEvents?: BlockedPolicyEvent[];
+  status: 'complete' | 'healed' | 'unverified' | 'stopped';
   reason: RunReason;
   steps: ActResult[];
 }
@@ -212,6 +222,10 @@ export interface BrowserOptions extends JevOptions {
   gpu?: "auto" | "hardware" | "swiftshader";
   /** Auto-install lightweight WebGL/WebGPU shader-error and draw-call telemetry hook on new documents. */
   gpuInspect?: boolean;
+  /** Maximum age in ms for a saved storageState file before launch refuses stale auth reuse. */
+  storageStateTtlMs?: number;
+  /** Mechanical guardrails blocking unauthorized origins, forbidden URL patterns (e.g. checkout), and destructive requests (e.g. DELETE/account deletion POST). */
+  safetyPolicy?: SafetyPolicy;
   /**
    * Opt-in image understanding for `screenDecide` (CLI/MCP `screen_decide`): an OpenAI-compatible Chat Completions
    * endpoint, or your own adapter. Screenshots go only to this endpoint and only when `screenDecide` is called.

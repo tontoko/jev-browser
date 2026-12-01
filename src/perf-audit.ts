@@ -1,10 +1,27 @@
 import type { Page } from 'playwright-core';
 import { publicURL } from './observation.js';
 
+export interface PerfBudgets {
+  maxTtfbMs?: number;
+  maxLcpMs?: number;
+  maxServerTimingMs?: number;
+  failOn5xx?: boolean;
+  failOnConsoleError?: boolean;
+}
+
+export interface ServerTimingMetric {
+  name: string;
+  durationMs: number;
+  description?: string;
+  source: 'document' | 'resource';
+  url?: string;
+}
+
 export interface PerfAuditOptions {
   sampleFpsMs?: number;
   throttle?: 'none' | 'mobile';
   compareBaseline?: boolean;
+  budgets?: PerfBudgets;
 }
 
 export interface PerfAuditResult {
@@ -37,6 +54,17 @@ export interface PerfAuditResult {
     usedJSHeapMB: number;
     totalJSHeapMB: number;
   };
+  serverTiming: ServerTimingMetric[];
+  serverTimingSummary: Record<string, { count: number; totalMs: number; maxMs: number }>;
+  health: {
+    http4xxCount: number;
+    http5xxCount: number;
+    consoleErrorCount: number;
+    failedRequests: Array<{ url: string; method?: string; status?: number; failure?: string }>;
+    consoleErrors: string[];
+  };
+  passed: boolean;
+  violations: string[];
   diff?: {
     verdict: 'improved' | 'regressed' | 'mixed' | 'unchanged';
     ttfbDeltaMs: number;
@@ -56,6 +84,7 @@ export async function runPerfAudit(
   page: Page,
   options: PerfAuditOptions = {},
   previous?: PerfAuditResult,
+  runtimeHealth?: { consoleErrors?: string[]; failedRequests?: Array<{ url: string; method?: string; status?: number; failure?: string }> },
 ): Promise<PerfAuditResult> {
   const sampleFpsMs = Math.min(Math.max(options.sampleFpsMs ?? 400, 100), 2000);
   const throttle = options.throttle ?? 'none';
@@ -146,6 +175,32 @@ export async function runPerfAudit(
       }
       largestRaw.sort((a, b) => b.bytes - a.bytes);
 
+      // Collect Server-Timing from document navigation & resource responses
+      const serverTiming: ServerTimingMetric[] = [];
+      const pushST = (entries: readonly PerformanceServerTiming[] | undefined, source: 'document' | 'resource', url?: string) => {
+        if (!entries) return;
+        for (const st of entries) {
+          serverTiming.push({
+            name: st.name,
+            durationMs: Math.round(st.duration * 100) / 100,
+            ...(st.description ? { description: st.description } : {}),
+            source,
+            ...(url ? { url: url.slice(0, 120) } : {}),
+          });
+        }
+      };
+      pushST((nav as unknown as { serverTiming?: PerformanceServerTiming[] } | undefined)?.serverTiming, 'document');
+      for (const r of resEntries) {
+        pushST((r as unknown as { serverTiming?: PerformanceServerTiming[] }).serverTiming, 'resource', r.name);
+      }
+      const serverTimingSummary: Record<string, { count: number; totalMs: number; maxMs: number }> = {};
+      for (const st of serverTiming) {
+        const b = serverTimingSummary[st.name] ?? (serverTimingSummary[st.name] = { count: 0, totalMs: 0, maxMs: 0 });
+        b.count++;
+        b.totalMs = Math.round((b.totalMs + st.durationMs) * 100) / 100;
+        b.maxMs = Math.max(b.maxMs, st.durationMs);
+      }
+
       const mem = (performance as unknown as { memory?: { usedJSHeapSize: number; totalJSHeapSize: number } }).memory;
       return {
         title: document.title,
@@ -177,13 +232,50 @@ export async function runPerfAudit(
             totalJSHeapMB: Math.round((mem.totalJSHeapSize / (1024 * 1024)) * 100) / 100,
           },
         } : {}),
+        serverTiming: serverTiming.slice(0, 50),
+        serverTimingSummary,
       };
     }, sampleFpsMs);
+
+    const failedRequests = (runtimeHealth?.failedRequests ?? []).slice(-30);
+    const consoleErrors = (runtimeHealth?.consoleErrors ?? []).slice(-30);
+    const http4xxCount = failedRequests.filter(r => typeof r.status === 'number' && r.status >= 400 && r.status < 500).length;
+    const http5xxCount = failedRequests.filter(r => typeof r.status === 'number' && r.status >= 500).length;
+    const violations: string[] = [];
+    const budgets = options.budgets;
+    if (budgets?.maxTtfbMs !== undefined && measured.timing.ttfbMs > budgets.maxTtfbMs) {
+      violations.push(`TTFB ${measured.timing.ttfbMs}ms exceeded budget ${budgets.maxTtfbMs}ms`);
+    }
+    if (budgets?.maxLcpMs !== undefined && measured.timing.lcpMs !== undefined && measured.timing.lcpMs > budgets.maxLcpMs) {
+      violations.push(`LCP ${measured.timing.lcpMs}ms exceeded budget ${budgets.maxLcpMs}ms`);
+    }
+    if (budgets?.maxServerTimingMs !== undefined) {
+      for (const [name, s] of Object.entries(measured.serverTimingSummary)) {
+        if (s.maxMs > budgets.maxServerTimingMs) {
+          violations.push(`Server-Timing "${name}" ${s.maxMs}ms exceeded budget ${budgets.maxServerTimingMs}ms`);
+        }
+      }
+    }
+    if (budgets?.failOn5xx !== false && http5xxCount > 0) {
+      violations.push(`Detected ${http5xxCount} HTTP 5xx response(s)`);
+    }
+    if (budgets?.failOnConsoleError && consoleErrors.length > 0) {
+      violations.push(`Detected ${consoleErrors.length} console error(s)`);
+    }
 
     const result: PerfAuditResult = {
       url: publicURL(page.url()),
       throttle,
       ...measured,
+      health: {
+        http4xxCount,
+        http5xxCount,
+        consoleErrorCount: consoleErrors.length,
+        failedRequests,
+        consoleErrors,
+      },
+      passed: violations.length === 0,
+      violations,
     };
 
     if (options.compareBaseline && previous) {

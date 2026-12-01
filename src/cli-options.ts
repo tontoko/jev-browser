@@ -6,6 +6,7 @@ import { BrowserError } from './errors.js';
 import { commandSchemas, parseCommand, type CommandName } from './commands.js';
 import type { BrowserLaunchOptions } from './types.js';
 import { parseCapabilities } from './capabilities.js';
+import { loadSafetyPolicyFile } from './safety-policy.js';
 const definitions = {
   help: { type: 'boolean', short: 'h' }, 'dry-run': { type: 'boolean' }, version: { type: 'boolean' }, headed: { type: 'boolean' },
   'allow-evaluate': { type: 'boolean' }, caps: { type: 'string', multiple: true }, 'screen-only': { type: 'boolean' }, 'screen-follow-popups': { type: 'boolean' }, session: { type: 'string', short: 's' },
@@ -14,7 +15,7 @@ const definitions = {
   'plan-id': { type: 'string' }, 'max-steps': { type: 'string' }, 'timeout-ms': { type: 'string' }, model: { type: 'string' }, provider: { type: 'string' }, 'base-url': { type: 'string' }, 'trajectory-file': { type: 'string' }, 'decision-cache-file': { type: 'string' }, 'tool-profile': { type: 'string' }, 'block-resources': { type: 'string', multiple: true }, 'allowed-domains': { type: 'string', multiple: true }, gpu: { type: 'string' }, 'gpu-inspect': { type: 'boolean' },
   'max-elements': { type: 'string' }, 'max-texts': { type: 'string' }, 'max-candidates': { type: 'string' }, exclude: { type: 'string', multiple: true },
   browser: { type: 'string' }, 'cdp-endpoint': { type: 'string' }, 'ws-endpoint': { type: 'string' },
-  'user-data-dir': { type: 'string' }, 'storage-state': { type: 'string' }, 'output-dir': { type: 'string' },
+  'user-data-dir': { type: 'string' }, 'storage-state': { type: 'string' }, 'storage-state-ttl-ms': { type: 'string' }, 'safety-policy-file': { type: 'string' }, 'output-dir': { type: 'string' },
   'file-root': { type: 'string', multiple: true }, 'idle-timeout-ms': { type: 'string' },
   'options-file': { type: 'string' }, 'vision-base-url': { type: 'string' }, 'vision-model': { type: 'string' }, viewport: { type: 'string' }, 'reduced-motion': { type: 'boolean' }, 'color-scheme': { type: 'string' }, locale: { type: 'string' },
 } as const;
@@ -93,7 +94,7 @@ export function parseCLI(argv = process.argv.slice(2)) {
     timeoutMs: positive(values['timeout-ms'], '--timeout-ms'), model: values.model, ...(values.provider ? { provider: values.provider as 'jev' | 'openai' } : {}), ...(values['base-url'] ? { baseURL: values['base-url'] } : {}), ...(values['trajectory-file'] ? { trajectoryFile: values['trajectory-file'] } : {}), ...(values['decision-cache-file'] ? { decisionCacheFile: values['decision-cache-file'] } : {}),
     maxElements: positive(values['max-elements'], '--max-elements'), maxTexts: positive(values['max-texts'], '--max-texts'), maxCandidates: positive(values['max-candidates'], '--max-candidates'),
     cdpEndpoint: values['cdp-endpoint'] ?? file.cdpEndpoint, wsEndpoint: values['ws-endpoint'] ?? file.wsEndpoint, cdpHeaders: file.cdpHeaders, userDataDir: values['user-data-dir'] ?? file.userDataDir,
-    storageState: values['storage-state'] ?? file.storageState, outputDir: values['output-dir'],
+    storageState: values['storage-state'] ?? file.storageState, storageStateTtlMs: positive(values['storage-state-ttl-ms'], '--storage-state-ttl-ms'), ...(values['safety-policy-file'] ? { safetyPolicy: loadSafetyPolicyFile(values['safety-policy-file']) } : {}), outputDir: values['output-dir'],
     // CLI/MCP uploads have no implicit read root; --file-root . grants the working directory.
     fileRoots: values['file-root'] ?? [], allowEvaluate: capabilities.includes('evaluate'), screenOnly: values['screen-only'], screenFollowPopups: values['screen-follow-popups'],
     ...(blockResources.length ? { blockResources: blockResources as BrowserLaunchOptions['blockResources'] } : {}),

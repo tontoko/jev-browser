@@ -1,4 +1,5 @@
 import type { BrowserContext, ConsoleMessage, Dialog, Download, ElementHandle, FileChooser, Frame, Locator, Page, Request, Route } from 'playwright-core';
+import type { Response as PwResponse } from 'playwright-core';
 import { BrowserError } from './errors.js';
 import { FileAccess } from './paths.js';
 import { publicURL } from './observation.js';
@@ -22,7 +23,7 @@ export class BrowserEvents {
   private pageCount = 0;
   private downloadCount = 0;
   protected readonly messages: { type: string; text: string; url: string; pageId: number }[] = [];
-  protected readonly requests: { method: string; url: string; resourceType: string; pageId: number }[] = [];
+  protected readonly requests: { method: string; url: string; resourceType: string; pageId: number; status?: number; failure?: string }[] = [];
   protected readonly downloads: { id: number; pageId: number; navigation: number; download: Download }[] = [];
   protected readonly routes = new Map<string, (route: Route) => Promise<void>>();
   protected dialog?: Dialog;
@@ -53,18 +54,31 @@ export class BrowserEvents {
         if (hold === holding) return; holding = hold;
         if (hold) { page.on('dialog', onDialog); page.on('filechooser', onChooser); } else { page.off('dialog', onDialog); page.off('filechooser', onChooser); }
       },
-      detach: () => { tracked.holdDialogs(false); page.off('console', onConsole); page.off('pageerror', onError); page.off('request', onRequest); page.off('download', onDownload); page.off('framenavigated', onNavigation); page.off('close', onClose); },
+      detach: () => { tracked.holdDialogs(false); page.off('console', onConsole); page.off('pageerror', onError); page.off('request', onRequest); page.off('response', onResponse); page.off('requestfailed', onRequestFailed); page.off('download', onDownload); page.off('framenavigated', onNavigation); page.off('close', onClose); },
     };
     const onConsole = (m: ConsoleMessage) => push(this.messages, { type: m.type(), text: m.text(), url: publicURL(page.url()), pageId: tracked.id }, 500);
     const onError = (e: Error) => push(this.messages, { type: 'error', text: e.message, url: publicURL(page.url()), pageId: tracked.id }, 500);
-    const onRequest = (r: Request) => push(this.requests, { method: r.method(), url: publicURL(r.url()), resourceType: r.resourceType(), pageId: tracked.id }, 1000);
+    const reqEntries = new WeakMap<Request, { method: string; url: string; resourceType: string; pageId: number; status?: number; failure?: string }>();
+    const onRequest = (r: Request) => {
+      const entry = { method: r.method(), url: publicURL(r.url()), resourceType: r.resourceType(), pageId: tracked.id };
+      reqEntries.set(r, entry);
+      push(this.requests, entry, 1000);
+    };
+    const onResponse = (res: PwResponse) => {
+      const entry = reqEntries.get(res.request());
+      if (entry) entry.status = res.status();
+    };
+    const onRequestFailed = (r: Request) => {
+      const entry = reqEntries.get(r);
+      if (entry) entry.failure = r.failure()?.errorText ?? 'failed';
+    };
     const onDownload = (d: Download) => push(this.downloads, { id: ++this.downloadCount, pageId: tracked.id, navigation: tracked.navigation, download: d }, 100);
     const onDialog = (d: Dialog) => { this.dialog = d; this.dialogId++; this.dialogPage = page; this.dialogPageId = tracked.id; this.dialogNotice?.(); };
     const onChooser = (c: FileChooser) => { tracked.chooser = c; };
     // A chooser belongs to the document that opened it; downloads record which main-frame navigation they came from.
     const onNavigation = (frame: Frame) => { if (frame === page.mainFrame()) { tracked.navigation++; tracked.chooser = undefined; } };
     const onClose = () => { tracked.detach(); this.tracked.delete(page); };
-    page.on('console', onConsole); page.on('pageerror', onError); page.on('request', onRequest); page.on('download', onDownload); page.on('framenavigated', onNavigation); page.on('close', onClose);
+    page.on('console', onConsole); page.on('pageerror', onError); page.on('request', onRequest); page.on('response', onResponse); page.on('requestfailed', onRequestFailed); page.on('download', onDownload); page.on('framenavigated', onNavigation); page.on('close', onClose);
     tracked.holdDialogs(this.holdsDialogs());
     this.tracked.set(page, tracked);
   }
