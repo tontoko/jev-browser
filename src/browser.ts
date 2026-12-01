@@ -1,10 +1,20 @@
+import { CachedDecisionEngine, JsonFileDecisionCache } from './cache-key.js';
+import { diffSnapshots, type SnapshotDiff } from './snapshot-diff.js';
+import { GPU_INSPECT_INIT_SCRIPT, gpuLaunchArgs, inspectCanvas, inspectGpuInfo, type CanvasInspectOptions, type CanvasInspectResult, type GpuInfoResult } from './gpu-lab.js';
+import { applyPreviewCss, runDesignAudit, type DesignAuditOptions, type DesignAuditResult } from './design-audit.js';
+import { runPerfAudit, type PerfAuditOptions, type PerfAuditResult } from './perf-audit.js';
+import { checkStorageStateFreshness, evaluateSafetyPolicy, matchesAllowedDomain, type BlockedPolicyEvent } from './safety-policy.js';
+import { RedirectGuard, hasRedirectPolicy, policyDenies, type RedirectPolicy } from './redirect-guard.js';
+import { SqliteDecisionCache, SqliteTrajectoryStore, isSqlitePath } from './sqlite-store.js';
+import { JsonFileTrajectoryStore, actTrajectoryKeyFor, attemptTrajectoryReplay, buildReplayedRunResult, extractTrajectory, trajectoryKeyFor, type TrajectoryStore } from './trajectory.js';
 import { runGoal, type PendingCommitState, type RunSeed, type ResolvedInput } from './runner.js';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import type { Page, ElementHandle } from 'playwright-core';
 import { z } from 'zod';
 import type { EntryType } from '@typesafe-ai/sdk';
-import { DECISION_REQUEST_BYTES, JevDecisionEngine, decisionRequestBytes, type DecisionEngine, type DecisionRequest } from './decision.js';
+import { DECISION_REQUEST_BYTES, decisionRequestBytes, type DecisionEngine, type DecisionRequest } from './decision.js';
+import { createDecisionEngine } from './openai-decision.js';
 import { assertPlaywrightCore } from './playwright-core-version.js';
 import { BrowserError, browserError, diagnostic, launchError, obscuredTarget } from './errors.js';
 import { capture, publicURL, verifyTarget, verifyCapturedTarget, currentSemanticEvidence, readLocatorEvidence, semanticWithinScope, captureComboboxChoice, captureRegions, verifyOwnedOption, assertScope, validateScopeSyntax, type Captured, type Scope } from './observation.js';
@@ -17,7 +27,7 @@ import { judgeFromScreen, screenJudge, validateJudgeRequest, type ScreenJudge, t
 import { decideFromScreen, imageUnderstanding, validateVisualRequest, type ImageUnderstanding, type ScreenDecideRequest, type VisualDecisionResult } from './image-understanding.js';
 import { compareSemanticWork, elementEvidence, locateSemanticTargets, semanticThreshold } from './semantic.js';
 import { parseNative, nativeSchemas, nativeReadOnly, type NativeCommand } from './native-schemas.js';
-import type { ActionPlan, ActOptions, ActResult, BrowserOptions, BrowserLaunchOptions, ExtractResult, ExtractOptions, GoalCheckpoint, OperationOptions, ResumeOptions, RunOptions, RunResult, RunValue, Snapshot, SemanticEvidence, SemanticLocateOptions, SemanticTarget, SemanticActual, SemanticCompareOptions, SemanticComparisonRequest, SemanticComparisonResult } from './types.js';
+import type { ActionPlan, ActOptions, ActResult, BrowserOptions, BrowserLaunchOptions, ExtractResult, ExtractOptions, GoalCheckpoint, OperationOptions, ResumeOptions, NetworkExpectation, RunAssertion, RunOptions, RunResult, RunValue, Snapshot, SemanticEvidence, SemanticLocateOptions, SemanticTarget, SemanticActual, SemanticCompareOptions, SemanticComparisonRequest, SemanticComparisonResult , DiagnoseResult, FindElementsQuery, FindElementsResult , ReadPageResult, WebMcpToolInfo } from './types.js';
 
 interface Operation { signal: AbortSignal; budget: AbortSignal; deadline: number; timeoutMs: number; effect?: boolean }
 const pageLeases = new WeakMap<Page, JevBrowser>();
@@ -108,6 +118,12 @@ export class JevBrowser {
   private closed = false;
   private closePromise?: Promise<void>;
   private readonly startedAt = new Date().toISOString();
+  private policyReady?: Promise<void>;
+  private policyRouteCleanup?: () => Promise<void>;
+  private redirectGuard?: RedirectGuard;
+  private lastScreenshotHash?: string;
+  private previousPerfAudit?: PerfAuditResult;
+  private readonly blockedPolicyEvents: BlockedPolicyEvent[] = [];
 
   constructor(options: BrowserOptions) {
     // A Page from another Playwright build (Cloudflare Browser Run through @cloudflare/playwright) is attached by attachExternal,
@@ -119,7 +135,14 @@ export class JevBrowser {
     // Validated now, so a bad image endpoint fails at launch rather than at the first screenDecide.
     if (vision !== undefined) this.#vision = imageUnderstanding(vision);
     if (judge !== undefined) this.#judge = screenJudge(judge);
-    this.engineInstance = options.engine;
+    const cacheFile = options.decisionCacheFile?.trim() || process.env.JEV_DECISION_CACHE_FILE?.trim();
+    if (options.engine && cacheFile && !(options.engine instanceof CachedDecisionEngine)) {
+      const store = isSqlitePath(cacheFile) ? new SqliteDecisionCache(cacheFile) : new JsonFileDecisionCache(cacheFile);
+      if ('close' in store) this.ownedStores.push(store);
+      this.engineInstance = new CachedDecisionEngine(options.engine, { store });
+    } else {
+      this.engineInstance = options.engine;
+    }
     if (options.screenFollowPopups && !options.screenOnly) throw new BrowserError('CONFIG', 'screenFollowPopups requires screenOnly; without it, the tabs tool selects new tabs.');
     this.timeoutMs = positiveInteger(options.timeoutMs ?? 30_000, 'timeoutMs');
     this.limits = {
@@ -131,12 +154,71 @@ export class JevBrowser {
       page: () => this.page,
       select: page => this.selectPage(page),
       resolve: (target, frame) => this.resolveNative(target, frame),
-      validateURL: async url => this.validURL(url),
+      validateURL: async url => { await this.ensureNetworkPolicies(); return this.validURL(url); },
     }, this.options);
+    if (this.options.blockResources?.length || this.options.allowedDomains?.length || this.options.safetyPolicy || this.options.gpuInspect || this.options.gpu) {
+      this.policyReady = this.installNetworkPolicies();
+      void this.policyReady.catch(() => undefined);
+    }
+  }
+  private async installNetworkPolicies(): Promise<void> {
+    const blocked = new Set<string>(this.options.blockResources ?? []);
+    const policy: RedirectPolicy = { allowedDomains: this.options.allowedDomains?.filter(Boolean) ?? [], safetyPolicy: this.options.safetyPolicy };
+    const context = this.page.context();
+    if (this.options.gpuInspect || this.options.gpu) {
+      await context.addInitScript({ content: GPU_INSPECT_INIT_SCRIPT }).catch(() => undefined);
+    }
+    if (!blocked.size && !hasRedirectPolicy(policy)) return;
+    // route() never sees the request a 302/307 leads to. On Chromium every page's redirect hops are checked before
+    // they leave the browser; an engine that cannot pause them refuses the policy unless the caller accepts that.
+    let engine = (this.options as Partial<BrowserLaunchOptions>).browser ?? 'this browser';
+    try { engine = context.browser()?.browserType().name() ?? engine; } catch { /* a detached browser keeps the configured name */ }
+    const redirectGuard = this.redirectGuard = await RedirectGuard.install(context, policy, event => this.recordBlocked(event), this.options.allowUnverifiedRedirects === true, engine);
+    const handler = async (route: import("playwright-core").Route) => {
+      const req = route.request();
+      if (blocked.size && blocked.has(req.resourceType())) {
+        await route.abort("blockedbyclient").catch(() => undefined);
+        return;
+      }
+      if (redirectGuard) {
+        // The page of a request is guarded before the request continues, so a page Playwright has just exposed is covered from its next chain on.
+        let page: Page | undefined;
+        try { page = req.frame().page(); } catch { /* the first request of a popup has no frame yet */ }
+        if (page) {
+          try { await redirectGuard.guardPage(page); }
+          catch (error) {
+            this.recordBlocked({ timestamp: new Date().toISOString(), method: req.method(), url: publicURL(req.url()), reason: `Redirect guard could not be installed (${error instanceof Error ? error.message : String(error)}).` });
+            await route.abort("blockedbyclient").catch(() => undefined);
+            return;
+          }
+        }
+      }
+      const reason = policyDenies(policy, { url: req.url(), method: req.method(), isNavigation: req.isNavigationRequest() });
+      if (reason) {
+        this.recordBlocked({ timestamp: new Date().toISOString(), method: req.method(), url: publicURL(req.url()), reason });
+        await route.abort("blockedbyclient").catch(() => undefined);
+        return;
+      }
+      await route.continue().catch(() => undefined);
+    };
+    await context.route("**/*", handler);
+    this.policyRouteCleanup = async () => {
+      await context.unroute("**/*", handler).catch(() => undefined);
+      await redirectGuard?.close();
+    };
+  }
+  private recordBlocked(event: BlockedPolicyEvent): void {
+    this.blockedPolicyEvents.push(event);
+    if (this.blockedPolicyEvents.length > 50) this.blockedPolicyEvents.shift();
+  }
+  private async ensureNetworkPolicies(): Promise<void> {
+    if (this.policyReady) await this.policyReady;
   }
   private async selectPage(page: Page): Promise<void> {
     const owner=pageLeases.get(page); if(owner && owner!==this)throw new BrowserError('BUSY','Another core is operating this Page.');
     if(this.active){pageLeases.set(page,this);this.leasedPages.add(page);}
+    // A page is guarded before it navigates: whether a request chain is intercepted, redirect hops included, is decided when the chain starts.
+    await this.redirectGuard?.guardPage(page);
     await this.invalidate(); this.currentPage = page;
   }
   /**
@@ -160,10 +242,18 @@ export class JevBrowser {
     const { chromium, firefox, webkit } = await import(playwrightCoreModule) as typeof import('playwright-core');
     const type = { chromium, firefox, webkit }[name as 'chromium' | 'firefox' | 'webkit'];
     const start = <T>(open: () => Promise<T>): Promise<T> => open().catch(error => { throw launchError(error, name); });
+    if (typeof options.storageState === 'string' && options.storageStateTtlMs !== undefined) {
+      const check = checkStorageStateFreshness(options.storageState, options.storageStateTtlMs);
+      if (!check.fresh) {
+        throw new BrowserError('CONFIG', check.exists
+          ? `Saved storageState expired (age ${check.ageMs} ms > TTL ${check.ttlMs} ms): ${check.path}`
+          : `Saved storageState file not found: ${check.path}`);
+      }
+    }
     const contextOptions = { ...options.contextOptions, ...(options.storageState ? { storageState: options.storageState } : {}) };
     if (options.userDataDir) {
       const context = await start(() => type.launchPersistentContext(options.userDataDir!, { ...contextOptions, headless: options.headless ?? true, ...options.launchOptions }));
-      try { const core = new JevBrowser({ ...options, captureDialogs: options.captureDialogs ?? true, page: context.pages()[0] ?? await context.newPage() }); core.ownedCleanup = () => context.close(); return core; }
+      try { const core = new JevBrowser({ ...options, captureDialogs: options.captureDialogs ?? true, page: context.pages()[0] ?? await context.newPage() }); core.ownedCleanup = () => context.close(); if (core.policyReady) await core.policyReady; return core; }
       catch (error) { await context.close(); throw error; }
     }
     const browser = await start(() => {
@@ -178,7 +268,9 @@ export class JevBrowser {
           ? type.connect({ wsEndpoint: options.wsEndpoint, headers })
           : type.connect(options.wsEndpoint);
       }
-      return type.launch({ headless: options.headless ?? true, ...options.launchOptions });
+      const gpuArgs = (options.browser ?? 'chromium') === 'chromium' ? gpuLaunchArgs(options.gpu) : [];
+      const mergedArgs = [...gpuArgs, ...(options.launchOptions?.args ?? [])];
+      return type.launch({ headless: options.headless ?? true, ...options.launchOptions, ...(mergedArgs.length ? { args: mergedArgs } : {}) });
     });
     try {
       const attached = !!(options.cdpEndpoint || options.wsEndpoint);
@@ -191,6 +283,8 @@ export class JevBrowser {
       const core = new JevBrowser({ ...options, captureDialogs: options.captureDialogs ?? true, page });
       // Playwright disconnects a connected Browser; borrowed remote pages are not individually closed.
       core.ownedCleanup = () => browser.close();
+      // A policy that cannot be enforced (for example on an engine that cannot check redirect hops) fails the launch here.
+      if (core.policyReady) await core.policyReady;
       return core;
     } catch (error) { await browser.close(); throw error; }
   }
@@ -198,6 +292,16 @@ export class JevBrowser {
     let parsed: URL;
     try { parsed = new URL(url); } catch { throw new BrowserError('INVALID_URL', 'A valid HTTP(S) URL is required.'); }
     if (!['http:', 'https:'].includes(parsed.protocol)) throw new BrowserError('INVALID_URL', 'Only HTTP(S) navigation is supported.');
+    if (this.options.allowedDomains?.length && !matchesAllowedDomain(parsed.href, this.options.allowedDomains)) {
+      throw new BrowserError('ACTION_DENIED', `Navigation to ${parsed.hostname} is blocked by allowedDomains.`);
+    }
+    if (this.options.safetyPolicy) {
+      const reason = evaluateSafetyPolicy(this.options.safetyPolicy, { url: parsed.href, method: 'GET', isNavigation: true });
+      if (reason) {
+        this.recordBlocked({ timestamp: new Date().toISOString(), method: 'GET', url: publicURL(parsed.href), reason });
+        throw new BrowserError('ACTION_DENIED', reason);
+      }
+    }
     return parsed.href;
   }
   private async resolveNative(target: string, frameIndex?: number) {
@@ -290,8 +394,22 @@ export class JevBrowser {
         });
     } finally { await this.invalidatePlan(); }
   }
+  private defaultTrajectoryStore?: TrajectoryStore;
+  private previousSnapshot?: Snapshot;
+  private ownedStores: { close(): Promise<void> }[] = [];
   private engine(): DecisionEngine {
-    return this.engineInstance ??= new JevDecisionEngine({ ...this.options, apiKey: this.#apiKey });
+    if (!this.engineInstance) {
+      const base = createDecisionEngine({ ...this.options, apiKey: this.#apiKey });
+      const cacheFile = this.options.decisionCacheFile?.trim() || process.env.JEV_DECISION_CACHE_FILE?.trim();
+      if (cacheFile) {
+        const store = isSqlitePath(cacheFile) ? new SqliteDecisionCache(cacheFile) : new JsonFileDecisionCache(cacheFile);
+        if ('close' in store) this.ownedStores.push(store);
+        this.engineInstance = new CachedDecisionEngine(base, { store });
+      } else {
+        this.engineInstance = base;
+      }
+    }
+    return this.engineInstance;
   }
   private async exclusive<T>(options: OperationOptions, fn: (operation: Operation) => Promise<T>, command?: string): Promise<T> {
     if (this.closed) throw new BrowserError('CLOSED', 'This browser session is closed.');
@@ -307,7 +425,8 @@ export class JevBrowser {
     if (signal.aborted) throw this.failure(signal.reason, operation);
     pageLeases.set(this.page,this); this.leasedPages.add(this.page);
     this.nativeBrowser.operate(true);
-    const task = Promise.resolve().then(() => fn(operation));
+    // No operation runs before a configured policy is enforced or has failed loudly; the failure closes every operation.
+    const task = Promise.resolve().then(async () => { await this.policyReady; return fn(operation); });
     this.active = task;
     // A settled result is returned even if the deadline passed meanwhile, so an executed action is never reported as cancelled.
     try { return await settle(task, signal); }
@@ -382,9 +501,287 @@ export class JevBrowser {
     return this.exclusive(options, operation => this.scoped(options.scope, operation, async scope => {
       await this.invalidate(); operation.signal.throwIfAborted();
       const observed = await capture(this.page, { ...this.observation(view), scope, requireScope: true, signal: operation.signal, deadline: operation.deadline });
-      try { operation.signal.throwIfAborted(); this.snapshotCapture = observed; return observed.data; }
+      try { operation.signal.throwIfAborted(); this.snapshotCapture = observed; this.previousSnapshot = observed.data; return observed.data; }
       catch (error) { await observed.dispose(); throw error; }
     }));
+  }
+  /** Captures a fresh snapshot and returns only the semantic diff relative to the previous snapshot. */
+  async snapshotDiff(options: OperationOptions = {}): Promise<SnapshotDiff> {
+    const prev = this.previousSnapshot;
+    const current = await this.snapshot(options);
+    return diffSnapshots(prev, current);
+  }
+  /** Captures a fresh snapshot and returns elements matching lightweight role/text/tag/attribute filters. */
+  async findElements(query: FindElementsQuery = {}, options: OperationOptions = {}): Promise<FindElementsResult> {
+    const snap = await this.snapshot(options);
+    const role = query.role?.trim().toLowerCase();
+    const text = query.text?.trim().toLowerCase();
+    const tag = query.tag?.trim().toLowerCase();
+    const fieldName = query.fieldName?.trim().toLowerCase();
+    const inputType = query.inputType?.trim().toLowerCase();
+    const limit = Math.min(Math.max(query.limit ?? 20, 1), 200);
+    const matched = snap.elements.filter(el => {
+      if (role && el.role.toLowerCase() !== role) return false;
+      if (tag && el.tag.toLowerCase() !== tag) return false;
+      if (inputType && el.inputType.toLowerCase() !== inputType) return false;
+      if (query.disabled !== undefined && el.disabled !== query.disabled) return false;
+      if (fieldName && !(el.fieldName ?? "").toLowerCase().includes(fieldName)) return false;
+      if (text) {
+        const hay = [el.name, el.context, el.fieldName ?? "", el.formName ?? ""].join(" ").toLowerCase();
+        if (!hay.includes(text)) return false;
+      }
+      return true;
+    });
+    return { url: snap.url, title: snap.title, total: matched.length, elements: matched.slice(0, limit) };
+  }
+  /**
+   * Captures a screenshot with optional Set-of-Marks numbered ref overlays (`annotate: true`)
+   * and/or change detection (`ifChanged: true`, returning `{ unchanged: true }` to save Vision tokens).
+   */
+  async takeScreenshot(
+    request: {
+      target?: string; ref?: string; element?: string; frame?: number;
+      filename?: string; fullPage?: boolean; type?: "png" | "jpeg"; quality?: number;
+      annotate?: boolean; ifChanged?: boolean;
+    } = {},
+    options: OperationOptions = {},
+  ): Promise<Record<string, unknown>> {
+    const { annotate, ifChanged, ...nativeArgs } = request;
+    let annotations: Array<{ index: number; ref: string; role: string; name: string }> | undefined;
+    if (annotate) {
+      const snap = await this.snapshot(options);
+      const boxes: Array<{ index: number; ref: string; role: string; name: string; x: number; y: number }> = [];
+      let idx = 1;
+      for (const el of snap.elements) {
+        if (el.frame !== 0 || boxes.length >= 60) continue;
+        const entry = this.snapshotCapture?.refs.get(el.id);
+        if (!entry) continue;
+        const box = await entry.handle.boundingBox().catch(() => null);
+        if (!box || box.width < 2 || box.height < 2) continue;
+        boxes.push({ index: idx++, ref: el.id, role: el.role, name: el.name.slice(0, 80), x: Math.max(0, Math.round(box.x)), y: Math.max(0, Math.round(box.y)) });
+      }
+      annotations = boxes.map(({ index, ref, role, name }) => ({ index, ref, role, name }));
+      await this.page.evaluate((items) => {
+        document.getElementById("__jev_som_overlay")?.remove();
+        const root = document.createElement("div");
+        root.id = "__jev_som_overlay";
+        root.style.cssText = "position:fixed;inset:0;pointer-events:none;z-index:2147483647;";
+        for (const item of items) {
+          const badge = document.createElement("div");
+          badge.textContent = String(item.index);
+          badge.style.cssText = `position:fixed;left:${item.x}px;top:${item.y}px;background:#111;color:#ffd43b;border:1px solid #ffd43b;font:700 11px/1.2 monospace;padding:1px 4px;border-radius:3px;box-shadow:0 1px 3px rgba(0,0,0,.45);`;
+          root.appendChild(badge);
+        }
+        document.documentElement.appendChild(root);
+      }, boxes);
+    }
+    try {
+      const shot = await this.native({ command: "take_screenshot", ...nativeArgs }, options);
+      const data = String(shot.data ?? "");
+      const hash = createHash("sha256").update(data, "base64").digest("hex").slice(0, 24);
+      if (ifChanged && this.lastScreenshotHash === hash) {
+        return { unchanged: true, hash, mimeType: shot.mimeType, ...(annotations ? { annotations } : {}) };
+      }
+      this.lastScreenshotHash = hash;
+      return { ...shot, hash, ...(annotations ? { annotations } : {}) };
+    } finally {
+      if (annotate) {
+        await this.page.evaluate(() => { document.getElementById("__jev_som_overlay")?.remove(); }).catch(() => undefined);
+      }
+    }
+  }
+  /** Extracts clean main article/page text with headings while stripping nav/footer/script noise. */
+  async readPage(options: OperationOptions & { maxChars?: number } = {}): Promise<ReadPageResult> {
+    const maxChars = Math.min(Math.max(options.maxChars ?? 12_000, 200), 100_000);
+    return this.exclusive(options, async () => {
+      const extracted = await this.page.evaluate((limit) => {
+        const root = document.querySelector("main, article, [role=main]") ?? document.body;
+        const skip = new Set(["NAV", "HEADER", "FOOTER", "ASIDE", "SCRIPT", "STYLE", "NOSCRIPT", "TEMPLATE", "SVG"]);
+        const headings = Array.from(document.querySelectorAll("h1, h2, h3"))
+          .map(h => (h.textContent || "").replace(/\s+/g, " ").trim())
+          .filter(Boolean)
+          .slice(0, 20);
+        const parts: string[] = [];
+        const walk = (node: Node) => {
+          if (node.nodeType === Node.TEXT_NODE) {
+            const t = (node.textContent || "").replace(/\s+/g, " ").trim();
+            if (t) parts.push(t);
+            return;
+          }
+          if (node.nodeType !== Node.ELEMENT_NODE) return;
+          const el = node as Element;
+          if (skip.has(el.tagName)) return;
+          const style = window.getComputedStyle(el);
+          if (style.display === "none" || style.visibility === "hidden") return;
+          if (/^H[1-6]$/.test(el.tagName)) {
+            const level = Number(el.tagName[1]);
+            const headingText = (el.textContent || "").replace(/\s+/g, " ").trim();
+            if (headingText) parts.push("\n" + "#".repeat(level) + " " + headingText + "\n");
+            return;
+          }
+          for (const child of Array.from(el.childNodes)) walk(child);
+          if (["P", "DIV", "LI", "TR", "SECTION", "ARTICLE", "BR"].includes(el.tagName)) parts.push("\n");
+        };
+        if (root) walk(root);
+        const raw = parts.join(" ").replace(/[ \t]+\n/g, "\n").replace(/\n{3,}/g, "\n\n").replace(/[ \t]{2,}/g, " ").trim();
+        const truncated = raw.length > limit;
+        return {
+          title: document.title,
+          headings,
+          text: truncated ? raw.slice(0, limit) : raw,
+          length: raw.length,
+          truncated,
+        };
+      }, maxChars);
+      return { url: publicURL(this.page.url()), ...extracted };
+    }, "read");
+  }
+  /** Opt-in WebMCP (navigator.modelContext) bridge. Page-originated tools are always marked untrusted. */
+  async webmcp(
+    request: { action: "list" | "call"; name?: string; args?: Record<string, unknown> },
+    options: OperationOptions = {},
+  ): Promise<{ supported: boolean; untrusted: true; tools?: WebMcpToolInfo[]; result?: unknown }> {
+    return this.exclusive(options, async () => {
+      if (request.action === "list") {
+        const res = await this.page.evaluate(async () => {
+          const mc = (navigator as unknown as { modelContext?: Record<string, unknown> }).modelContext;
+          if (!mc) return { supported: false as const, tools: [] as Array<{ name: string; description?: string; inputSchema?: unknown }> };
+          const raw = typeof mc.listTools === "function"
+            ? await (mc.listTools as () => Promise<unknown>)()
+            : typeof mc.getTools === "function"
+              ? await (mc.getTools as () => Promise<unknown>)()
+              : Array.isArray(mc.tools) ? mc.tools : [];
+          const list = Array.isArray(raw) ? raw : (raw && typeof raw === "object" && "tools" in raw && Array.isArray((raw as { tools: unknown[] }).tools) ? (raw as { tools: unknown[] }).tools : []);
+          const tools = list
+            .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === "object" && typeof (item as Record<string, unknown>).name === "string"))
+            .map(item => ({
+              name: String(item.name),
+              ...(typeof item.description === "string" ? { description: item.description } : {}),
+              ...(item.inputSchema !== undefined ? { inputSchema: item.inputSchema } : {}),
+            }));
+          return { supported: true as const, tools };
+        });
+        return { ...res, untrusted: true };
+      }
+      if (!request.name) throw new BrowserError("INVALID_ARGUMENT", "webmcp call requires a tool name.");
+      const res = await this.page.evaluate(async ({ name, args }) => {
+        const mc = (navigator as unknown as { modelContext?: Record<string, unknown> }).modelContext;
+        if (!mc) return { supported: false as const, result: null };
+        const fn = typeof mc.callTool === "function"
+          ? mc.callTool as (n: string, a: unknown) => Promise<unknown>
+          : typeof mc.executeTool === "function"
+            ? mc.executeTool as (n: string, a: unknown) => Promise<unknown>
+            : null;
+        if (!fn) throw new Error("navigator.modelContext does not expose callTool/executeTool.");
+        const output = await fn.call(mc, name, args ?? {});
+        return { supported: true as const, result: output ?? null };
+      }, { name: request.name, args: request.args ?? {} });
+      return { ...res, untrusted: true };
+    }, "webmcp");
+  }
+  /** Inspects WebGPU / WebGL2 capabilities, adapter limits, shader-f16 support, and Cache/OPFS storage quota. */
+  async gpuInfo(options: OperationOptions = {}): Promise<GpuInfoResult> {
+    return this.exclusive(options, () => inspectGpuInfo(this.page), "gpu_info");
+  }
+  /** Inspects Three.js / WebGL / WebGPU canvas rendering, blank/motion detection, shader errors, CPU vs GPU bottleneck, and Orbit sweep. */
+  async canvasInspect(options: OperationOptions & CanvasInspectOptions = {}): Promise<CanvasInspectResult> {
+    return this.exclusive(options, () => inspectCanvas(this.page, options), "canvas_inspect");
+  }
+  /** Deterministic design/layout audit (overflow, clipping, overlap, WCAG contrast, touch targets, broken images) with multi-viewport & dark-mode matrix support. */
+  async designAudit(options: OperationOptions & DesignAuditOptions = {}): Promise<DesignAuditResult> {
+    return this.exclusive(options, () => runDesignAudit(this.page, options), "design_audit");
+  }
+  /** Applies or clears temporary live CSS patches without rebuilding or reloading the page. */
+  async previewCss(request: { action: "apply" | "clear"; css?: string; id?: string }, options: OperationOptions = {}): Promise<{ status: "applied" | "cleared"; id: string; activeCount: number }> {
+    return this.exclusive(options, () => applyPreviewCss(this.page, request), "preview_css");
+  }
+  /** Measures Core Web Vitals, rAF FPS/jank, asset transfer breakdown, optional mobile CPU throttling, and baseline diff. */
+  async perfAudit(options: OperationOptions & PerfAuditOptions = {}): Promise<PerfAuditResult> {
+    const consoleRes = await this.native({ command: "console_messages", level: "error" }, options).catch(() => ({ messages: [] }));
+    const consoleErrors = ((consoleRes.messages as Array<{ text?: string }> | undefined) ?? []).map(m => String(m.text ?? "")).filter(Boolean);
+    const netRes = await this.native({ command: "network_requests" }, options).catch(() => ({ requests: [] }));
+    const failedRequests = ((netRes.requests as Array<{ url: string; method?: string; status?: number; failure?: string }> | undefined) ?? [])
+      .filter(r => (typeof r.status === "number" && r.status >= 400) || Boolean(r.failure));
+    return this.exclusive(options, async () => {
+      const result = await runPerfAudit(this.page, options, this.previousPerfAudit, { consoleErrors, failedRequests });
+      this.previousPerfAudit = result;
+      return result;
+    }, "perf_audit");
+  }
+  /** Returns any requests or navigations blocked by the active SafetyPolicy. */
+  getBlockedPolicyEvents(): BlockedPolicyEvent[] {
+    return [...this.blockedPolicyEvents];
+  }
+  /** Single-call page diagnostic: DOM structure, visible modals, headings, console errors, and failed requests. */
+  async diagnose(options: OperationOptions = {}): Promise<DiagnoseResult> {
+    const started = performance.now();
+    const snap = await this.snapshot(options);
+    const domInfo = await this.exclusive(options, async () => {
+      const frames = this.page.frames().length;
+      const stats = await this.page.evaluate(() => {
+        const dialogs = Array.from(document.querySelectorAll("dialog[open], [role=dialog], [role=alertdialog], [aria-modal=true]"))
+          .filter(el => {
+            const style = window.getComputedStyle(el);
+            return style.display !== "none" && style.visibility !== "hidden" && style.opacity !== "0";
+          });
+        const modals = dialogs.slice(0, 5).map(el => (el.getAttribute("aria-label") || el.textContent || "").replace(/\s+/g, " ").trim().slice(0, 140)).filter(Boolean);
+        const headings = Array.from(document.querySelectorAll("h1, h2, h3"))
+          .map(h => (h.textContent || "").replace(/\s+/g, " ").trim())
+          .filter(Boolean)
+          .slice(0, 10);
+        const ae = document.activeElement;
+        const activeElement = ae && ae !== document.body ? {
+          tag: ae.tagName.toLowerCase(),
+          id: ae.id || "",
+          role: ae.getAttribute("role") || "",
+          name: (ae.getAttribute("aria-label") || (ae as HTMLInputElement).name || "").slice(0, 80),
+        } : null;
+        return {
+          readyState: document.readyState,
+          forms: document.forms.length,
+          inputs: document.querySelectorAll("input, textarea, select").length,
+          buttons: document.querySelectorAll("button, [role=button], input[type=submit], input[type=button]").length,
+          links: document.querySelectorAll("a[href]").length,
+          iframes: document.querySelectorAll("iframe").length,
+          dialogs: dialogs.length,
+          modals,
+          headings,
+          activeElement,
+        };
+      });
+      return { frames, ...stats };
+    }, "diagnose");
+    const consoleRes = await this.native({ command: "console_messages", level: "warning" }, options);
+    const messages = (consoleRes.messages as Array<{ type?: string }> | undefined) ?? [];
+    const consoleErrors = messages.filter(m => m.type === "error").slice(-20);
+    const consoleWarnings = messages.filter(m => m.type === "warning" || m.type === "warn").length;
+    const netRes = await this.native({ command: "network_requests" }, options);
+    const requests = (netRes.requests as Array<{ status?: number; failure?: string }> | undefined) ?? [];
+    const failedRequests = requests.filter(r => (typeof r.status === "number" && r.status >= 400) || Boolean(r.failure)).slice(-20);
+    return {
+      url: snap.url,
+      title: snap.title,
+      readyState: domInfo.readyState,
+      counts: {
+        elements: snap.elements.length,
+        texts: snap.texts.length,
+        frames: domInfo.frames,
+        forms: domInfo.forms,
+        inputs: domInfo.inputs,
+        buttons: domInfo.buttons,
+        links: domInfo.links,
+        iframes: domInfo.iframes,
+        dialogs: domInfo.dialogs,
+      },
+      modals: domInfo.modals,
+      headings: domInfo.headings,
+      activeElement: domInfo.activeElement,
+      consoleErrors,
+      consoleWarnings,
+      failedRequests,
+      truncated: snap.truncated,
+      durationMs: Math.round(performance.now() - started),
+    };
   }
   async locateSemantic(description: string, options: SemanticLocateOptions = {}): Promise<SemanticTarget> {
     return (await this.locateSemanticBatch([description],options))[0]!;
@@ -528,13 +925,69 @@ export class JevBrowser {
       return result === 'done' ? null : result;
     });
   }
+  private resolveTrajectoryStore(override?: RunOptions['trajectory']): { store: TrajectoryStore; normalize?: import('./cache-key.js').CacheNormalizeOptions; record: boolean; selfHeal: boolean; repairEngine?: DecisionEngine; minRepairConfidence?: number } | undefined {
+    const defaultTrajFile = this.options.trajectoryFile?.trim() || process.env.JEV_TRAJECTORY_FILE?.trim();
+    let defaultTraj: TrajectoryStore | undefined;
+    if (!override && defaultTrajFile) {
+      if (!this.defaultTrajectoryStore) {
+        const store = isSqlitePath(defaultTrajFile) ? new SqliteTrajectoryStore(defaultTrajFile) : new JsonFileTrajectoryStore(defaultTrajFile);
+        if ('close' in store) this.ownedStores.push(store);
+        this.defaultTrajectoryStore = store;
+      }
+      defaultTraj = this.defaultTrajectoryStore;
+    }
+    const trajOpt = override ?? defaultTraj;
+    if (!trajOpt) return undefined;
+    const cfg = 'store' in trajOpt ? trajOpt : { store: trajOpt };
+    const selfHeal = cfg.selfHeal !== false;
+    return {
+      store: cfg.store,
+      normalize: cfg.normalize,
+      record: cfg.record !== false,
+      selfHeal,
+      repairEngine: selfHeal ? (cfg.repairEngine ?? this.engineInstance) : undefined,
+      minRepairConfidence: cfg.minRepairConfidence,
+    };
+  }
   async act(instructionOrPlan: string | Pick<ActionPlan, 'id'>, options: ActOptions = {}): Promise<ActResult> {
-    this.view(options);
+    const view = this.view(options);
     return this.exclusive(options, async operation => {
+      const traj = typeof instructionOrPlan === 'string' ? this.resolveTrajectoryStore(options.trajectory) : undefined;
+      const startURL = this.page.url();
+      const actKey = traj && typeof instructionOrPlan === 'string'
+        ? actTrajectoryKeyFor(instructionOrPlan, startURL, Object.keys(options.values ?? {}), traj.normalize)
+        : undefined;
+      if (traj && actKey && typeof instructionOrPlan === 'string') {
+        const saved = await traj.store.get(actKey);
+        if (saved && saved.steps.length === 1) {
+          const observation = this.observation(view);
+          const hostBase = {
+            page: () => this.page,
+            capture: () => capture(this.page, { ...observation, scope: options.scope, signal: operation.signal, deadline: operation.deadline }),
+            operation: () => ({ signal: operation.signal, timeoutMs: this.remaining(operation) }),
+            perform: (plan: ActionPlan, observed: Captured, values: Record<string, string>, started: () => void) => this.executeCaptured(plan, observed, values, operation, started),
+            assert: async () => undefined,
+          };
+          const attempt = await attemptTrajectoryReplay(
+            hostBase, saved, instructionOrPlan, { ...options, settleTimeoutMs: 500 }, traj.normalize,
+            traj.repairEngine ? { engine: traj.repairEngine, minConfidence: traj.minRepairConfidence } : undefined,
+          );
+          if (attempt.completed && attempt.steps[0]) {
+            if (attempt.repairedSteps > 0 && traj.record) {
+              await traj.store.set(actKey, extractTrajectory(actKey, instructionOrPlan, startURL, attempt.steps, traj.normalize));
+            }
+            return attempt.steps[0];
+          }
+        }
+      }
       const plan = typeof instructionOrPlan === 'string'
         ? await this.chooseAction(instructionOrPlan, options, operation, [], false) : instructionOrPlan;
       if (!plan || plan === 'done') throw new BrowserError('NO_MATCH', 'No observed action matches the instruction. Nothing was executed.');
-      return this.executePlan(plan.id, operation);
+      const executed = await this.executePlan(plan.id, operation);
+      if (traj && actKey && typeof instructionOrPlan === 'string' && traj.record && executed.status === 'executed') {
+        await traj.store.set(actKey, extractTrajectory(actKey, instructionOrPlan, startURL, [executed], traj.normalize));
+      }
+      return executed;
     });
   }
   async extract<S extends z.ZodType>(instruction: string, schema: S, options: ExtractOptions = {}): Promise<ExtractResult<z.output<S>>> {
@@ -579,29 +1032,87 @@ export class JevBrowser {
     const verifiedActionKeys=new Set(seed.verifiedActionKeys??[]);
     let carriedInputs:string[]=[];
     let resolutions=structuredClone(seed.resolutions??[]);
-    let result:RunResult, failure:BrowserError|undefined;
-    try {result=await runGoal({
+    const startURL=this.page.url();
+    const defaultTrajFile = this.options.trajectoryFile?.trim() || process.env.JEV_TRAJECTORY_FILE?.trim();
+    let defaultTraj: TrajectoryStore | undefined;
+    if (!options.trajectory && defaultTrajFile) {
+      if (!this.defaultTrajectoryStore) {
+        const store = isSqlitePath(defaultTrajFile) ? new SqliteTrajectoryStore(defaultTrajFile) : new JsonFileTrajectoryStore(defaultTrajFile);
+        if ('close' in store) this.ownedStores.push(store);
+        this.defaultTrajectoryStore = store;
+      }
+      defaultTraj = this.defaultTrajectoryStore;
+    }
+    const trajOpt = options.trajectory ?? defaultTraj;
+    const trajCfg = trajOpt ? ('store' in trajOpt ? trajOpt : { store: trajOpt }) : undefined;
+    const trajStore=trajCfg?.store;
+    const trajNormalize=trajCfg?.normalize;
+    const trajRecord=trajCfg?.record!==false;
+    const trajSelfHeal=trajCfg?.selfHeal!==false;
+    const trajRepairEngine=trajSelfHeal?(trajCfg?.repairEngine??this.engineInstance):undefined;
+    const trajMinRepairConfidence=trajCfg?.minRepairConfidence;
+    const trajKey=trajStore&&!seed.pendingUnknown&&!seed.checkpoints?.length?trajectoryKeyFor(instruction,startURL,options,trajNormalize):undefined;
+    const hostBase={
       page: () => this.page, capture: () => capture(this.page,{...observation,scope:options.scope,signal:operation.signal,deadline:operation.deadline}),
-      regions: () => captureRegions(this.page),
-      captureRegion: ref => capture(this.page,{...observation,selection:{frame:ref.frame,roots:[ref.handle]},signal:operation.signal}),
-      captureChoice: (ref,value,anchor) => captureComboboxChoice(this.page,ref,value,view,{signal:operation.signal,timeoutMs:Math.min(this.remaining(operation),options.settleTimeoutMs??2000)},anchor),
-      engine: () => this.engine(), operation: () => ({signal:operation.signal,timeoutMs:this.remaining(operation)}),
-      perform: (plan,observed,values,started) => this.executeCaptured(plan,observed,values,operation,started),
-      assert: async condition => {
+      operation: () => ({signal:operation.signal,timeoutMs:this.remaining(operation)}),
+      perform: (plan: ActionPlan, observed: Captured, values: Record<string,string>, started: () => void) => this.executeCaptured(plan,observed,values,operation,started),
+      assert: async (condition: RunAssertion) => {
         const command=parseNative({...condition,command:'assert'});
         if(this.options.allowCommand && await this.options.allowCommand(command,{signal:operation.signal,timeoutMs:this.remaining(operation)})!==true)
           throw new BrowserError('ACTION_DENIED','The caller policy denied the assertion.');
         await this.nativeBrowser.execute(command,{signal:operation.signal,timeoutMs:this.remaining(operation)});
       },
-      rememberPendingCommit: state => { pendingUnknown=state; },
-      rememberCarriedInputs: paths => { carriedInputs=paths; },
-      rememberResolutions: resolved => { resolutions=resolved; },
-      rememberCheckpointAction: key => { verifiedActionKeys.add(key);pendingUnknown=undefined; },
-      candidateLimit:view.maxCandidates,
-    },instruction,options,seed);
-    }catch(error){
-      if(!(error instanceof BrowserError)||!error.partial)throw error;
-      result=error.partial;failure=error;
+    };
+    let replayedSteps: ActResult[] = [];
+    let replayedAppliedInputs: string[] = [];
+    let result:RunResult | undefined, failure:BrowserError|undefined;
+    if (trajStore && trajKey) {
+      const saved = await trajStore.get(trajKey);
+      if (saved && saved.steps.length) {
+        const replayStart = performance.now();
+        const attempt = await attemptTrajectoryReplay(
+          hostBase, saved, instruction, options, trajNormalize,
+          trajRepairEngine ? { engine: trajRepairEngine, minConfidence: trajMinRepairConfidence } : undefined,
+        );
+        const replayMs = performance.now() - replayStart;
+        replayedSteps = attempt.steps;
+        replayedAppliedInputs = attempt.appliedInputPaths;
+        if (attempt.completed) {
+          result = buildReplayedRunResult(trajKey, attempt.steps, options, replayMs, attempt.repairedSteps, attempt.repairUsage, attempt.heals);
+          if (attempt.repairedSteps > 0 && trajRecord && attempt.steps.length) {
+            await trajStore.set(trajKey, extractTrajectory(trajKey, instruction, startURL, attempt.steps, trajNormalize));
+          }
+        }
+      }
+    }
+    if (!result) {
+      const effectiveSeed: RunSeed = replayedAppliedInputs.length
+        ? { ...seed, carriedInputs: [...new Set([...(seed.carriedInputs ?? []), ...replayedAppliedInputs])] }
+        : seed;
+      try {result=await runGoal({
+        ...hostBase,
+        regions: () => captureRegions(this.page),
+        captureRegion: ref => capture(this.page,{...observation,selection:{frame:ref.frame,roots:[ref.handle]},signal:operation.signal}),
+        captureChoice: (ref,value,anchor) => captureComboboxChoice(this.page,ref,value,view,{signal:operation.signal,timeoutMs:Math.min(this.remaining(operation),options.settleTimeoutMs??2000)},anchor),
+        engine: () => this.engine(),
+        rememberPendingCommit: state => { pendingUnknown=state; },
+        rememberCarriedInputs: paths => { carriedInputs=paths; },
+        rememberResolutions: resolved => { resolutions=resolved; },
+        rememberCheckpointAction: key => { verifiedActionKeys.add(key);pendingUnknown=undefined; },
+        candidateLimit:view.maxCandidates,
+      },instruction,options,effectiveSeed);
+      }catch(error){
+        if(!(error instanceof BrowserError)||!error.partial)throw error;
+        result=error.partial;failure=error;
+      }
+      if (trajStore && trajKey) {
+        const fallbackSteps = result.steps.length;
+        if (replayedSteps.length) result = { ...result, steps: [...replayedSteps, ...result.steps] };
+        result = { ...result, replay: { hit: false, replayedSteps: replayedSteps.length, fallbackSteps, key: trajKey } };
+        if (!failure && result.status === 'complete' && trajRecord && result.steps.length) {
+          await trajStore.set(trajKey, extractTrajectory(trajKey, instruction, startURL, result.steps, trajNormalize));
+        }
+      }
     }
     // Uncommitted wizard values are reusable only while the paused browser view
     // remains unchanged. They are never promoted to saved checkpoint evidence.
@@ -621,7 +1132,7 @@ export class JevBrowser {
     const {result,error,pendingUnknown,verifiedActionKeys,carried,resolutions}=execution;
     const finish=(value:RunResult):RunResult=>{if(error){error.partial=value;throw error;}return value;};
     // A closed Page cannot be resumed, so no continuation is kept for it.
-    if(result.status==='complete'||this.page.isClosed()){if(existingId)this.dropContinuation(existingId);return finish(result);}
+    if(result.status==='complete'||result.status==='healed'||this.page.isClosed()){if(existingId)this.dropContinuation(existingId);return finish(result);}
     const checkpoints=result.checkpoints??[];
     // Carried wizard input needs no checkpoint: resume first re-checks its paused view.
     const resumableMissing=(checkpoints.length>0||!!carried)&&!unknownNonCommit(result);
@@ -648,11 +1159,81 @@ export class JevBrowser {
   }
   async run(instruction: string, options: RunOptions = {}): Promise<RunResult> {
     this.validateRunOptions(options);
-    options={...this.storedRunOptions(options),...(options.signal?{signal:options.signal}:{})};
-    return this.exclusive({ ...options, timeoutMs: options.timeoutMs ?? this.options.timeoutMs ?? 60_000 }, async operation => {
-      await validateScopeSyntax(this.page,options.scope);
-      return this.attachContinuation(await this.executeGoal(operation,instruction,options),instruction,options);
-    });
+    const networkSpecs: NetworkExpectation[] = options.expectNetwork
+      ? (Array.isArray(options.expectNetwork) ? options.expectNetwork : [options.expectNetwork])
+      : [];
+    const matchedNetwork: { method: string; url: string; status: number }[] = [];
+    const matchedSpecIndexes = new Set<number>();
+    const onResponse = (response: import('playwright-core').Response) => {
+      const method = response.request().method().toUpperCase();
+      const url = response.url();
+      const status = response.status();
+      for (let i = 0; i < networkSpecs.length; i++) {
+        if (matchedSpecIndexes.has(i)) continue;
+        const spec = networkSpecs[i]!;
+        if (spec.method && spec.method.toUpperCase() !== method) continue;
+        const urlOk = typeof spec.url === 'string' ? url.includes(spec.url) : spec.url.test(url);
+        if (!urlOk) continue;
+        const statusOk = typeof spec.status === 'number'
+          ? status === spec.status
+          : spec.status
+            ? status >= spec.status.min && status <= spec.status.max
+            : status >= 200 && status < 300;
+        if (statusOk) {
+          matchedSpecIndexes.add(i);
+          matchedNetwork.push({ method, url: publicURL(url), status });
+        }
+      }
+    };
+    const consoleErrors: string[] = [];
+    const onConsole = (msg: import('playwright-core').ConsoleMessage) => {
+      if (msg.type() !== 'error') return;
+      const text = msg.text().trim();
+      if (text && !consoleErrors.includes(text) && consoleErrors.length < 20) consoleErrors.push(text);
+    };
+    const originalUntil = options.until;
+    const effectiveOptions: RunOptions = {
+      ...this.storedRunOptions(options),
+      ...(options.signal ? { signal: options.signal } : {}),
+      ...(networkSpecs.length
+        ? {
+            until: async (p, op) => {
+              if (matchedSpecIndexes.size < networkSpecs.length) return false;
+              return originalUntil ? (await originalUntil(p, op)) === true : true;
+            },
+          }
+        : {}),
+    };
+    if (networkSpecs.length) this.page.on('response', onResponse);
+    this.page.on('console', onConsole);
+    let result: RunResult;
+    try {
+      result = await this.exclusive({ ...effectiveOptions, timeoutMs: effectiveOptions.timeoutMs ?? this.options.timeoutMs ?? 60_000 }, async operation => {
+        await validateScopeSyntax(this.page, effectiveOptions.scope);
+        return this.attachContinuation(await this.executeGoal(operation, instruction, effectiveOptions), instruction, effectiveOptions);
+      });
+    } finally {
+      if (networkSpecs.length) this.page.off('response', onResponse);
+      this.page.off('console', onConsole);
+    }
+    if (networkSpecs.length && matchedNetwork.length) result.matchedNetwork = matchedNetwork;
+    if ((options.captureConsoleErrors || result.status !== 'complete') && consoleErrors.length) result.consoleErrors = consoleErrors;
+    const succeeded = result.status === 'complete' || result.status === 'healed';
+    if (this.blockedPolicyEvents.length) result.blockedPolicyEvents = [...this.blockedPolicyEvents];
+    if (succeeded && options.postAudit?.length) {
+      result.audit = await this.assertSemanticBatch(options.postAudit, { signal: options.signal, scope: options.scope, timeoutMs: options.timeoutMs });
+    }
+    if (succeeded && options.postAuditPreset) {
+      result.designAudit = await this.designAudit({ preset: options.postAuditPreset, signal: options.signal, timeoutMs: options.timeoutMs });
+    }
+    if (succeeded && options.postJudge) {
+      const { requireAllPass, ...judgeReq } = options.postJudge;
+      result.judge = await this.screenJudge(judgeReq, { signal: options.signal, timeoutMs: options.timeoutMs });
+      if (requireAllPass && !result.judge.passed) {
+        throw new BrowserError('ASSERTION_FAILED', `Post-run screenJudge failed (${result.judge.failed.length}/${Object.keys(result.judge.items).length} items failed: ${result.judge.failed.join(', ')}).`);
+      }
+    }
+    return result;
   }
   async resume(continuationId: string, options: ResumeOptions = {}): Promise<RunResult> {
     if(!continuationId.trim())throw new BrowserError('INVALID_ARGUMENT','A continuation ID is required.');
@@ -791,6 +1372,7 @@ export class JevBrowser {
     return {status:'executed',plan:structuredClone(plan),url:publicURL(this.page.url())};
   }
   async close(): Promise<void> {
+    await Promise.allSettled(this.ownedStores.splice(0).map(s => s.close()));
     return this.closePromise ??= (async () => {
       this.closed = true;
       this.lifetime.abort();
@@ -802,6 +1384,7 @@ export class JevBrowser {
         await this.invalidate();
       })(), SETTLE_GRACE_MS);
       this.continuations.clear(); this.releaseContinuationPages(true);
+      await this.policyRouteCleanup?.();
       this.screenController?.close();
       await this.ownedCleanup?.();
     })();

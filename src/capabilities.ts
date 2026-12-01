@@ -2,11 +2,11 @@ import { BrowserError } from './errors.js';
 import type { CommandName } from './commands.js';
 
 /** Opt-in CLI/MCP tool groups. Tools outside these groups are always available; SDK dispatch is not gated. */
-export const capabilityNames = ['storage', 'network', 'trace', 'evaluate'] as const;
+export const capabilityNames = ['storage', 'network', 'trace', 'evaluate', 'webmcp'] as const;
 export type Capability = typeof capabilityNames[number];
 const gated: Partial<Record<CommandName, Capability>> = {
   cookies: 'storage', storage: 'storage', storage_state: 'storage',
-  route: 'network', trace: 'trace', evaluate: 'evaluate', init_script: 'evaluate',
+  route: 'network', trace: 'trace', evaluate: 'evaluate', init_script: 'evaluate', webmcp: 'webmcp',
 };
 /** `undefined` means ungated (library callers); an array is the exact enabled set. */
 export function capabilityEnabled(capabilities: readonly Capability[] | undefined, name: CommandName): boolean {

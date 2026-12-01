@@ -24,6 +24,73 @@ async function poll(read: () => Promise<unknown>, expected: unknown, timeoutMs: 
     } finally { race.abort(); }
   }
 }
+const TEMPORAL_INPUT_TYPES = new Set(['date', 'time', 'datetime-local', 'month', 'week']);
+
+/** Normalize common date/time formatting variations to HTML5 input value format. */
+export function normalizeTemporalInput(inputType: string, raw: string): string {
+  const text = raw.trim();
+  if (!text) return '';
+  if (inputType === 'date') {
+    const m = /^(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})$/.exec(text);
+    if (m) return `${m[1]}-${m[2]!.padStart(2, '0')}-${m[3]!.padStart(2, '0')}`;
+  } else if (inputType === 'time') {
+    const m = /^(\d{1,2}):(\d{1,2})(?::(\d{1,2}))?$/.exec(text);
+    if (m) {
+      const hh = m[1]!.padStart(2, '0');
+      const mm = m[2]!.padStart(2, '0');
+      const ss = m[3] !== undefined && Number(m[3]) !== 0 ? `:${m[3].padStart(2, '0')}` : '';
+      return `${hh}:${mm}${ss}`;
+    }
+  } else if (inputType === 'datetime-local') {
+    const m = /^(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})[T\s](\d{1,2}):(\d{1,2})(?::(\d{1,2}))?$/.exec(text);
+    if (m) {
+      const ss = m[6] !== undefined && Number(m[6]) !== 0 ? `:${m[6].padStart(2, '0')}` : '';
+      return `${m[1]}-${m[2]!.padStart(2, '0')}-${m[3]!.padStart(2, '0')}T${m[4]!.padStart(2, '0')}:${m[5]!.padStart(2, '0')}${ss}`;
+    }
+  } else if (inputType === 'month') {
+    const m = /^(\d{4})[-/.](\d{1,2})$/.exec(text);
+    if (m) return `${m[1]}-${m[2]!.padStart(2, '0')}`;
+  }
+  return raw;
+}
+
+/** Reliably clear and overwrite text and pre-filled HTML5 date/time inputs, firing input/change events when needed. */
+async function fillRobust(target: Locator | ElementHandle<Element>, rawText: string, time: { timeout: number; signal: AbortSignal }): Promise<void> {
+  const readMeta = (el: Element) => {
+    if (el instanceof HTMLInputElement) return { tag: 'input' as const, type: el.type.toLowerCase(), value: el.value };
+    if (el instanceof HTMLTextAreaElement) return { tag: 'textarea' as const, type: '', value: el.value };
+    return { tag: 'other' as const, type: '', value: '' };
+  };
+  const meta = await ('count' in target ? (target as Locator).evaluate(readMeta) : (target as ElementHandle<Element>).evaluate(readMeta))
+    .catch(() => ({ tag: 'other' as const, type: '', value: '' }));
+
+  const value = meta.tag === 'input' && TEMPORAL_INPUT_TYPES.has(meta.type) ? normalizeTemporalInput(meta.type, rawText) : rawText;
+
+  // For pre-filled temporal inputs, explicitly clear before filling so browsers/controlled components accept the new value.
+  if (meta.tag === 'input' && TEMPORAL_INPUT_TYPES.has(meta.type) && meta.value !== '' && meta.value !== value) {
+    await target.fill('', time).catch(() => undefined);
+  }
+  await target.fill(value, time);
+
+  if (meta.tag === 'input' || meta.tag === 'textarea') {
+    const readVal = (el: Element) => (el as HTMLInputElement | HTMLTextAreaElement).value;
+    const after = await ('count' in target ? (target as Locator).evaluate(readVal) : (target as ElementHandle<Element>).evaluate(readVal)).catch(() => value);
+    if (after !== value) {
+      // Fallback for stubborn pre-filled date/time or controlled inputs: native value setter + input/change events.
+      const forceSet = (el: Element, next: string) => {
+        const proto = el instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+        const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
+        if (setter) setter.call(el, next);
+        else (el as HTMLInputElement).value = next;
+        el.dispatchEvent(new Event('input', { bubbles: true }));
+        el.dispatchEvent(new Event('change', { bubbles: true }));
+      };
+      if ('count' in target) await (target as Locator).evaluate(forceSet, value);
+      else await (target as ElementHandle<Element>).evaluate(forceSet, value);
+    }
+  }
+}
+
 export class NativeBrowser extends BrowserEvents {
   async executeResolved(c: ParsedNativeCommand, target: Locator | ElementHandle<Element>, op: OperationContext): Promise<Record<string, unknown>> {
     const time = { timeout: op.timeoutMs, signal: op.signal }; op.signal.throwIfAborted();
@@ -31,7 +98,7 @@ export class NativeBrowser extends BrowserEvents {
       switch (c.command) {
         case 'click': await target.click({ ...time, button: c.button, clickCount: c.doubleClick ? 2 : 1, modifiers: c.modifiers }); break;
         case 'hover': await target.hover(time); break;
-        case 'type': if (c.slowly) { await target.fill('',time); await target.type(c.text,{...time,delay:30}); } else await target.fill(c.text,time); if(c.submit)await target.press('Enter',time); break;
+        case 'type': if (c.slowly) { await target.fill('',time); await target.type(c.text,{...time,delay:30}); } else await fillRobust(target,c.text,time); if(c.submit)await target.press('Enter',time); break;
         case 'press_key': await target.press(c.key,time); break;
         case 'check': await target.setChecked(c.checked,time); break;
         case 'select_option': await target.selectOption(c.indices ? c.indices.map(index=>({index})) : c.by==='label' ? c.values!.map(label=>({label})) : c.by==='value' ? c.values!.map(value=>({value})) : c.values!,time); break;
@@ -62,7 +129,7 @@ export class NativeBrowser extends BrowserEvents {
             op.signal.throwIfAborted();
             if (field.type === 'checkbox' || field.type === 'radio') { if (typeof field.value !== 'boolean') throw new BrowserError('INVALID_ARGUMENT', 'Checkbox/radio values must be boolean.'); await target.setChecked(field.value, time); }
             else if (field.type === 'combobox') { if (typeof field.value === 'boolean') throw new BrowserError('INVALID_ARGUMENT', 'Combobox values must be strings.'); await target.selectOption(field.value, time); }
-            else { if (typeof field.value !== 'string') throw new BrowserError('INVALID_ARGUMENT', 'Text values must be strings.'); await target.fill(field.value, time); }
+            else { if (typeof field.value !== 'string') throw new BrowserError('INVALID_ARGUMENT', 'Text values must be strings.'); await fillRobust(target, field.value, time); }
           }
         });
       }
@@ -103,7 +170,7 @@ export class NativeBrowser extends BrowserEvents {
       }
       case 'take_screenshot': {
         const target = c.target || c.ref ? await this.target(c) : page;
-        const data = await target.screenshot({ ...time, type: c.type, ...(target === page ? { fullPage: c.fullPage } : {}) });
+        const data = await target.screenshot({ ...time, type: c.type, ...(c.type === 'jpeg' && c.quality !== undefined ? { quality: c.quality } : {}), ...(target === page ? { fullPage: c.fullPage } : {}) });
         const path = c.filename ? await this.files.write(data, c.filename, c.type) : undefined;
         return { mimeType: c.type === 'jpeg' ? 'image/jpeg' : 'image/png', data: data.toString('base64'), ...(path ? { path } : {}) };
       }

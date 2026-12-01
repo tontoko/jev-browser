@@ -1,4 +1,5 @@
 import { BrowserError } from './errors.js';
+import { normalizeTemporalInput } from './native.js';
 import { modelElementId } from './actions.js';
 import type { DecisionRequest } from './decision.js';
 import type { Frame } from 'playwright-core';
@@ -129,7 +130,8 @@ export function inputAction(input: InputBinding, target: ElementInfo): { action:
     return { action: { kind: input.value ? 'check' : 'uncheck', target, valueKey: input.path }, expected: input.value };
   }
   if (target.fillable && !Array.isArray(input.value) && typeof input.value !== 'boolean') {
-    const value = input.value === null ? '' : String(input.value);
+    const raw = input.value === null ? '' : String(input.value);
+    const value = target.inputType ? normalizeTemporalInput(target.inputType.toLowerCase(), raw) : raw;
     return { action: { kind:'fill', target, valueKey: input.path }, value, expected: value };
   }
 }

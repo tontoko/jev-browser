@@ -6,15 +6,16 @@ import { BrowserError } from './errors.js';
 import { commandSchemas, parseCommand, type CommandName } from './commands.js';
 import type { BrowserLaunchOptions } from './types.js';
 import { parseCapabilities } from './capabilities.js';
+import { loadSafetyPolicyFile } from './safety-policy.js';
 const definitions = {
   help: { type: 'boolean', short: 'h' }, 'dry-run': { type: 'boolean' }, version: { type: 'boolean' }, headed: { type: 'boolean' },
   'allow-evaluate': { type: 'boolean' }, caps: { type: 'string', multiple: true }, 'screen-only': { type: 'boolean' }, 'screen-follow-popups': { type: 'boolean' }, session: { type: 'string', short: 's' },
   url: { type: 'string' }, scope: { type: 'string' }, frame: { type: 'string' }, args: { type: 'string' },
   values: { type: 'string' }, fields: { type: 'string' }, schema: { type: 'string' }, 'records-scope': { type: 'string' },
-  'plan-id': { type: 'string' }, 'max-steps': { type: 'string' }, 'timeout-ms': { type: 'string' }, model: { type: 'string' },
+  'plan-id': { type: 'string' }, 'max-steps': { type: 'string' }, 'timeout-ms': { type: 'string' }, model: { type: 'string' }, provider: { type: 'string' }, 'base-url': { type: 'string' }, 'trajectory-file': { type: 'string' }, 'decision-cache-file': { type: 'string' }, 'tool-profile': { type: 'string' }, 'block-resources': { type: 'string', multiple: true }, 'allowed-domains': { type: 'string', multiple: true }, 'allow-unverified-redirects': { type: 'boolean' }, gpu: { type: 'string' }, 'gpu-inspect': { type: 'boolean' },
   'max-elements': { type: 'string' }, 'max-texts': { type: 'string' }, 'max-candidates': { type: 'string' }, exclude: { type: 'string', multiple: true },
   browser: { type: 'string' }, 'cdp-endpoint': { type: 'string' }, 'ws-endpoint': { type: 'string' },
-  'user-data-dir': { type: 'string' }, 'storage-state': { type: 'string' }, 'output-dir': { type: 'string' },
+  'user-data-dir': { type: 'string' }, 'storage-state': { type: 'string' }, 'storage-state-ttl-ms': { type: 'string' }, 'safety-policy-file': { type: 'string' }, 'output-dir': { type: 'string' },
   'file-root': { type: 'string', multiple: true }, 'idle-timeout-ms': { type: 'string' },
   'options-file': { type: 'string' }, 'vision-base-url': { type: 'string' }, 'vision-model': { type: 'string' }, viewport: { type: 'string' }, 'reduced-motion': { type: 'boolean' }, 'color-scheme': { type: 'string' }, locale: { type: 'string' },
 } as const;
@@ -73,9 +74,16 @@ export function parseCLI(argv = process.argv.slice(2)) {
   const file = values['options-file'] === undefined ? {} : readOptionsFile(values['options-file']);
   const browserName = values.browser ?? file.browser ?? process.env.JEV_BROWSER ?? 'chromium';
   if (!['chromium', 'firefox', 'webkit'].includes(browserName)) throw new BrowserError('INVALID_ARGUMENT', 'Browser must be chromium, firefox or webkit.');
+  if (values.provider !== undefined && !['jev', 'openai'].includes(values.provider)) throw new BrowserError('INVALID_ARGUMENT', '--provider must be jev or openai.');
+  if (values['tool-profile'] !== undefined && !['full', 'compact', 'minimal'].includes(values['tool-profile'])) throw new BrowserError('INVALID_ARGUMENT', '--tool-profile must be full, compact or minimal.');
+  if (values.gpu !== undefined && !['auto', 'hardware', 'swiftshader'].includes(values.gpu)) throw new BrowserError('INVALID_ARGUMENT', '--gpu must be auto, hardware or swiftshader.');
   const contextOptions = { ...file.contextOptions, ...contextFlags(values) };
   // --allow-evaluate is the older spelling of --caps evaluate.
   const capabilities = parseCapabilities(values.caps, values['allow-evaluate']);
+  const validBlockTypes = new Set(['image', 'font', 'media', 'stylesheet', 'other']);
+  const blockResources = (values['block-resources'] ?? []).flatMap(v => v.split(',')).map(v => v.trim().toLowerCase()).filter(Boolean);
+  for (const r of blockResources) if (!validBlockTypes.has(r)) throw new BrowserError('INVALID_ARGUMENT', `Unknown resource type ${JSON.stringify(r)} in --block-resources. Use: image, font, media, stylesheet, other.`);
+  const allowedDomains = (values['allowed-domains'] ?? []).flatMap(v => v.split(',')).map(v => v.trim()).filter(Boolean);
   // Image understanding is opt-in and needs both flags; its key comes only from JEV_VISION_API_KEY, never a Jev key.
   const visionBaseURL = values['vision-base-url']?.trim() || undefined, visionModel = values['vision-model']?.trim() || undefined;
   if ((visionBaseURL === undefined) !== (visionModel === undefined)) throw new BrowserError('INVALID_ARGUMENT', '--vision-base-url and --vision-model must be given together.');
@@ -83,12 +91,17 @@ export function parseCLI(argv = process.argv.slice(2)) {
   if (values['screen-follow-popups'] && !values['screen-only']) throw new BrowserError('INVALID_ARGUMENT', '--screen-follow-popups requires --screen-only.');
   const options: BrowserLaunchOptions = {
     ...file, browser: browserName as BrowserLaunchOptions['browser'], headless: values.headed ? false : file.headless ?? true,
-    timeoutMs: positive(values['timeout-ms'], '--timeout-ms'), model: values.model,
+    timeoutMs: positive(values['timeout-ms'], '--timeout-ms'), model: values.model, ...(values.provider ? { provider: values.provider as 'jev' | 'openai' } : {}), ...(values['base-url'] ? { baseURL: values['base-url'] } : {}), ...(values['trajectory-file'] ? { trajectoryFile: values['trajectory-file'] } : {}), ...(values['decision-cache-file'] ? { decisionCacheFile: values['decision-cache-file'] } : {}),
     maxElements: positive(values['max-elements'], '--max-elements'), maxTexts: positive(values['max-texts'], '--max-texts'), maxCandidates: positive(values['max-candidates'], '--max-candidates'),
     cdpEndpoint: values['cdp-endpoint'] ?? file.cdpEndpoint, wsEndpoint: values['ws-endpoint'] ?? file.wsEndpoint, cdpHeaders: file.cdpHeaders, userDataDir: values['user-data-dir'] ?? file.userDataDir,
-    storageState: values['storage-state'] ?? file.storageState, outputDir: values['output-dir'],
+    storageState: values['storage-state'] ?? file.storageState, storageStateTtlMs: positive(values['storage-state-ttl-ms'], '--storage-state-ttl-ms'), ...(values['safety-policy-file'] ? { safetyPolicy: loadSafetyPolicyFile(values['safety-policy-file']) } : {}), outputDir: values['output-dir'],
     // CLI/MCP uploads have no implicit read root; --file-root . grants the working directory.
     fileRoots: values['file-root'] ?? [], allowEvaluate: capabilities.includes('evaluate'), screenOnly: values['screen-only'], screenFollowPopups: values['screen-follow-popups'],
+    ...(blockResources.length ? { blockResources: blockResources as BrowserLaunchOptions['blockResources'] } : {}),
+    ...(allowedDomains.length ? { allowedDomains } : {}),
+    ...(values['allow-unverified-redirects'] ? { allowUnverifiedRedirects: true } : {}),
+    ...(values.gpu ? { gpu: values.gpu as 'auto' | 'hardware' | 'swiftshader' } : {}),
+    ...(values['gpu-inspect'] ? { gpuInspect: true } : {}),
     ...(Object.keys(contextOptions).length ? { contextOptions } : {}),
     ...(visionBaseURL && visionModel ? { vision: { baseURL: visionBaseURL, model: visionModel, ...(visionKey ? { apiKey: visionKey } : {}) } } : {}),
   };

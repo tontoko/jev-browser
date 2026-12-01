@@ -299,3 +299,45 @@ Default tests use real browsers, deterministic injected choices, and local HTTP 
 ## Supplied values with different option wording
 
 For native selects, `run(..., {values:{country:"Japan"}, semanticInputs:{"/country":0.8}})` permits Jev to map that value to an observed option such as `日本` / `JP`. The JSON Pointer is both an explicit disclosure grant and a confidence policy. Ordinary named values remain local; there is no synonym dictionary. Unresolved supplied values return `unresolved-input` with grounded blockers rather than pretending the caller supplied nothing. See [progress and input resolution](docs/observed-input-resolution.md).
+
+## OpenAI-Compatible Providers, Trajectory Replay & Normalized Cache
+
+### Provider-Agnostic OpenAI-Compatible Engine (DeepSeek / GLM / OpenRouter / Local)
+
+`@typesafe-ai/sdk` is an optional dependency. Set `provider: 'openai'` (or `JEV_PROVIDER=openai` / `--provider openai`) to run against any OpenAI-compatible Chat Completions endpoint without `JEV_API_KEY`:
+
+```sh
+export JEV_PROVIDER=openai
+export JEV_OPENAI_BASE_URL=https://api.deepseek.com/v1
+export JEV_OPENAI_API_KEY=...
+export JEV_OPENAI_MODEL=deepseek-chat
+```
+
+`OpenAIDecisionEngine` automatically collapses fanned-out `effect_*` questions into a single `action_effect` question and strips duplicate `state.actions` on the wire, supports `extraBody` (e.g. `{ thinking: { type: 'disabled' } }`), and falls back cleanly if an endpoint rejects `response_format` with HTTP 400.
+
+### Semantic Trajectory Replay & Normalized Decision Cache (SQLite WAL / JSON)
+
+Pass `trajectoryFile` / `decisionCacheFile` (or CLI `--trajectory-file` / `--decision-cache-file`, env `JEV_TRAJECTORY_FILE` / `JEV_DECISION_CACHE_FILE`) to record semantic locator trajectories (role/name/fieldName/route, never private literal values) and replay them with **zero LLM calls**, automatically falling back to the LLM from the first diverged step on DOM drift.
+
+* Paths ending in `.sqlite`, `.sqlite3`, or `.db` automatically use Node.js built-in `node:sqlite` in WAL mode (`SqliteTrajectoryStore` / `SqliteDecisionCache`) with `count()` and `prune(maxAgeMs)` for parallel Playwright CI workers; `.json` paths use atomic temp-file + rename writes.
+* Dynamic localhost ports, UUIDs/ULIDs, CSRF/JWT/hex tokens, and dates/times are normalized automatically before hashing cache and trajectory keys.
+* Pre-filled `<input type="date">`, `<input type="time">`, and `<input type="datetime-local">` controls are normalized, cleared, and overwritten reliably; unchanged-DOM action loops inject a `stuckAction` recovery hint and stop early with `reason: 'no-progress'` at `maxNoProgressSteps` (default 3). `RunResult.timings` reports `totalMs`, `observationMs`, `providerMs`, `actionMs`, `waitMs`, and `replayMs`.
+
+## Fast MCP Tools, Batch Execution & Diagnostics
+
+- **Adaptive MCP Tool Catalog (`--tool-profile=full|compact|minimal`)**: Reduce MCP startup tool-definition tokens by 70–90% without losing any command. `compact` exposes core tools + `browser_tools` / `browser_query` / `browser_execute`; `minimal` exposes only those 3 gateway tools + `browser_close`. (`full` remains the default.)
+- **Multi-step batching (`browser_batch_execute`)**: Execute up to 50 sequential commands in one round-trip with `stopOnFirstError` (default `true`) or continue-on-error, respecting `--caps`.
+- **Incremental diffs & fast inspection**: `browser_snapshot_diff` returns only added/removed/changed elements and texts since the previous snapshot; `browser_find_elements` filters live snapshot refs by role/text/tag/fieldName/inputType/disabled; `browser_diagnose` returns DOM/form/iframe/dialog counts, visible modals, headings, console errors, and failed requests in one call.
+- **JPEG quality & automatic secret redaction**: `take_screenshot` accepts `quality` (1–100) for JPEG captures, and MCP text/structured responses automatically mask Bearer tokens, JWTs, and common API keys.
+- **Codegen eject & self-contained HTML reports**: Run `jev-browser export-playwright <trajectory.sqlite|json> [key]` to export zero-LLM Playwright tests, or `writeRunReport()` for standalone HTML run reports.
+- **Compact snapshots & clean reader**: Pass `format: "compact"` to `snapshot`, `snapshot_diff`, or `find_elements` for line-oriented `@ref` output (~60–75% smaller than JSON), or call `browser_read` to extract main article/page text without nav/footer/script noise.
+- **Set-of-Marks & conditional screenshots**: `take_screenshot` supports `annotate: true` (temporary numbered ref badges + `annotations` map) and `ifChanged: true` (returns `{ unchanged: true }` with zero image bytes when unchanged).
+- **Speed & security guardrails + opt-in WebMCP**: Use `--block-resources image,font,media` to speed up headless/CI loads, `--allowed-domains example.com,*.myapp.local` to block unauthorized navigation, redirect hops included on Chromium (firefox/webkit refuse the policy unless you pass `--allow-unverified-redirects`), and opt-in `--caps webmcp` for `browser_webmcp` (`navigator.modelContext`, tagged `untrusted: true`).
+
+## Autonomous Browser Lab (Three.js / WebGPU, Design & Perf Loops)
+
+- **Three.js / WebGL / WebGPU Lab (`--gpu`, `browser_canvas_inspect`, `browser_gpu_info`)**: Launch Chromium with `--gpu=auto|hardware|swiftshader` and lightweight shader/draw-call telemetry (`--gpu-inspect`). `browser_canvas_inspect` detects blank/black/white canvases, measures rAF FPS & motion, reports GLSL/WGSL shader errors with source line snippets, distinguishes GPU fill-rate bound vs CPU/draw-call bound via temporary 0.5x canvas scaling (`checkBottleneck: true`), and sweeps `OrbitControls` angles (`orbitSweep: true`).
+- **Live Design Audit & CSS Sandbox (`browser_design_audit`, `browser_preview_css`)**: Deterministically detects horizontal overflow, text clipping, interactive overlap, WCAG AA contrast failures, small touch targets, tiny fonts, and broken images with computed styles and React component names across `mobile|tablet|desktop` × `light|dark` matrices. Test fixes live in 50ms with `browser_preview_css` before touching source files.
+- **Performance & Baseline Diff (`browser_perf_audit`)**: Measures TTFB, FCP, LCP (with culprit selector), CLS, Long Tasks, rAF FPS/jank, asset transfer breakdown, optional 4x mobile CPU throttling, and before/after deltas (`compareBaseline: true`).
+- **Deterministic Architecture Guardrails (`npm run check:arch`)**: Verifies Workers runtime boundaries, JS `#private` credential encapsulation, clean module boundaries, and full MCP command catalog integrity automatically.
+- **Production CI Guardrails**: `strictHeal: true` separates self-healed runs (`status: "healed"`, CLI exit `3`, Playwright locator diff patches in `replay.heals` & HTML report) from plain PASS; `preset: "mobile-one-hand"` (and `postAuditPreset`) audits 390x844 sticky-bar occlusion, <44px touch targets, overflow, and `prefers-reduced-motion`; `perf_audit` aggregates `Server-Timing`, HTTP 4xx/5xx, and console errors against `budgets`; `--storage-state-ttl-ms` + `--safety-policy-file` enforce auth TTL and block forbidden URLs/destructive POST/DELETE requests mechanically. On Chromium every HTTP redirect hop is checked before it leaves the browser (`GET → 302` and `POST → 307` into a blocked URL are refused and recorded in `blockedPolicyEvents`); firefox/webkit cannot pause a hop and refuse both `--allowed-domains` and `--safety-policy-file` (`CONFIG`) unless `--allow-unverified-redirects` accepts that a redirect is followed unchecked. A popup opened by page script is checked from its second navigation on. See [SECURITY.md](SECURITY.md#network-policies-and-redirect-hops).

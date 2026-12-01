@@ -58,10 +58,13 @@
     "test:live:resume": "node --test --test-concurrency=1 --test-timeout=90000 test/live-resume.mjs",
     "test:live:refinement": "node --test --test-concurrency=1 --test-timeout=90000 test/live-refinement.mjs",
     "test:live:observed": "node --test --test-concurrency=1 --test-timeout=90000 test/live-observed-selection.mjs",
-    "prebuild": "node --input-type=module -e \"import { rmSync } from 'node:fs'; rmSync('dist', { recursive: true, force: true });\""
+    "prebuild": "node --input-type=module -e \"import { rmSync } from 'node:fs'; rmSync('dist', { recursive: true, force: true });\"",
+    "check:arch": "node scripts/check-architecture.mjs"
   },
   "dependencies": {
-    "@modelcontextprotocol/server": "2.0.0",
+    "@modelcontextprotocol/server": "2.4.0"
+  },
+  "optionalDependencies": {
     "@typesafe-ai/sdk": "0.6.0"
   },
   "peerDependencies": {
@@ -77,14 +80,14 @@
   "devDependencies": {
     "@biomejs/biome": "2.5.14",
     "@cloudflare/playwright": "1.3.6",
-    "@modelcontextprotocol/client": "2.1.0",
+    "@modelcontextprotocol/client": "2.4.0",
     "@playwright/test": "1.63.0",
     "@types/node": "22.20.4",
     "dom-accessibility-api": "0.7.1",
     "esbuild": "0.28.2",
     "playwright-core": "1.63.0",
     "typescript": "7.0.2",
-    "zod": "4.6.5"
+    "zod": "4.6.7"
   },
   "repository": {
     "type": "git",

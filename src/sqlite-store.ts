@@ -1,0 +1,161 @@
+import { mkdirSync } from 'node:fs';
+import { dirname } from 'node:path';
+import type { DecisionCacheStore } from './cache-key.js';
+import type { DecisionResult } from './decision.js';
+import type { TrajectoryRecord, TrajectoryStore } from './trajectory.js';
+
+interface SqliteStatement {
+  get(...params: unknown[]): Record<string, unknown> | undefined;
+  all(...params: unknown[]): Record<string, unknown>[];
+  run(...params: unknown[]): unknown;
+}
+interface SqliteDatabase {
+  exec(sql: string): void;
+  prepare(sql: string): SqliteStatement;
+  close(): void;
+}
+interface NodeSqliteModule {
+  DatabaseSync: new (location: string) => SqliteDatabase;
+}
+
+const SQLITE_EXT_RE = /\.(?:sqlite3?|db)$/i;
+
+/** Returns true when a file path uses a SQLite extension (.sqlite, .sqlite3, .db). */
+export const isSqlitePath = (filePath: string): boolean => SQLITE_EXT_RE.test(filePath.trim());
+
+async function openWalDatabase(filePath: string): Promise<SqliteDatabase> {
+  if (filePath !== ':memory:') mkdirSync(dirname(filePath), { recursive: true });
+  // Dynamic specifier keeps Cloudflare Workers (workerd) bundles free of node:sqlite.
+  const modName = 'node:sqlite';
+  const sqlite = await import(/* @vite-ignore */ modName) as unknown as NodeSqliteModule;
+  const db = new sqlite.DatabaseSync(filePath);
+  if (filePath !== ':memory:') db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;');
+  db.exec('PRAGMA busy_timeout = 5000;');
+  return db;
+}
+
+/**
+ * ACID, multi-process-safe decision cache backed by Node.js built-in `node:sqlite` (WAL mode).
+ * Zero external dependencies; safe for parallel Playwright CI workers sharing one cache file.
+ */
+export class SqliteDecisionCache implements DecisionCacheStore {
+  private dbPromise?: Promise<SqliteDatabase>;
+  private closed = false;
+
+  constructor(private readonly filePath: string) {}
+
+  private async db(): Promise<SqliteDatabase> {
+    if (this.closed) throw new Error('SqliteDecisionCache is closed.');
+    if (!this.dbPromise) {
+      this.dbPromise = openWalDatabase(this.filePath).then(db => {
+        db.exec('CREATE TABLE IF NOT EXISTS decision_cache (cache_key TEXT PRIMARY KEY, payload TEXT NOT NULL, updated_at INTEGER NOT NULL);');
+        return db;
+      });
+    }
+    return this.dbPromise;
+  }
+
+  async get(key: string): Promise<DecisionResult | undefined> {
+    const db = await this.db();
+    const row = db.prepare('SELECT payload FROM decision_cache WHERE cache_key = ?').get(key);
+    if (!row || typeof row.payload !== 'string') return undefined;
+    try { return JSON.parse(row.payload) as DecisionResult; } catch { return undefined; }
+  }
+
+  async set(key: string, result: DecisionResult): Promise<void> {
+    const db = await this.db();
+    db.prepare('INSERT OR REPLACE INTO decision_cache (cache_key, payload, updated_at) VALUES (?, ?, ?)').run(key, JSON.stringify(result), Date.now());
+  }
+
+  async count(): Promise<number> {
+    const db = await this.db();
+    const row = db.prepare('SELECT COUNT(*) AS n FROM decision_cache').get();
+    return typeof row?.n === 'number' ? row.n : 0;
+  }
+
+  /** Remove cache entries older than `maxAgeMs` milliseconds. Returns deleted row count. */
+  async prune(maxAgeMs: number): Promise<number> {
+    const db = await this.db();
+    const cutoff = Date.now() - Math.max(0, maxAgeMs);
+    const res = db.prepare('DELETE FROM decision_cache WHERE updated_at < ?').run(cutoff) as { changes?: number };
+    return typeof res?.changes === 'number' ? res.changes : 0;
+  }
+
+  async close(): Promise<void> {
+    if (this.closed) return;
+    this.closed = true;
+    const db = await this.dbPromise?.catch(() => undefined);
+    db?.close();
+  }
+}
+
+/**
+ * ACID, multi-process-safe semantic trajectory store backed by Node.js built-in `node:sqlite` (WAL mode).
+ * Zero external dependencies; safe for parallel Playwright CI workers recording & replaying simultaneously.
+ */
+export class SqliteTrajectoryStore implements TrajectoryStore {
+  private dbPromise?: Promise<SqliteDatabase>;
+  private closed = false;
+
+  constructor(private readonly filePath: string) {}
+
+  private async db(): Promise<SqliteDatabase> {
+    if (this.closed) throw new Error('SqliteTrajectoryStore is closed.');
+    if (!this.dbPromise) {
+      this.dbPromise = openWalDatabase(this.filePath).then(db => {
+        db.exec('CREATE TABLE IF NOT EXISTS trajectories (traj_key TEXT PRIMARY KEY, payload TEXT NOT NULL, updated_at INTEGER NOT NULL);');
+        return db;
+      });
+    }
+    return this.dbPromise;
+  }
+
+  async get(key: string): Promise<TrajectoryRecord | undefined> {
+    const db = await this.db();
+    const row = db.prepare('SELECT payload FROM trajectories WHERE traj_key = ?').get(key);
+    if (!row || typeof row.payload !== 'string') return undefined;
+    try { return JSON.parse(row.payload) as TrajectoryRecord; } catch { return undefined; }
+  }
+
+  async set(key: string, record: TrajectoryRecord): Promise<void> {
+    const db = await this.db();
+    db.prepare('INSERT OR REPLACE INTO trajectories (traj_key, payload, updated_at) VALUES (?, ?, ?)').run(key, JSON.stringify(record), Date.now());
+  }
+
+  async list(): Promise<TrajectoryRecord[]> {
+    const db = await this.db();
+    const rows = db.prepare('SELECT payload FROM trajectories ORDER BY updated_at DESC').all();
+    const out: TrajectoryRecord[] = [];
+    for (const row of rows) {
+      if (typeof row.payload !== 'string') continue;
+      try { out.push(JSON.parse(row.payload) as TrajectoryRecord); } catch { /* ignore corrupt */ }
+    }
+    return out;
+  }
+
+  async delete(key: string): Promise<void> {
+    const db = await this.db();
+    db.prepare('DELETE FROM trajectories WHERE traj_key = ?').run(key);
+  }
+
+  async count(): Promise<number> {
+    const db = await this.db();
+    const row = db.prepare('SELECT COUNT(*) AS n FROM trajectories').get();
+    return typeof row?.n === 'number' ? row.n : 0;
+  }
+
+  /** Remove trajectory entries older than `maxAgeMs` milliseconds. Returns deleted row count. */
+  async prune(maxAgeMs: number): Promise<number> {
+    const db = await this.db();
+    const cutoff = Date.now() - Math.max(0, maxAgeMs);
+    const res = db.prepare('DELETE FROM trajectories WHERE updated_at < ?').run(cutoff) as { changes?: number };
+    return typeof res?.changes === 'number' ? res.changes : 0;
+  }
+
+  async close(): Promise<void> {
+    if (this.closed) return;
+    this.closed = true;
+    const db = await this.dbPromise?.catch(() => undefined);
+    db?.close();
+  }
+}

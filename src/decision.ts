@@ -1,4 +1,4 @@
-import { TypeSafeClient, type ChoiceQuestion, type EntryType, type Fetch, type Usage } from '@typesafe-ai/sdk';
+import type { ChoiceQuestion, EntryType, Fetch, Usage } from '@typesafe-ai/sdk';
 import { z } from 'zod';
 import { BrowserError } from './errors.js';
 
@@ -18,10 +18,13 @@ export interface DecisionEngine {
   decide(request: DecisionRequest, options?: { signal?: AbortSignal; maxRetries?: number }): Promise<DecisionResult>;
 }
 export interface JevOptions {
+  /** Decision provider: 'jev' (System One / Workers AI Clef) or 'openai' (OpenAI-compatible Chat Completions). */
+  provider?: 'jev' | 'openai';
   apiKey?: string;
   baseURL?: string;
   model?: string;
   timeoutMs?: number;
+  headers?: Record<string, string>;
   fetch?: Fetch;
 }
 const choiceAnswer = z.object({ choice: z.string(), confidence: z.number().min(0).max(1) });
@@ -86,8 +89,20 @@ const tokenLimitRejection = (error: unknown): boolean => {
   return typeof detail === 'object' && detail !== null && 'error_type' in detail && detail.error_type === 'max_tokens_exceeded';
 };
 
+interface TypeSafeClientLike {
+  systemOne(input: DecisionRequest, options?: { signal?: AbortSignal; retry?: { maxRetries?: number } }): Promise<unknown>;
+}
 export class JevDecisionEngine implements DecisionEngine {
-  private readonly client: TypeSafeClient;
+  readonly #clientConfig: {
+    apiKey: string;
+    baseURL: string;
+    defaultModel?: string;
+    timeout: number;
+    retry: { maxRetries: number };
+    logLevel: 'off';
+    fetch?: Fetch;
+  };
+  private clientPromise?: Promise<TypeSafeClientLike>;
   constructor(options: JevOptions = {}) {
     const url = URL.parse(setting(options.baseURL) ?? setting(process.env.JEV_BASE_URL) ?? hostedOrigin);
     if (!url || !['http:', 'https:'].includes(url.protocol)) throw new BrowserError('CONFIG', 'The decision baseURL must be an HTTP(S) URL.');
@@ -100,7 +115,7 @@ export class JevDecisionEngine implements DecisionEngine {
       throw new BrowserError('CONFIG', 'A Workers AI run URL needs a Cloudflare API token in apiKey or JEV_ENDPOINT_API_KEY.');
     if (apiKey && url.protocol === 'http:' && !loopback(url.hostname))
       throw new BrowserError('CONFIG', 'An API key is sent only over HTTPS or to a loopback endpoint. Use an https:// decision baseURL.');
-    this.client = new TypeSafeClient({
+    this.#clientConfig = {
       apiKey: apiKey ?? 'local',
       // Always explicit, so the SDK's own TYPESAFE_BASE_URL cannot redirect a hosted key.
       baseURL: workersModel ? url.origin : url.href,
@@ -109,14 +124,18 @@ export class JevDecisionEngine implements DecisionEngine {
       retry: { maxRetries: 0 },
       logLevel: 'off',
       fetch: workersModel ? workersAiFetch(url.href, workersModel, options.fetch) : options.fetch,
-    });
+    };
   }
   async decide(request: DecisionRequest, options: { signal?: AbortSignal; maxRetries?: number } = {}): Promise<DecisionResult> {
     options.signal?.throwIfAborted();
     const start = performance.now();
     let raw: unknown;
     try {
-      raw = await this.client.systemOne(wireDecisionRequest(request), { signal: options.signal, retry: { maxRetries: options.maxRetries ?? 0 } });
+      const client = await (this.clientPromise ??= import('@typesafe-ai/sdk').then(
+        ({ TypeSafeClient }) => new TypeSafeClient(this.#clientConfig) as unknown as TypeSafeClientLike,
+        error => { throw new BrowserError('CONFIG', 'JevDecisionEngine requires @typesafe-ai/sdk (npm install @typesafe-ai/sdk) or switch to provider: "openai".', { cause: error }); },
+      ));
+      raw = await client.systemOne(wireDecisionRequest(request), { signal: options.signal, retry: { maxRetries: options.maxRetries ?? 0 } });
     } catch (error) {
       if (options.signal?.aborted) throw new BrowserError('CANCELLED', 'Jev decision cancelled.', { cause: error });
       const status = typeof error === 'object' && error !== null && 'status' in error && typeof error.status === 'number' ? error.status : undefined;

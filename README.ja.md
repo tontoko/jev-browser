@@ -155,3 +155,59 @@ Jevは観測済みの候補から操作を選び、Playwrightが実行します�
 ## 入力値と選択肢の表記が異なる場合
 
 native selectでは、`run(..., {values:{country:"Japan"}, semanticInputs:{"/country":0.8}})`と指定すると、その値だけをJevへ渡して実際の選択肢（例：`日本` / `JP`）との意味対応を判断します。JSON Pointerでの明示許可が必要で、他の入力値は通常のローカル入力のままです。対応できない値は「未提供」と混同せず、`unresolved-input`と観測した対象を返します。正規化・辞書による意味の代用はしません。[仕様](docs/observed-input-resolution.md)。
+
+## OpenAI 互換モデル・軌道リプレイ・正規化キャッシュ
+
+### OpenAI 互換プロバイダ（DeepSeek / GLM / OpenRouter / ローカル等）
+
+`@typesafe-ai/sdk`（Clef）は任意依存（`optionalDependencies`）です。`provider: 'openai'`（または環境変数 `JEV_PROVIDER=openai` / CLI `--provider openai`）を指定すると、任意の OpenAI 互換 Chat Completions エンドポイントで `JEV_API_KEY` なしに動作します。
+
+```sh
+export JEV_PROVIDER=openai
+export JEV_OPENAI_BASE_URL=https://api.deepseek.com/v1
+export JEV_OPENAI_API_KEY=...
+export JEV_OPENAI_MODEL=deepseek-chat
+```
+
+`OpenAIDecisionEngine` は候補ごとの `effect_*` 質問を 1 問（`action_effect`）へ自動圧縮し、重複する `state.actions` も除去して入出力トークンを抑えます。`extraBody`（例: `{ thinking: { type: 'disabled' } }`）や `response_format` の HTTP 400 自動フォールバックにも対応します。
+
+### セマンティック軌道リプレイ & 正規化キャッシュ（SQLite WAL / JSON）
+
+```ts
+import { JevBrowser, SqliteTrajectoryStore, SqliteDecisionCache, CachedDecisionEngine, createDecisionEngine } from '@tontoko/jev-browser';
+
+const engine = new CachedDecisionEngine(
+  createDecisionEngine({ provider: 'openai', baseURL: 'https://api.deepseek.com/v1', apiKey: process.env.JEV_OPENAI_API_KEY, model: 'deepseek-chat' }),
+  { store: new SqliteDecisionCache('.jev-cache.sqlite') },
+);
+const browser = new JevBrowser({ page, engine, trajectoryFile: '.jev-trajectories.sqlite' });
+
+// 1回目: LLM で実行しセマンティック locator 軌道を記録
+// 2回目以降: 動的ポート・UUID・CSRF・日付が変わっても LLM 0 回で高速リプレイ（DOM 変化時のみ失敗ステップから自動 LLM フォールバック）
+const result = await browser.run('予約日時と生徒名を入力して保存する', {
+  values: { date: '2026/12/5', time: '9:05', student: 'Alice' },
+});
+console.log(result.replay, result.timings);
+```
+
+* CLI / MCP でも `--trajectory-file` / `--decision-cache-file`（環境変数 `JEV_TRAJECTORY_FILE` / `JEV_DECISION_CACHE_FILE`）を指定できます。拡張子が `.sqlite` / `.sqlite3` / `.db` の場合は Node.js 組み込み `node:sqlite`（WAL モード）を自動選択するため、並列 Playwright ワーカーでも安全に共有できます。
+* 初期値入り `<input type="date">` / `<input type="time">` / `<input type="datetime-local">` はフォーマット正規化と明示クリア＋ネイティブイベント発火で確実に上書きされ、DOM 変化のない同一操作ループは回復ヒント（`stuckAction`）注入後に `maxNoProgressSteps`（既定 3）で早期停止（`reason: 'no-progress'`）します。
+
+## 高速 MCP ツール・バッチ実行・ページ診断
+
+- **Adaptive MCP Tool Catalog（`--tool-profile=full|compact|minimal`）**: MCP 起動時のツール定義トークンを約 70〜90% 削減します。`compact` は主要ツール＋`browser_tools` / `browser_query` / `browser_execute` の 13 ツール、`minimal` はゲートウェイ 3 種＋`browser_close` の 4 ツールのみを登録し、全コマンドへオンデマンドでアクセスできます（デフォルトは互換性維持のため `full`）。
+- **バッチ実行（`browser_batch_execute`）**: 最大 50 ステップのコマンドを 1 ラウンドトリップで順次実行します。`stopOnFirstError`（デフォルト `true`）による途中停止・継続の切替に対応し、`--caps` 制限も各ステップで厳格に適用します。
+- **差分スナップショット・軽量検索・1 コール診断**: `browser_snapshot_diff` で前回スナップショットからの追加・削除・変更のみを取得、`browser_find_elements` でロール/テキスト/タグ/属性フィルタ付きのライブ ref を取得、`browser_diagnose` でフォーム・iframe・モーダル・見出し・コンソールエラー・失敗リクエストを一括診断できます。
+- **JPEG `quality` とシークレット自動マスク**: `take_screenshot` の JPEG 出力で `quality`（1〜100）を指定でき、MCP のテキスト／構造化レスポンスでは Bearer トークン・JWT・各種 API キーを自動マスクします。
+- **Playwright コード出力・HTML レポート**: `jev-browser export-playwright <trajectory.sqlite|json> [key]` で学習済み軌道から Playwright テストコードを出力でき、`writeRunReport()` で自己完結 HTML レポートを生成できます。
+- **超圧縮スナップショット＆本文抽出**: `snapshot` / `snapshot_diff` / `find_elements` に `format: "compact"` を渡すと 1 要素 1 行の `@ref` 形式になりトークンを約 60〜75% 削減できます。記事やドキュメントの本文取得には `browser_read` が使えます。
+- **Set-of-Marks ＆ 変化時のみスクショ**: `take_screenshot` の `annotate: true` で要素上に番号バッジ（`[1]`, `[2]`...）を重ねて `annotations` ref マップ付きで撮影でき、`ifChanged: true` で前回と同一画面なら画像バイナリを省略して Vision トークンを 0 に抑えます。
+- **高速化・セキュリティガード・WebMCP**: `--block-resources image,font,media` で不要リソースを一括遮断して高速化、`--allowed-domains` で未許可ドメインへの遷移とリダイレクト（リダイレクト先の各ホップも Chromium では検査。firefox/webkit は `--allow-unverified-redirects` を渡さない限りポリシー自体を拒否）を遮断、`--caps webmcp` で `navigator.modelContext` 連携（`browser_webmcp`・`untrusted: true` 明示）を利用できます。
+
+## Autonomous Browser Lab（Three.js / WebGPU・デザイン監査・パフォーマンス実験ループ）
+
+- **Three.js / WebGL / WebGPU ラボ（`--gpu`・`browser_canvas_inspect`・`browser_gpu_info`）**: `--gpu=auto|hardware|swiftshader` で Headless Chromium の WebGL/WebGPU 起動フラグと軽量シェーダー／ドローコール計測フック（`--gpu-inspect`）を自動構成します。`browser_canvas_inspect` で真っ黒／白飛び・静止検知・rAF FPS・GLSL/WGSL シェーダーエラー行抽出に加え、一時的な 0.5x 解像度スケーリングによる **CPU 律速 vs GPU 律速の自動切り分け（`checkBottleneck: true`）** や多角度 Orbit スイープ（`orbitSweep: true`）を実行できます。
+- **デザイン監査＆ライブ CSS 仮修正（`browser_design_audit`・`browser_preview_css`）**: 水平はみ出し・文字切れ・要素重なり・WCAG AA コントラスト不足・タップ領域不足・極小フォント・壊れた画像を、計算済みスタイルと React コンポーネント名付きで検出します（`mobile|tablet|desktop` × `light|dark` 一括スイープ対応）。ソース編集前に `browser_preview_css` で CSS 修正案を 50ms で仮適用し、再監査で崩れゼロを確認できます。
+- **パフォーマンス＆ベースライン差分（`browser_perf_audit`）**: TTFB / FCP / LCP（犯人要素付き）/ CLS / Long Tasks / rAF FPS・ドロップフレーム / アセット転送内訳 / 4x モバイル CPU スロットリングに加え、前回計測との改善・劣化デルタ（`compareBaseline: true`）を返します。
+- **決定論的アーキテクチャ検査（`npm run check:arch`）**: Workers ランタイム境界、`#private` 認証情報保護、モジュール循環依存禁止、全 MCP コマンド定義の完全性をコードで自動検証します。
+- **本番 CI 向け安全・品質ゲート**: `strictHeal: true` で自己修復発動時を通常 PASS と分離（`status: "healed"`・CLI 終了コード `3`・Playwright 差分パッチを `replay.heals` と HTML レポートへ出力）。`preset: "mobile-one-hand"`（および `postAuditPreset`）で 390x844 の sticky 遮蔽・44px 未満タップ領域・横スクロール・`prefers-reduced-motion` を一括監査。`perf_audit` で `Server-Timing`・TTFB/LCP・HTTP 4xx/5xx・console error を同時採点し、`--storage-state-ttl-ms` と `--safety-policy-file` で認証セッション TTL 再利用と決済／破壊的 POST・DELETE の機械ブロックを実行できます。Chromium では HTTP リダイレクトの各ホップもブラウザの外へ出る前に検査し（`GET → 302` や `POST → 307` でブロック対象 URL へ向かうリクエストは拒否され `blockedPolicyEvents` に記録されます）。firefox/webkit はホップを止められないため `--allowed-domains` と `--safety-policy-file` の両方を `CONFIG` で拒否し、`--allow-unverified-redirects` を渡した場合にのみ、リダイレクト先を検査せずに追うことを承認して起動します。ページ内スクリプトが開いたポップアップは、2 回目以降のナビゲーションから検査対象になります。詳細は [SECURITY.md](SECURITY.md#network-policies-and-redirect-hops) を参照してください。

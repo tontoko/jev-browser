@@ -56,7 +56,7 @@ process.once('message', async (input: Start) => {
         if (command.command === 'close') { await close(); respond(200, { ok: true, result: { status: 'closed' } }); return; }
         // Screen-only dispatch refuses (and journals) everything but screen/close itself.
         if (!core!.screenOnly) requireCapability(input.capabilities, command.command);
-        const result = await executeCommand(core!, command, abort.signal);
+        const result = await executeCommand(core!, command, abort.signal, input.capabilities);
         if (!res.destroyed) respond(200, { ok: true, result });
       } catch (error) {
         if (!res.destroyed) respond(400, { ok: false, error: publicError(error) });
