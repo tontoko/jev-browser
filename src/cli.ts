@@ -67,6 +67,9 @@ Options:
   --tool-profile full|compact|minimal  MCP startup tool catalog profile (default full)
   --block-resources LIST       Abort resource types for speed (image,font,media,stylesheet,other)
   --allowed-domains LIST       Allow navigation only to listed hosts (exact or *.domain.tld)
+  --allow-unverified-redirects With --allowed-domains/--safety-policy-file on firefox/webkit only:
+                              accept that a redirect from an allowed page is followed unchecked.
+                              Chromium checks every redirect hop; other engines refuse the policy otherwise
   --gpu auto|hardware|swiftshader  Configure Chromium WebGL/WebGPU flags + shader telemetry hook
   --gpu-inspect                Install lightweight WebGL/WebGPU shader & draw-call telemetry hook
   --vision-base-url URL  --vision-model NAME

@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
 import { mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import { Client, InMemoryTransport } from '@modelcontextprotocol/client';
 import {
@@ -12,6 +14,7 @@ import {
   evaluateSafetyPolicy,
   renderRunReportHtml,
 } from '../dist/index.js';
+import { parseCLI } from '../dist/cli-options.js';
 import { createMcpServer } from '../dist/mcp.js';
 import { engine, fixtureBrowser } from './helpers.mjs';
 
@@ -24,6 +27,13 @@ async function connectMcp(t, core, options = {}) {
   await client.connect(ct);
   return { client };
 }
+
+// Playwright's route() never sees the request a 302/307 leads to. Chromium reports every redirected request to a
+// CDP session, so there each hop is judged before it leaves the browser. The other engines cannot pause a hop and
+// refuse allowedDomains/safetyPolicy unless the caller accepts unverified redirects.
+const engineName = process.env.JEV_BROWSER ?? 'chromium';
+const chromiumOnly = engineName !== 'chromium' && 'Only Chromium reports redirect hops; the other engines fail closed.';
+const unverifiedRedirects = () => (engineName === 'chromium' ? {} : { allowUnverifiedRedirects: true });
 
 test('strictHeal separates HEALED from PASS, emits Playwright diff patch, and renders in HTML report', async t => {
   const browser = await fixtureBrowser();
@@ -190,7 +200,8 @@ test('storageState TTL freshness check and SafetyPolicy block checkout/destructi
   const browser = await fixtureBrowser();
   const context = await browser.newContext();
   const page = await context.newPage();
-  const core = new JevBrowser({ page, safetyPolicy: policy });
+  // Only Chromium can check redirect hops; the other engines refuse the policy unless the caller accepts that.
+  const core = new JevBrowser({ page, safetyPolicy: policy, ...unverifiedRedirects() });
   t.after(async () => { await core.close(); await context.close(); await browser.close(); });
 
   // Blocked navigation to /checkout
@@ -247,7 +258,7 @@ test('SafetyPolicy stops a percent-encoded click before it leaves the browser', 
   const browser = await fixtureBrowser();
   const context = await browser.newContext();
   const page = await context.newPage();
-  const core = new JevBrowser({ page, safetyPolicy: { blockedUrlPatterns: ['**/delete**'] } });
+  const core = new JevBrowser({ page, safetyPolicy: { blockedUrlPatterns: ['**/delete**'] }, ...unverifiedRedirects() });
   t.after(async () => { await core.close(); await context.close(); await browser.close(); });
 
   await core.goto(`http://127.0.0.1:${port}/dashboard`);
@@ -257,31 +268,167 @@ test('SafetyPolicy stops a percent-encoded click before it leaves the browser', 
   assert.ok(core.getBlockedPolicyEvents().some(e => e.reason.includes('blockedUrlPatterns')));
 });
 
-// Known gap, kept executable so the fix lands with this test already in place: Playwright never pauses a
-// redirect hop for context.route(), so the policy cannot see it in any engine. Chromium needs a CDP session
-// with Fetch.enable({ handleRedirects: true }); Firefox and WebKit have no equivalent.
-test('SafetyPolicy stops a server redirect into a blocked path before it leaves the browser', {
-  todo: 'Redirect hops bypass context.route (PR #89 review); the redirected request currently reaches the server.',
-}, async t => {
-  let checkoutHitServer = false;
+// Playwright's route() never sees the request a 302/307 leads to; before the guard the redirected request reached the
+// server. Chromium reports every redirected request to the per-page CDP session the guard holds, so the hop is judged
+// before it leaves the browser, by the same rules as any request.
+/** GET /redir answers 302 to /checkout/start, POST /pay 307 to /account/purge, GET /away 302 to the same port on localhost. */
+function redirectSite() {
+  const hits = [];
   const server = http.createServer((req, res) => {
-    if (req.url === '/redir') { res.writeHead(302, { location: '/checkout/start' }); res.end(); return; }
-    if (req.url.startsWith('/checkout')) { checkoutHitServer = true; res.writeHead(200); res.end('checkout'); return; }
+    hits.push(`${req.method} ${req.url}`);
+    const location = req.url === '/away' ? `http://localhost:${server.address().port}/landing`
+      : req.url === '/pay' && req.method === 'POST' ? '/account/purge' : '/checkout/start';
+    if (req.url === '/away' || req.url === '/redir' || (req.url === '/pay' && req.method === 'POST')) {
+      res.writeHead(req.method === 'POST' ? 307 : 302, { location });
+      res.end();
+      return;
+    }
     res.writeHead(200, { 'content-type': 'text/html' });
-    res.end('<html><body><a id="l" href="/redir">go</a></body></html>');
+    res.end(`<html><body>shop ${req.url}</body></html>`);
   });
-  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
-  const { port } = server.address();
-  t.after(() => server.close());
-
+  return {
+    hits, server,
+    async listen() {
+      await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+      return `http://127.0.0.1:${server.address().port}`;
+    },
+  };
+}
+/** A browser and a context; every core made on it is closed after the test, before the browser. */
+async function policyFixture(t) {
   const browser = await fixtureBrowser();
   const context = await browser.newContext();
-  const page = await context.newPage();
-  const core = new JevBrowser({ page, safetyPolicy: { blockedUrlPatterns: ['**/checkout**'] } });
-  t.after(async () => { await core.close(); await context.close(); await browser.close(); });
+  const cores = [];
+  t.after(async () => { for (const core of cores) await core.close(); await context.close(); await browser.close(); });
+  return { context, async core(options, page) { const core = new JevBrowser({ page: page ?? await context.newPage(), ...options }); cores.push(core); return core; } };
+}
 
-  await core.goto(`http://127.0.0.1:${port}/dashboard`);
-  await assert.rejects(core.goto(`http://127.0.0.1:${port}/redir`));
-  assert.equal(checkoutHitServer, false, 'The redirected navigation must never reach the server');
-  assert.ok(core.getBlockedPolicyEvents().some(e => e.url.includes('/checkout')));
+test('SafetyPolicy stops server redirect hops (GET 302 and POST 307) before they leave the browser', { skip: chromiumOnly }, async t => {
+  const site = redirectSite();
+  const base = await site.listen();
+  const { core } = await policyFixture(t);
+  t.after(() => { site.server.closeAllConnections(); site.server.close(); });
+  const guarded = await core({
+    safetyPolicy: { blockedUrlPatterns: ['**/checkout**'], blockedRequests: [{ method: 'POST', urlPattern: '**/purge**', reason: 'Destructive purge' }] },
+  });
+
+  await guarded.goto(`${base}/dashboard`);
+  // A 307 keeps the method, so the redirected POST is judged by the method rule and never sent.
+  await guarded.page.evaluate(() => { fetch('/pay', { method: 'POST', body: 'a=1' }).catch(() => undefined); });
+  await guarded.page.waitForTimeout(300);
+  assert.deepEqual(site.hits, ['GET /dashboard', 'POST /pay']);
+  // A 302 the server answers a navigation with is stopped inside the browser: only the redirecting URL was requested.
+  await assert.rejects(guarded.goto(`${base}/redir`), /ERR_BLOCKED_BY_CLIENT/);
+  assert.deepEqual(site.hits, ['GET /dashboard', 'POST /pay', 'GET /redir'], 'No redirected request may reach the server');
+  assert.deepEqual(guarded.getBlockedPolicyEvents().map(e => [e.method, e.url.slice(base.length), e.reason]), [
+    ['POST', '/account/purge', 'Redirect hop: Destructive purge'],
+    ['GET', '/checkout/start', 'Redirect hop: URL matched blockedUrlPatterns (**/checkout**).'],
+  ]);
+});
+
+test('a redirect the policy allows is followed normally and a hop outside allowedDomains is stopped', { skip: chromiumOnly }, async t => {
+  const site = redirectSite();
+  const base = await site.listen(), other = `http://localhost:${site.server.address().port}`;
+  const { core } = await policyFixture(t);
+  t.after(() => { site.server.closeAllConnections(); site.server.close(); });
+
+  // A hop to an allowed host is followed like any other navigation.
+  const open = await core({ allowedDomains: ['127.0.0.1', 'localhost'] });
+  assert.equal((await open.goto(`${base}/away`)).url, `${other}/landing`);
+  assert.deepEqual(site.hits, ['GET /away', 'GET /landing']);
+  await open.close();
+
+  // A hop to a host outside the allowlist is stopped inside the browser and recorded.
+  site.hits.length = 0;
+  const strict = await core({ allowedDomains: ['127.0.0.1'] });
+  await assert.rejects(strict.goto(`${base}/away`), /ERR_BLOCKED_BY_CLIENT/);
+  assert.deepEqual(site.hits, ['GET /away']);
+  assert.deepEqual(strict.getBlockedPolicyEvents().map(e => [e.method, e.url, e.reason]), [
+    ['GET', `${other}/landing`, 'Redirect hop: Navigation to localhost is blocked by allowedDomains.'],
+  ]);
+});
+
+test('a tab the library opens is checked before it navigates, and a page-opened popup from its next navigation on', { skip: chromiumOnly }, async t => {
+  const site = redirectSite();
+  const base = await site.listen();
+  const { context, core } = await policyFixture(t);
+  t.after(() => { site.server.closeAllConnections(); site.server.close(); });
+  const main = await core({ safetyPolicy: { blockedUrlPatterns: ['**/checkout**'] } });
+  await main.goto(`${base}/dashboard`);
+
+  // Chromium decides what a request chain intercepts when the chain starts, so `tabs new` guards the new tab first.
+  site.hits.length = 0;
+  await assert.rejects(main.native({ command: 'tabs', action: 'new', url: `${base}/redir` }), /ERR_BLOCKED_BY_CLIENT/);
+  assert.deepEqual(site.hits, ['GET /redir']);
+
+  // Playwright exposes a popup only after its first navigation, so that first chain cannot be checked. Selecting the
+  // tab awaits its guard, and the next chain is: the policy never lets this popup reach /checkout either.
+  await main.native({ command: 'tabs', action: 'select', index: 0 });
+  const opened = context.waitForEvent('page');
+  await main.page.evaluate(() => { window.open('/dashboard', '_blank'); });
+  const popup = await opened;
+  assert.ok(site.hits.includes('GET /dashboard'));
+  await main.native({ command: 'tabs', action: 'select', index: context.pages().indexOf(popup) });
+  site.hits.length = 0;
+  await assert.rejects(main.goto(`${base}/redir`), /ERR_BLOCKED_BY_CLIENT/);
+  assert.deepEqual(site.hits, ['GET /redir']);
+  assert.ok(main.getBlockedPolicyEvents().some(e => e.url === `${base}/checkout/start` && e.reason.startsWith('Redirect hop:')));
+});
+
+test('an engine that cannot pause redirect hops refuses allowedDomains and safetyPolicy unless unverified redirects are accepted', {
+  skip: engineName === 'chromium' && 'Chromium checks every redirect hop; there is nothing to accept.',
+}, async t => {
+  const site = redirectSite();
+  const base = await site.listen();
+  const { context, core } = await policyFixture(t);
+  t.after(() => { site.server.closeAllConnections(); site.server.close(); });
+  const safetyPolicy = { blockedUrlPatterns: ['**/checkout**'] };
+
+  // A borrowed page: every operation is refused and nothing is sent.
+  const refused = await core({ safetyPolicy });
+  for (const call of [() => refused.goto(`${base}/dashboard`), () => refused.snapshot()]) {
+    await assert.rejects(call(), { code: 'CONFIG', message: new RegExp(`^safetyPolicy cannot check HTTP redirect hops on ${engineName}: .*allowUnverifiedRedirects`) });
+  }
+  await refused.close();
+  assert.deepEqual(site.hits, []);
+
+  // launch() fails the same way, before any command runs.
+  await assert.rejects(JevBrowser.launch({ browser: engineName, allowedDomains: ['127.0.0.1'] }), { code: 'CONFIG', message: /^allowedDomains cannot check HTTP redirect hops/ });
+
+  // The explicit opt-in keeps the policy for requests, and a redirect is followed unchecked, as the flag says.
+  const acceptedPage = await context.newPage();
+  const accepted = await core({ safetyPolicy, allowUnverifiedRedirects: true }, acceptedPage);
+  await accepted.goto(`${base}/dashboard`);
+  await assert.rejects(accepted.goto(`${base}/checkout/start`), { code: 'ACTION_DENIED' });
+  await accepted.goto(`${base}/redir`);
+  assert.equal(acceptedPage.url(), `${base}/checkout/start`);
+  assert.deepEqual(site.hits, ['GET /dashboard', 'GET /redir', 'GET /checkout/start']);
+});
+
+test('--allow-unverified-redirects is off by default and is what lets a policy run on an engine that cannot pause hops', async t => {
+  const quiet = parseCLI(['snapshot']).options;
+  assert.equal(quiet.allowUnverifiedRedirects, undefined);
+  const flagged = parseCLI(['snapshot', '--allowed-domains', 'example.com', '--allow-unverified-redirects']).options;
+  assert.deepEqual([flagged.allowedDomains, flagged.allowUnverifiedRedirects], [['example.com'], true]);
+
+  // End to end: the CLI refuses the policy on such an engine with a clear error and exit code 1, and runs with the flag.
+  const directory = mkdtempSync(join(tmpdir(), 'jev-unverified-'));
+  t.after(() => rmSync(directory, { recursive: true, force: true, maxRetries: 8, retryDelay: 125 }));
+  const cli = args => new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [fileURLToPath(new URL('../dist/cli.js', import.meta.url)), ...args],
+      { env: { ...process.env, JEV_API_KEY: '', TYPESAFE_API_KEY: '', JEV_SESSION_DIR: join(directory, 'sessions') }, stdio: ['ignore', 'pipe', 'pipe'] });
+    let output = '';
+    child.stdout.on('data', chunk => { output += chunk; }); child.stderr.on('data', chunk => { output += chunk; });
+    const timer = setTimeout(() => { child.kill('SIGKILL'); reject(new Error('CLI command timed out')); }, 60_000);
+    child.once('error', error => { clearTimeout(timer); reject(error); });
+    child.once('close', code => { clearTimeout(timer); resolve({ code, output }); });
+  });
+  const refused = await cli(['snapshot', '--browser', engineName, '--allowed-domains', 'example.com']);
+  if (engineName === 'chromium') assert.equal(refused.code, 0, refused.output);
+  else {
+    assert.equal(refused.code, 1, refused.output);
+    assert.match(refused.output, new RegExp(`allowedDomains cannot check HTTP redirect hops on ${engineName}: .*--allow-unverified-redirects`));
+  }
+  const accepted = await cli(['snapshot', '--browser', engineName, '--allowed-domains', 'example.com', '--allow-unverified-redirects']);
+  assert.equal(accepted.code, 0, accepted.output);
 });

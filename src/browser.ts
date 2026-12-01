@@ -4,6 +4,7 @@ import { GPU_INSPECT_INIT_SCRIPT, gpuLaunchArgs, inspectCanvas, inspectGpuInfo, 
 import { applyPreviewCss, runDesignAudit, type DesignAuditOptions, type DesignAuditResult } from './design-audit.js';
 import { runPerfAudit, type PerfAuditOptions, type PerfAuditResult } from './perf-audit.js';
 import { checkStorageStateFreshness, evaluateSafetyPolicy, matchesAllowedDomain, type BlockedPolicyEvent } from './safety-policy.js';
+import { RedirectGuard, hasRedirectPolicy, policyDenies, type RedirectPolicy } from './redirect-guard.js';
 import { SqliteDecisionCache, SqliteTrajectoryStore, isSqlitePath } from './sqlite-store.js';
 import { JsonFileTrajectoryStore, actTrajectoryKeyFor, attemptTrajectoryReplay, buildReplayedRunResult, extractTrajectory, trajectoryKeyFor, type TrajectoryStore } from './trajectory.js';
 import { runGoal, type PendingCommitState, type RunSeed, type ResolvedInput } from './runner.js';
@@ -119,6 +120,7 @@ export class JevBrowser {
   private readonly startedAt = new Date().toISOString();
   private policyReady?: Promise<void>;
   private policyRouteCleanup?: () => Promise<void>;
+  private redirectGuard?: RedirectGuard;
   private lastScreenshotHash?: string;
   private previousPerfAudit?: PerfAuditResult;
   private readonly blockedPolicyEvents: BlockedPolicyEvent[] = [];
@@ -161,39 +163,53 @@ export class JevBrowser {
   }
   private async installNetworkPolicies(): Promise<void> {
     const blocked = new Set<string>(this.options.blockResources ?? []);
-    const allowed = this.options.allowedDomains?.filter(Boolean) ?? [];
+    const policy: RedirectPolicy = { allowedDomains: this.options.allowedDomains?.filter(Boolean) ?? [], safetyPolicy: this.options.safetyPolicy };
     const context = this.page.context();
     if (this.options.gpuInspect || this.options.gpu) {
       await context.addInitScript({ content: GPU_INSPECT_INIT_SCRIPT }).catch(() => undefined);
     }
-    const safetyPolicy = this.options.safetyPolicy;
-    if (!blocked.size && !allowed.length && !safetyPolicy) return;
+    if (!blocked.size && !hasRedirectPolicy(policy)) return;
+    // route() never sees the request a 302/307 leads to. On Chromium every page's redirect hops are checked before
+    // they leave the browser; an engine that cannot pause them refuses the policy unless the caller accepts that.
+    let engine = (this.options as Partial<BrowserLaunchOptions>).browser ?? 'this browser';
+    try { engine = context.browser()?.browserType().name() ?? engine; } catch { /* a detached browser keeps the configured name */ }
+    const redirectGuard = this.redirectGuard = await RedirectGuard.install(context, policy, event => this.recordBlocked(event), this.options.allowUnverifiedRedirects === true, engine);
     const handler = async (route: import("playwright-core").Route) => {
       const req = route.request();
       if (blocked.size && blocked.has(req.resourceType())) {
         await route.abort("blockedbyclient").catch(() => undefined);
         return;
       }
-      if (allowed.length && req.isNavigationRequest()) {
-        const reqUrl = req.url();
-        if ((reqUrl.startsWith("http://") || reqUrl.startsWith("https://")) && !matchesAllowedDomain(reqUrl, allowed)) {
-          await route.abort("blockedbyclient").catch(() => undefined);
-          return;
+      if (redirectGuard) {
+        // The page of a request is guarded before the request continues, so a page Playwright has just exposed is covered from its next chain on.
+        let page: Page | undefined;
+        try { page = req.frame().page(); } catch { /* the first request of a popup has no frame yet */ }
+        if (page) {
+          try { await redirectGuard.guardPage(page); }
+          catch (error) {
+            this.recordBlocked({ timestamp: new Date().toISOString(), method: req.method(), url: publicURL(req.url()), reason: `Redirect guard could not be installed (${error instanceof Error ? error.message : String(error)}).` });
+            await route.abort("blockedbyclient").catch(() => undefined);
+            return;
+          }
         }
       }
-      if (safetyPolicy) {
-        const reason = evaluateSafetyPolicy(safetyPolicy, { url: req.url(), method: req.method(), isNavigation: req.isNavigationRequest() });
-        if (reason) {
-          this.blockedPolicyEvents.push({ timestamp: new Date().toISOString(), method: req.method(), url: publicURL(req.url()), reason });
-          if (this.blockedPolicyEvents.length > 50) this.blockedPolicyEvents.shift();
-          await route.abort("blockedbyclient").catch(() => undefined);
-          return;
-        }
+      const reason = policyDenies(policy, { url: req.url(), method: req.method(), isNavigation: req.isNavigationRequest() });
+      if (reason) {
+        this.recordBlocked({ timestamp: new Date().toISOString(), method: req.method(), url: publicURL(req.url()), reason });
+        await route.abort("blockedbyclient").catch(() => undefined);
+        return;
       }
       await route.continue().catch(() => undefined);
     };
     await context.route("**/*", handler);
-    this.policyRouteCleanup = async () => { await context.unroute("**/*", handler).catch(() => undefined); };
+    this.policyRouteCleanup = async () => {
+      await context.unroute("**/*", handler).catch(() => undefined);
+      await redirectGuard?.close();
+    };
+  }
+  private recordBlocked(event: BlockedPolicyEvent): void {
+    this.blockedPolicyEvents.push(event);
+    if (this.blockedPolicyEvents.length > 50) this.blockedPolicyEvents.shift();
   }
   private async ensureNetworkPolicies(): Promise<void> {
     if (this.policyReady) await this.policyReady;
@@ -201,6 +217,8 @@ export class JevBrowser {
   private async selectPage(page: Page): Promise<void> {
     const owner=pageLeases.get(page); if(owner && owner!==this)throw new BrowserError('BUSY','Another core is operating this Page.');
     if(this.active){pageLeases.set(page,this);this.leasedPages.add(page);}
+    // A page is guarded before it navigates: whether a request chain is intercepted, redirect hops included, is decided when the chain starts.
+    await this.redirectGuard?.guardPage(page);
     await this.invalidate(); this.currentPage = page;
   }
   /**
@@ -235,7 +253,7 @@ export class JevBrowser {
     const contextOptions = { ...options.contextOptions, ...(options.storageState ? { storageState: options.storageState } : {}) };
     if (options.userDataDir) {
       const context = await start(() => type.launchPersistentContext(options.userDataDir!, { ...contextOptions, headless: options.headless ?? true, ...options.launchOptions }));
-      try { const core = new JevBrowser({ ...options, captureDialogs: options.captureDialogs ?? true, page: context.pages()[0] ?? await context.newPage() }); core.ownedCleanup = () => context.close(); return core; }
+      try { const core = new JevBrowser({ ...options, captureDialogs: options.captureDialogs ?? true, page: context.pages()[0] ?? await context.newPage() }); core.ownedCleanup = () => context.close(); if (core.policyReady) await core.policyReady; return core; }
       catch (error) { await context.close(); throw error; }
     }
     const browser = await start(() => {
@@ -265,6 +283,8 @@ export class JevBrowser {
       const core = new JevBrowser({ ...options, captureDialogs: options.captureDialogs ?? true, page });
       // Playwright disconnects a connected Browser; borrowed remote pages are not individually closed.
       core.ownedCleanup = () => browser.close();
+      // A policy that cannot be enforced (for example on an engine that cannot check redirect hops) fails the launch here.
+      if (core.policyReady) await core.policyReady;
       return core;
     } catch (error) { await browser.close(); throw error; }
   }
@@ -278,7 +298,7 @@ export class JevBrowser {
     if (this.options.safetyPolicy) {
       const reason = evaluateSafetyPolicy(this.options.safetyPolicy, { url: parsed.href, method: 'GET', isNavigation: true });
       if (reason) {
-        this.blockedPolicyEvents.push({ timestamp: new Date().toISOString(), method: 'GET', url: publicURL(parsed.href), reason });
+        this.recordBlocked({ timestamp: new Date().toISOString(), method: 'GET', url: publicURL(parsed.href), reason });
         throw new BrowserError('ACTION_DENIED', reason);
       }
     }
@@ -405,7 +425,8 @@ export class JevBrowser {
     if (signal.aborted) throw this.failure(signal.reason, operation);
     pageLeases.set(this.page,this); this.leasedPages.add(this.page);
     this.nativeBrowser.operate(true);
-    const task = Promise.resolve().then(() => fn(operation));
+    // No operation runs before a configured policy is enforced or has failed loudly; the failure closes every operation.
+    const task = Promise.resolve().then(async () => { await this.policyReady; return fn(operation); });
     this.active = task;
     // A settled result is returned even if the deadline passed meanwhile, so an executed action is never reported as cancelled.
     try { return await settle(task, signal); }

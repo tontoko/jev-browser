@@ -148,7 +148,13 @@ test('blockResources aborts blocked types and allowedDomains blocks unauthorized
   const browser = await fixtureBrowser();
   const context = await browser.newContext();
   const page = await context.newPage();
-  const core = new JevBrowser({ page, blockResources: ['image'], allowedDomains: ['127.0.0.1'] });
+  // Only Chromium can check redirect hops; the other engines refuse the allowlist unless the caller accepts that.
+  if ((process.env.JEV_BROWSER ?? 'chromium') !== 'chromium') {
+    const refused = new JevBrowser({ page, allowedDomains: ['127.0.0.1'] });
+    await assert.rejects(refused.goto(`http://127.0.0.1:${port}/`), err => err.code === 'CONFIG' && /allowedDomains cannot check HTTP redirect hops/.test(err.message));
+    await refused.close();
+  }
+  const core = new JevBrowser({ page, blockResources: ['image'], allowedDomains: ['127.0.0.1'], ...((process.env.JEV_BROWSER ?? 'chromium') === 'chromium' ? {} : { allowUnverifiedRedirects: true }) });
   t.after(async () => { await core.close(); await context.close(); await browser.close(); });
 
   await core.goto(`http://127.0.0.1:${port}/`);

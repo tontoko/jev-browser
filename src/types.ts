@@ -216,7 +216,7 @@ export interface BrowserOptions extends JevOptions {
   trajectoryFile?: string;
   /** Resource types to abort across the BrowserContext for faster headless/CI runs (e.g. image, font, media, stylesheet). */
   blockResources?: readonly BlockableResourceType[];
-  /** Hostname allowlist (exact match or *.domain.tld). Blocks navigation and redirects outside these hosts. */
+  /** Hostname allowlist (exact match or *.domain.tld). Blocks document navigation outside these hosts, redirect hops included on Chromium. */
   allowedDomains?: readonly string[];
   /** Preset Chromium GPU/WebGPU launch flags: auto, hardware (Vulkan), or swiftshader. */
   gpu?: "auto" | "hardware" | "swiftshader";
@@ -226,6 +226,13 @@ export interface BrowserOptions extends JevOptions {
   storageStateTtlMs?: number;
   /** Mechanical guardrails blocking unauthorized origins, forbidden URL patterns (e.g. checkout), and destructive requests (e.g. DELETE/account deletion POST). */
   safetyPolicy?: SafetyPolicy;
+  /**
+   * `allowedDomains` and `safetyPolicy` check every HTTP redirect hop before it leaves the browser on Chromium, and
+   * refuse to run (`CONFIG`) on an engine that cannot pause hops (firefox, webkit) so a 302/307 never reaches a
+   * blocked URL unverified. Set this to accept unverified redirects there: the policy then applies to requests
+   * only, and a redirect from an allowed page is followed unchecked. CLI `--allow-unverified-redirects`.
+   */
+  allowUnverifiedRedirects?: boolean;
   /**
    * Opt-in image understanding for `screenDecide` (CLI/MCP `screen_decide`): an OpenAI-compatible Chat Completions
    * endpoint, or your own adapter. Screenshots go only to this endpoint and only when `screenDecide` is called.
