@@ -204,6 +204,10 @@ export interface BrowserOptions extends JevOptions {
   decisionCacheFile?: string;
   /** Optional JSON file path for semantic trajectory replay across run() calls (also configurable via JEV_TRAJECTORY_FILE). */
   trajectoryFile?: string;
+  /** Resource types to abort across the BrowserContext for faster headless/CI runs (e.g. image, font, media, stylesheet). */
+  blockResources?: readonly BlockableResourceType[];
+  /** Hostname allowlist (exact match or *.domain.tld). Blocks navigation and redirects outside these hosts. */
+  allowedDomains?: readonly string[];
   /**
    * Opt-in image understanding for `screenDecide` (CLI/MCP `screen_decide`): an OpenAI-compatible Chat Completions
    * endpoint, or your own adapter. Screenshots go only to this endpoint and only when `screenDecide` is called.
@@ -278,4 +282,21 @@ export interface DiagnoseResult {
   failedRequests: unknown[];
   truncated: boolean;
   durationMs: number;
+}
+
+export type BlockableResourceType = "image" | "font" | "media" | "stylesheet" | "other";
+
+export interface ReadPageResult {
+  url: string;
+  title: string;
+  headings: string[];
+  text: string;
+  length: number;
+  truncated: boolean;
+}
+
+export interface WebMcpToolInfo {
+  name: string;
+  description?: string;
+  inputSchema?: unknown;
 }

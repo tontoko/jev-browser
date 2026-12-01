@@ -200,3 +200,6 @@ console.log(result.replay, result.timings);
 - **差分スナップショット・軽量検索・1 コール診断**: `browser_snapshot_diff` で前回スナップショットからの追加・削除・変更のみを取得、`browser_find_elements` でロール/テキスト/タグ/属性フィルタ付きのライブ ref を取得、`browser_diagnose` でフォーム・iframe・モーダル・見出し・コンソールエラー・失敗リクエストを一括診断できます。
 - **JPEG `quality` とシークレット自動マスク**: `take_screenshot` の JPEG 出力で `quality`（1〜100）を指定でき、MCP のテキスト／構造化レスポンスでは Bearer トークン・JWT・各種 API キーを自動マスクします。
 - **Playwright コード出力・HTML レポート**: `jev-browser export-playwright <trajectory.sqlite|json> [key]` で学習済み軌道から Playwright テストコードを出力でき、`writeRunReport()` で自己完結 HTML レポートを生成できます。
+- **超圧縮スナップショット＆本文抽出**: `snapshot` / `snapshot_diff` / `find_elements` に `format: "compact"` を渡すと 1 要素 1 行の `@ref` 形式になりトークンを約 60〜75% 削減できます。記事やドキュメントの本文取得には `browser_read` が使えます。
+- **Set-of-Marks ＆ 変化時のみスクショ**: `take_screenshot` の `annotate: true` で要素上に番号バッジ（`[1]`, `[2]`...）を重ねて `annotations` ref マップ付きで撮影でき、`ifChanged: true` で前回と同一画面なら画像バイナリを省略して Vision トークンを 0 に抑えます。
+- **高速化・セキュリティガード・WebMCP**: `--block-resources image,font,media` で不要リソースを一括遮断して高速化、`--allowed-domains` で未許可ドメインへの遷移・リダイレクトを遮断、`--caps webmcp` で `navigator.modelContext` 連携（`browser_webmcp`・`untrusted: true` 明示）を利用できます。

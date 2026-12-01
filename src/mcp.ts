@@ -98,11 +98,19 @@ export function createMcpServer(
       };
     }
     if (name === 'screenshot' || name === 'take_screenshot') {
-      const image = result as { data: string; mimeType: string; path?: string };
+      const image = result as { data?: string; mimeType: string; path?: string; unchanged?: boolean; hash?: string; annotations?: unknown[] };
+      if (image.unchanged === true || !image.data) {
+        const meta = redact ? redactSecrets(image) : image;
+        return { content: [{ type: 'text' as const, text: JSON.stringify(meta) }], structuredContent: meta as Record<string, unknown> };
+      }
+      const meta: Record<string, unknown> = {};
+      if (image.path) meta.path = image.path;
+      if (image.hash) meta.hash = image.hash;
+      if (image.annotations) meta.annotations = redact ? redactSecrets(image.annotations) : image.annotations;
       return {
         content: [
           { type: 'image' as const, data: image.data, mimeType: image.mimeType },
-          ...(image.path ? [{ type: 'text' as const, text: JSON.stringify({ path: image.path }) }] : []),
+          ...(Object.keys(meta).length ? [{ type: 'text' as const, text: JSON.stringify(meta) }] : []),
         ],
       };
     }

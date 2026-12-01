@@ -65,6 +65,8 @@ Options:
   --model NAME  --provider jev|openai  --base-url URL  --idle-timeout-ms N  --help  --version
   --trajectory-file FILE  --decision-cache-file FILE (.json or .sqlite/.db)
   --tool-profile full|compact|minimal  MCP startup tool catalog profile (default full)
+  --block-resources LIST       Abort resource types for speed (image,font,media,stylesheet,other)
+  --allowed-domains LIST       Allow navigation only to listed hosts (exact or *.domain.tld)
   --vision-base-url URL  --vision-model NAME
                              Opt-in screen_decide: an OpenAI-compatible Chat Completions
                              endpoint (https, or http to loopback) and image-capable model.

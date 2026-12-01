@@ -3,7 +3,7 @@ import { diffSnapshots, type SnapshotDiff } from './snapshot-diff.js';
 import { SqliteDecisionCache, SqliteTrajectoryStore, isSqlitePath } from './sqlite-store.js';
 import { JsonFileTrajectoryStore, actTrajectoryKeyFor, attemptTrajectoryReplay, buildReplayedRunResult, extractTrajectory, trajectoryKeyFor, type TrajectoryStore } from './trajectory.js';
 import { runGoal, type PendingCommitState, type RunSeed, type ResolvedInput } from './runner.js';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import type { Page, ElementHandle } from 'playwright-core';
 import { z } from 'zod';
@@ -22,7 +22,7 @@ import { judgeFromScreen, screenJudge, validateJudgeRequest, type ScreenJudge, t
 import { decideFromScreen, imageUnderstanding, validateVisualRequest, type ImageUnderstanding, type ScreenDecideRequest, type VisualDecisionResult } from './image-understanding.js';
 import { compareSemanticWork, elementEvidence, locateSemanticTargets, semanticThreshold } from './semantic.js';
 import { parseNative, nativeSchemas, nativeReadOnly, type NativeCommand } from './native-schemas.js';
-import type { ActionPlan, ActOptions, ActResult, BrowserOptions, BrowserLaunchOptions, ExtractResult, ExtractOptions, GoalCheckpoint, OperationOptions, ResumeOptions, NetworkExpectation, RunAssertion, RunOptions, RunResult, RunValue, Snapshot, SemanticEvidence, SemanticLocateOptions, SemanticTarget, SemanticActual, SemanticCompareOptions, SemanticComparisonRequest, SemanticComparisonResult , DiagnoseResult, FindElementsQuery, FindElementsResult } from './types.js';
+import type { ActionPlan, ActOptions, ActResult, BrowserOptions, BrowserLaunchOptions, ExtractResult, ExtractOptions, GoalCheckpoint, OperationOptions, ResumeOptions, NetworkExpectation, RunAssertion, RunOptions, RunResult, RunValue, Snapshot, SemanticEvidence, SemanticLocateOptions, SemanticTarget, SemanticActual, SemanticCompareOptions, SemanticComparisonRequest, SemanticComparisonResult , DiagnoseResult, FindElementsQuery, FindElementsResult , ReadPageResult, WebMcpToolInfo } from './types.js';
 
 interface Operation { signal: AbortSignal; budget: AbortSignal; deadline: number; timeoutMs: number; effect?: boolean }
 const pageLeases = new WeakMap<Page, JevBrowser>();
@@ -87,6 +87,22 @@ const pageOrigin = (page: Page): string => new URL(page.url()).origin;
 const unknownNonCommit = (result: RunResult): boolean => !!result.effects?.some(effect=>effect.kind!=='commit'&&effect.status==='unknown');
 
 /** One Page and one decision/execution loop, shared by SDK, CLI and MCP. */
+export function matchesAllowedDomain(url: string, allowedDomains: readonly string[]): boolean {
+  let host: string;
+  try { host = new URL(url).hostname.toLowerCase(); } catch { return false; }
+  for (const raw of allowedDomains) {
+    const pattern = raw.trim().toLowerCase().replace(/^https?:\/\//, "").split("/")[0]?.split(":")[0] ?? "";
+    if (!pattern) continue;
+    if (pattern.startsWith("*.")) {
+      const suffix = pattern.slice(2);
+      if (host === suffix || host.endsWith("." + suffix)) return true;
+    } else if (host === pattern) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export class JevBrowser {
   private currentPage: Page;
   private readonly leasedPages = new Set<Page>();
@@ -113,6 +129,9 @@ export class JevBrowser {
   private closed = false;
   private closePromise?: Promise<void>;
   private readonly startedAt = new Date().toISOString();
+  private policyReady?: Promise<void>;
+  private policyRouteCleanup?: () => Promise<void>;
+  private lastScreenshotHash?: string;
 
   constructor(options: BrowserOptions) {
     // A Page from another Playwright build (Cloudflare Browser Run through @cloudflare/playwright) is attached by attachExternal,
@@ -143,8 +162,38 @@ export class JevBrowser {
       page: () => this.page,
       select: page => this.selectPage(page),
       resolve: (target, frame) => this.resolveNative(target, frame),
-      validateURL: async url => this.validURL(url),
+      validateURL: async url => { await this.ensureNetworkPolicies(); return this.validURL(url); },
     }, this.options);
+    if (this.options.blockResources?.length || this.options.allowedDomains?.length) {
+      this.policyReady = this.installNetworkPolicies();
+      void this.policyReady.catch(() => undefined);
+    }
+  }
+  private async installNetworkPolicies(): Promise<void> {
+    const blocked = new Set<string>(this.options.blockResources ?? []);
+    const allowed = this.options.allowedDomains?.filter(Boolean) ?? [];
+    if (!blocked.size && !allowed.length) return;
+    const context = this.page.context();
+    const handler = async (route: import("playwright-core").Route) => {
+      const req = route.request();
+      if (blocked.size && blocked.has(req.resourceType())) {
+        await route.abort("blockedbyclient").catch(() => undefined);
+        return;
+      }
+      if (allowed.length && req.isNavigationRequest()) {
+        const reqUrl = req.url();
+        if ((reqUrl.startsWith("http://") || reqUrl.startsWith("https://")) && !matchesAllowedDomain(reqUrl, allowed)) {
+          await route.abort("blockedbyclient").catch(() => undefined);
+          return;
+        }
+      }
+      await route.continue().catch(() => undefined);
+    };
+    await context.route("**/*", handler);
+    this.policyRouteCleanup = async () => { await context.unroute("**/*", handler).catch(() => undefined); };
+  }
+  private async ensureNetworkPolicies(): Promise<void> {
+    if (this.policyReady) await this.policyReady;
   }
   private async selectPage(page: Page): Promise<void> {
     const owner=pageLeases.get(page); if(owner && owner!==this)throw new BrowserError('BUSY','Another core is operating this Page.');
@@ -210,6 +259,9 @@ export class JevBrowser {
     let parsed: URL;
     try { parsed = new URL(url); } catch { throw new BrowserError('INVALID_URL', 'A valid HTTP(S) URL is required.'); }
     if (!['http:', 'https:'].includes(parsed.protocol)) throw new BrowserError('INVALID_URL', 'Only HTTP(S) navigation is supported.');
+    if (this.options.allowedDomains?.length && !matchesAllowedDomain(parsed.href, this.options.allowedDomains)) {
+      throw new BrowserError('ACTION_DENIED', `Navigation to ${parsed.hostname} is blocked by allowedDomains.`);
+    }
     return parsed.href;
   }
   private async resolveNative(target: string, frameIndex?: number) {
@@ -440,6 +492,151 @@ export class JevBrowser {
       return true;
     });
     return { url: snap.url, title: snap.title, total: matched.length, elements: matched.slice(0, limit) };
+  }
+  /**
+   * Captures a screenshot with optional Set-of-Marks numbered ref overlays (`annotate: true`)
+   * and/or change detection (`ifChanged: true`, returning `{ unchanged: true }` to save Vision tokens).
+   */
+  async takeScreenshot(
+    request: {
+      target?: string; ref?: string; element?: string; frame?: number;
+      filename?: string; fullPage?: boolean; type?: "png" | "jpeg"; quality?: number;
+      annotate?: boolean; ifChanged?: boolean;
+    } = {},
+    options: OperationOptions = {},
+  ): Promise<Record<string, unknown>> {
+    const { annotate, ifChanged, ...nativeArgs } = request;
+    let annotations: Array<{ index: number; ref: string; role: string; name: string }> | undefined;
+    if (annotate) {
+      const snap = await this.snapshot(options);
+      const boxes: Array<{ index: number; ref: string; role: string; name: string; x: number; y: number }> = [];
+      let idx = 1;
+      for (const el of snap.elements) {
+        if (el.frame !== 0 || boxes.length >= 60) continue;
+        const entry = this.snapshotCapture?.refs.get(el.id);
+        if (!entry) continue;
+        const box = await entry.handle.boundingBox().catch(() => null);
+        if (!box || box.width < 2 || box.height < 2) continue;
+        boxes.push({ index: idx++, ref: el.id, role: el.role, name: el.name.slice(0, 80), x: Math.max(0, Math.round(box.x)), y: Math.max(0, Math.round(box.y)) });
+      }
+      annotations = boxes.map(({ index, ref, role, name }) => ({ index, ref, role, name }));
+      await this.page.evaluate((items) => {
+        document.getElementById("__jev_som_overlay")?.remove();
+        const root = document.createElement("div");
+        root.id = "__jev_som_overlay";
+        root.style.cssText = "position:fixed;inset:0;pointer-events:none;z-index:2147483647;";
+        for (const item of items) {
+          const badge = document.createElement("div");
+          badge.textContent = String(item.index);
+          badge.style.cssText = `position:fixed;left:${item.x}px;top:${item.y}px;background:#111;color:#ffd43b;border:1px solid #ffd43b;font:700 11px/1.2 monospace;padding:1px 4px;border-radius:3px;box-shadow:0 1px 3px rgba(0,0,0,.45);`;
+          root.appendChild(badge);
+        }
+        document.documentElement.appendChild(root);
+      }, boxes);
+    }
+    try {
+      const shot = await this.native({ command: "take_screenshot", ...nativeArgs }, options);
+      const data = String(shot.data ?? "");
+      const hash = createHash("sha256").update(data, "base64").digest("hex").slice(0, 24);
+      if (ifChanged && this.lastScreenshotHash === hash) {
+        return { unchanged: true, hash, mimeType: shot.mimeType, ...(annotations ? { annotations } : {}) };
+      }
+      this.lastScreenshotHash = hash;
+      return { ...shot, hash, ...(annotations ? { annotations } : {}) };
+    } finally {
+      if (annotate) {
+        await this.page.evaluate(() => { document.getElementById("__jev_som_overlay")?.remove(); }).catch(() => undefined);
+      }
+    }
+  }
+  /** Extracts clean main article/page text with headings while stripping nav/footer/script noise. */
+  async readPage(options: OperationOptions & { maxChars?: number } = {}): Promise<ReadPageResult> {
+    const maxChars = Math.min(Math.max(options.maxChars ?? 12_000, 200), 100_000);
+    return this.exclusive(options, async () => {
+      const extracted = await this.page.evaluate((limit) => {
+        const root = document.querySelector("main, article, [role=main]") ?? document.body;
+        const skip = new Set(["NAV", "HEADER", "FOOTER", "ASIDE", "SCRIPT", "STYLE", "NOSCRIPT", "TEMPLATE", "SVG"]);
+        const headings = Array.from(document.querySelectorAll("h1, h2, h3"))
+          .map(h => (h.textContent || "").replace(/\s+/g, " ").trim())
+          .filter(Boolean)
+          .slice(0, 20);
+        const parts: string[] = [];
+        const walk = (node: Node) => {
+          if (node.nodeType === Node.TEXT_NODE) {
+            const t = (node.textContent || "").replace(/\s+/g, " ").trim();
+            if (t) parts.push(t);
+            return;
+          }
+          if (node.nodeType !== Node.ELEMENT_NODE) return;
+          const el = node as Element;
+          if (skip.has(el.tagName)) return;
+          const style = window.getComputedStyle(el);
+          if (style.display === "none" || style.visibility === "hidden") return;
+          if (/^H[1-6]$/.test(el.tagName)) {
+            const level = Number(el.tagName[1]);
+            const headingText = (el.textContent || "").replace(/\s+/g, " ").trim();
+            if (headingText) parts.push("\n" + "#".repeat(level) + " " + headingText + "\n");
+            return;
+          }
+          for (const child of Array.from(el.childNodes)) walk(child);
+          if (["P", "DIV", "LI", "TR", "SECTION", "ARTICLE", "BR"].includes(el.tagName)) parts.push("\n");
+        };
+        if (root) walk(root);
+        const raw = parts.join(" ").replace(/[ \t]+\n/g, "\n").replace(/\n{3,}/g, "\n\n").replace(/[ \t]{2,}/g, " ").trim();
+        const truncated = raw.length > limit;
+        return {
+          title: document.title,
+          headings,
+          text: truncated ? raw.slice(0, limit) : raw,
+          length: raw.length,
+          truncated,
+        };
+      }, maxChars);
+      return { url: publicURL(this.page.url()), ...extracted };
+    }, "read");
+  }
+  /** Opt-in WebMCP (navigator.modelContext) bridge. Page-originated tools are always marked untrusted. */
+  async webmcp(
+    request: { action: "list" | "call"; name?: string; args?: Record<string, unknown> },
+    options: OperationOptions = {},
+  ): Promise<{ supported: boolean; untrusted: true; tools?: WebMcpToolInfo[]; result?: unknown }> {
+    return this.exclusive(options, async () => {
+      if (request.action === "list") {
+        const res = await this.page.evaluate(async () => {
+          const mc = (navigator as unknown as { modelContext?: Record<string, unknown> }).modelContext;
+          if (!mc) return { supported: false as const, tools: [] as Array<{ name: string; description?: string; inputSchema?: unknown }> };
+          const raw = typeof mc.listTools === "function"
+            ? await (mc.listTools as () => Promise<unknown>)()
+            : typeof mc.getTools === "function"
+              ? await (mc.getTools as () => Promise<unknown>)()
+              : Array.isArray(mc.tools) ? mc.tools : [];
+          const list = Array.isArray(raw) ? raw : (raw && typeof raw === "object" && "tools" in raw && Array.isArray((raw as { tools: unknown[] }).tools) ? (raw as { tools: unknown[] }).tools : []);
+          const tools = list
+            .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === "object" && typeof (item as Record<string, unknown>).name === "string"))
+            .map(item => ({
+              name: String(item.name),
+              ...(typeof item.description === "string" ? { description: item.description } : {}),
+              ...(item.inputSchema !== undefined ? { inputSchema: item.inputSchema } : {}),
+            }));
+          return { supported: true as const, tools };
+        });
+        return { ...res, untrusted: true };
+      }
+      if (!request.name) throw new BrowserError("INVALID_ARGUMENT", "webmcp call requires a tool name.");
+      const res = await this.page.evaluate(async ({ name, args }) => {
+        const mc = (navigator as unknown as { modelContext?: Record<string, unknown> }).modelContext;
+        if (!mc) return { supported: false as const, result: null };
+        const fn = typeof mc.callTool === "function"
+          ? mc.callTool as (n: string, a: unknown) => Promise<unknown>
+          : typeof mc.executeTool === "function"
+            ? mc.executeTool as (n: string, a: unknown) => Promise<unknown>
+            : null;
+        if (!fn) throw new Error("navigator.modelContext does not expose callTool/executeTool.");
+        const output = await fn.call(mc, name, args ?? {});
+        return { supported: true as const, result: output ?? null };
+      }, { name: request.name, args: request.args ?? {} });
+      return { ...res, untrusted: true };
+    }, "webmcp");
   }
   /** Single-call page diagnostic: DOM structure, visible modals, headings, console errors, and failed requests. */
   async diagnose(options: OperationOptions = {}): Promise<DiagnoseResult> {
@@ -1108,6 +1305,7 @@ export class JevBrowser {
         await this.invalidate();
       })(), SETTLE_GRACE_MS);
       this.continuations.clear(); this.releaseContinuationPages(true);
+      await this.policyRouteCleanup?.();
       this.screenController?.close();
       await this.ownedCleanup?.();
     })();

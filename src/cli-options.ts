@@ -11,7 +11,7 @@ const definitions = {
   'allow-evaluate': { type: 'boolean' }, caps: { type: 'string', multiple: true }, 'screen-only': { type: 'boolean' }, 'screen-follow-popups': { type: 'boolean' }, session: { type: 'string', short: 's' },
   url: { type: 'string' }, scope: { type: 'string' }, frame: { type: 'string' }, args: { type: 'string' },
   values: { type: 'string' }, fields: { type: 'string' }, schema: { type: 'string' }, 'records-scope': { type: 'string' },
-  'plan-id': { type: 'string' }, 'max-steps': { type: 'string' }, 'timeout-ms': { type: 'string' }, model: { type: 'string' }, provider: { type: 'string' }, 'base-url': { type: 'string' }, 'trajectory-file': { type: 'string' }, 'decision-cache-file': { type: 'string' }, 'tool-profile': { type: 'string' },
+  'plan-id': { type: 'string' }, 'max-steps': { type: 'string' }, 'timeout-ms': { type: 'string' }, model: { type: 'string' }, provider: { type: 'string' }, 'base-url': { type: 'string' }, 'trajectory-file': { type: 'string' }, 'decision-cache-file': { type: 'string' }, 'tool-profile': { type: 'string' }, 'block-resources': { type: 'string', multiple: true }, 'allowed-domains': { type: 'string', multiple: true },
   'max-elements': { type: 'string' }, 'max-texts': { type: 'string' }, 'max-candidates': { type: 'string' }, exclude: { type: 'string', multiple: true },
   browser: { type: 'string' }, 'cdp-endpoint': { type: 'string' }, 'ws-endpoint': { type: 'string' },
   'user-data-dir': { type: 'string' }, 'storage-state': { type: 'string' }, 'output-dir': { type: 'string' },
@@ -78,6 +78,10 @@ export function parseCLI(argv = process.argv.slice(2)) {
   const contextOptions = { ...file.contextOptions, ...contextFlags(values) };
   // --allow-evaluate is the older spelling of --caps evaluate.
   const capabilities = parseCapabilities(values.caps, values['allow-evaluate']);
+  const validBlockTypes = new Set(['image', 'font', 'media', 'stylesheet', 'other']);
+  const blockResources = (values['block-resources'] ?? []).flatMap(v => v.split(',')).map(v => v.trim().toLowerCase()).filter(Boolean);
+  for (const r of blockResources) if (!validBlockTypes.has(r)) throw new BrowserError('INVALID_ARGUMENT', `Unknown resource type ${JSON.stringify(r)} in --block-resources. Use: image, font, media, stylesheet, other.`);
+  const allowedDomains = (values['allowed-domains'] ?? []).flatMap(v => v.split(',')).map(v => v.trim()).filter(Boolean);
   // Image understanding is opt-in and needs both flags; its key comes only from JEV_VISION_API_KEY, never a Jev key.
   const visionBaseURL = values['vision-base-url']?.trim() || undefined, visionModel = values['vision-model']?.trim() || undefined;
   if ((visionBaseURL === undefined) !== (visionModel === undefined)) throw new BrowserError('INVALID_ARGUMENT', '--vision-base-url and --vision-model must be given together.');
@@ -91,6 +95,8 @@ export function parseCLI(argv = process.argv.slice(2)) {
     storageState: values['storage-state'] ?? file.storageState, outputDir: values['output-dir'],
     // CLI/MCP uploads have no implicit read root; --file-root . grants the working directory.
     fileRoots: values['file-root'] ?? [], allowEvaluate: capabilities.includes('evaluate'), screenOnly: values['screen-only'], screenFollowPopups: values['screen-follow-popups'],
+    ...(blockResources.length ? { blockResources: blockResources as BrowserLaunchOptions['blockResources'] } : {}),
+    ...(allowedDomains.length ? { allowedDomains } : {}),
     ...(Object.keys(contextOptions).length ? { contextOptions } : {}),
     ...(visionBaseURL && visionModel ? { vision: { baseURL: visionBaseURL, model: visionModel, ...(visionKey ? { apiKey: visionKey } : {}) } } : {}),
   };

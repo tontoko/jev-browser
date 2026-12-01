@@ -21,15 +21,23 @@ function pageFunction(...parts: string[]): (...args: any[]) => any {
 const source = () => bundle ??= domSource ?? readFileSync(new URL('./dom.bundle.cjs', import.meta.url), 'utf8');
 const DOM_GLOBAL_KEY = '__jevDomV1';
 /** Inject the JevDOM bundle into a frame's global scope once per document, avoiding repeated 46KB CDP transfers. */
+async function installDom(frame: Frame): Promise<void> {
+  const install = pageFunction(`${source()}; globalThis.${DOM_GLOBAL_KEY} = JevDOM;`);
+  await frame.evaluate(install);
+}
 async function ensureDom(frame: Frame): Promise<void> {
   const has = await frame.evaluate(key => Boolean((globalThis as Record<string, unknown>)[key]), DOM_GLOBAL_KEY).catch(() => false);
   if (has) return;
-  const install = pageFunction(`${source()}; globalThis.${DOM_GLOBAL_KEY} = JevDOM;`);
-  await frame.evaluate(install);
+  await installDom(frame);
 }
 function domCallFast(...parts: string[]): (...args: any[]) => any {
   const body = parts.pop() ?? '';
   return pageFunction(...parts, `const JevDOM = globalThis.${DOM_GLOBAL_KEY};\n${body}`);
+}
+/** 1-RTT fast path: executes immediately if JevDOM is already cached in the frame, returning null sentinel only on first visit. */
+function domCallOrNull(...parts: string[]): (...args: any[]) => any {
+  const body = parts.pop() ?? '';
+  return pageFunction(...parts, `const JevDOM = globalThis.${DOM_GLOBAL_KEY}; if (!JevDOM) return null;\n${body}`);
 }
 
 export function publicURL(value: string): string {
@@ -93,10 +101,14 @@ async function captureOnce(page: Page, options: CaptureOptions): Promise<Capture
   const owned: JSHandle[] = [];
   const dispose = async () => { await Promise.allSettled(owned.splice(0).map(handle => handle.dispose())); refs.clear(); textRefs.clear(); frames.clear(); };
   const rawURL = page.url();
+  const pageMeta = await page.evaluate(() => ({
+    title: document.title,
+    scroll: { y: window.scrollY, maxY: Math.max(0, document.documentElement.scrollHeight - window.innerHeight), height: window.innerHeight },
+  }));
   const data: Snapshot = {
-    id: randomUUID(), url: publicURL(rawURL), title: await page.title(), elements: [], texts: [], records: [],
+    id: randomUUID(), url: publicURL(rawURL), title: pageMeta.title, elements: [], texts: [], records: [],
     truncated: false, truncatedElements: false, truncatedTexts: false, recordInventoryComplete:true,
-    scroll: await page.evaluate(() => ({ y: window.scrollY, maxY: Math.max(0, document.documentElement.scrollHeight - window.innerHeight), height: window.innerHeight })),
+    scroll: pageMeta.scroll,
   };
   let scopeFound = false;
   // Selection roots belong to the caller and may be released before this capture is; keep our own handles to the same elements.
@@ -119,16 +131,30 @@ async function captureOnce(page: Page, options: CaptureOptions): Promise<Capture
       if (recordRoots) owned.push(...recordRoots);
       const excluded = options.exclude?.length ? (await Promise.all(options.exclude.map(selector => frame.locator(`css=${selector}`).elementHandles()))).flat() as ElementHandle<Element>[] : undefined;
       if (excluded) owned.push(...excluded);
-      await ensureDom(frame);
-      const observe = domCallFast('args', `return JevDOM.observe(${JSON.stringify(frameOptions)}, args.roots, args.recordRoots, args.excluded);`) as (args: { roots?: Element[]; recordRoots?: Element[]; excluded?: Element[] }) => ReturnType<typeof DOM.observe>;
-      const result = await frame.evaluateHandle(observe, { roots, recordRoots, excluded });
+      const observe = domCallOrNull('args', `return JevDOM.observe(${JSON.stringify(frameOptions)}, args.roots, args.recordRoots, args.excluded);`) as (args: { roots?: Element[]; recordRoots?: Element[]; excluded?: Element[] }) => ReturnType<typeof DOM.observe> | null;
+      let result = await frame.evaluateHandle(observe, { roots, recordRoots, excluded });
+      let [observed, nodes, textNodes] = await Promise.all([
+        result.evaluate(r => r === null ? null : ({ elements: r.elements, texts: r.texts, textKinds: r.textKinds, records: r.records, recordInventoryComplete: r.recordInventoryComplete, busy: r.busy, changeKey: r.changeKey, truncatedElements: r.truncatedElements, truncatedTexts: r.truncatedTexts })),
+        result.getProperty('nodes').catch(() => undefined),
+        options.semanticRefs ? result.getProperty('textNodes').catch(() => undefined) : Promise.resolve(undefined),
+      ]);
+      if (observed === null || !nodes) {
+        await Promise.allSettled([result.dispose(), nodes?.dispose(), textNodes?.dispose()]);
+        await installDom(frame);
+        result = await frame.evaluateHandle(observe, { roots, recordRoots, excluded });
+        [observed, nodes, textNodes] = await Promise.all([
+          result.evaluate(r => ({ elements: r!.elements, texts: r!.texts, textKinds: r!.textKinds, records: r!.records, recordInventoryComplete: r!.recordInventoryComplete, busy: r!.busy, changeKey: r!.changeKey, truncatedElements: r!.truncatedElements, truncatedTexts: r!.truncatedTexts })),
+          result.getProperty('nodes'),
+          options.semanticRefs ? result.getProperty('textNodes') : Promise.resolve(undefined),
+        ]);
+      }
       owned.push(result);
-      const observed = await result.evaluate(r => ({ elements: r.elements, texts: r.texts, textKinds:r.textKinds, records: r.records, recordInventoryComplete:r.recordInventoryComplete, busy: r.busy, changeKey: r.changeKey, truncatedElements: r.truncatedElements, truncatedTexts: r.truncatedTexts }));
-      const nodes = await result.getProperty('nodes'); owned.push(nodes);
-      const properties = await nodes.getProperties();
-      const textNodes = options.semanticRefs ? await result.getProperty('textNodes') : undefined;
+      owned.push(nodes);
       if (textNodes) owned.push(textNodes);
-      const textProperties = textNodes ? await textNodes.getProperties() : new Map<string, JSHandle>();
+      const [properties, textProperties] = await Promise.all([
+        nodes.getProperties(),
+        textNodes ? textNodes.getProperties() : Promise.resolve(new Map<string, JSHandle>()),
+      ]);
       scopeFound ||= !!roots?.length;
       changeKeys[frameIndex] = observed.changeKey;
       // A frame where the scope matched nothing yet is watched whole, so the scope appearing there still counts as progress.

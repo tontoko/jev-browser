@@ -29,3 +29,5 @@ export { renderRunReportHtml, writeRunReport } from './report.js';
 export type { RunReportMeta } from './report.js';
 export { pageFingerprint, actTrajectoryKeyFor } from './trajectory.js';
 export { redactSecrets, redactString } from './redact.js';
+export { formatCompactSnapshot, formatCompactDiff, formatCompactFindResults } from './compact.js';
+export { matchesAllowedDomain } from './browser.js';
