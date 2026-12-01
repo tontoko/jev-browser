@@ -1,4 +1,7 @@
 #!/usr/bin/env node
+import { readFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { createInterface } from 'node:readline';
 import { once } from 'node:events';
 import { JevBrowser } from './browser.js';
@@ -10,6 +13,9 @@ import { parseCLI, commandFromCLI, positive, readJSON } from './cli-options.js';
 import { installBrowser } from './install.js';
 import { requireCapability } from './capabilities.js';
 import { version } from './version.js';
+import { exportPlaywrightCode } from './codegen.js';
+import { SqliteTrajectoryStore, isSqlitePath } from './sqlite-store.js';
+import type { TrajectoryRecord } from './trajectory.js';
 const help = `jev-browser — grounded Jev decisions and native Playwright, one SDK / CLI / MCP core
 
   jev-browser open https://example.com --session work
@@ -81,6 +87,28 @@ async function main(): Promise<void> {
   if (values.help || !positionals.length) { process.stdout.write(help); return; }
   let [name, ...words] = positionals;
   if (name === 'install') { process.exitCode = await installBrowser(words[0] ?? options.browser!, values['dry-run']); return; }
+  if (name === 'skills' && words[0] === 'get') {
+    const skillPath = join(dirname(fileURLToPath(import.meta.url)), '..', 'skills', 'jev-browser', 'SKILL.md');
+    process.stdout.write(readFileSync(skillPath, 'utf8'));
+    return;
+  }
+  if (name === 'export-playwright') {
+    const file = words[0];
+    if (!file) throw new BrowserError('INVALID_ARGUMENT', 'Usage: jev-browser export-playwright <trajectory.sqlite|trajectory.json> [key]');
+    const wantedKey = words[1];
+    let records: TrajectoryRecord[] = [];
+    if (isSqlitePath(file)) {
+      const store = new SqliteTrajectoryStore(file);
+      try { records = wantedKey ? (await store.get(wantedKey) ? [await store.get(wantedKey) as TrajectoryRecord] : []) : await store.list(); }
+      finally { await store.close(); }
+    } else {
+      const raw = JSON.parse(readFileSync(file, 'utf8')) as Record<string, TrajectoryRecord>;
+      records = wantedKey ? (raw[wantedKey] ? [raw[wantedKey]] : []) : Object.values(raw);
+    }
+    if (!records.length) throw new BrowserError('NO_MATCH', 'No matching trajectory records found.');
+    process.stdout.write(records.map(r => exportPlaywrightCode(r)).join('\n'));
+    return;
+  }
   if (name === 'mcp') { startMcpStdio(options, values.url, capabilities); return; }
   if (name === 'sessions') { await write({ ok: true, result: await listSessions() }); return; }
   if (name === 'open') {

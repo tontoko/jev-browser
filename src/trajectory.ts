@@ -201,6 +201,12 @@ export function matchSemanticElement(
     el => el.role === spec.role && norm(el.name) === spec.name && el.tag === spec.tag,
     el => Boolean(spec.fieldName) && el.tag === spec.tag && el.fieldName === spec.fieldName && (el.inputType ?? '') === (spec.inputType ?? ''),
     el => Boolean(spec.name) && el.role === spec.role && norm(el.name) === spec.name,
+    // Tolerate dynamic numeric counters in labels (e.g. "Save (3 items)" vs "Save (7 items)") only when unique.
+    el => {
+      if (!spec.name) return false;
+      const numNorm = (v: string) => norm(v).replace(/\b\d+\b/g, '<n>');
+      return el.role === spec.role && el.tag === spec.tag && numNorm(el.name) === numNorm(spec.name);
+    },
   ];
 
   for (const predicate of filters) {
@@ -373,6 +379,8 @@ export async function attemptTrajectoryReplay(
   const fail = (failedStepIndex: number): ReplayAttemptResult => ({ completed: false, steps: replayedSteps, appliedInputPaths: [...appliedInputPaths], repairedSteps, repairUsage, failedStepIndex });
   const captures = new Set<Captured>();
 
+  let reusableCapture: Captured | undefined;
+  const formInputKinds = new Set<ActionKind>(['fill', 'check', 'uncheck', 'select', 'deselect']);
   try {
     for (let i = 0; i < record.steps.length; i++) {
       host.operation().signal.throwIfAborted();
@@ -382,20 +390,34 @@ export async function attemptTrajectoryReplay(
       const deadline = performance.now() + settleMs;
       const pollIntervals = [25, 40, 60, 100];
 
-      for (let pollAttempt = 0; ; pollAttempt++) {
-        host.operation().signal.throwIfAborted();
-        captured = await host.capture();
-        captures.add(captured);
-        if (!step.locator) break;
-        const currentRoute = normalizeURLForCache(captured.data.url, normalizeOptions);
-        const routeMatches = !step.route || currentRoute === step.route;
-        if (routeMatches) {
-          target = matchSemanticElement(captured.data, step.locator, normalizeOptions);
-          if (target) break;
+      // Fast-path: reuse previous snapshot across consecutive form-input steps on the same route (10 fields -> 1 DOM scan).
+      if (reusableCapture && step.locator && formInputKinds.has(step.kind)) {
+        const cachedRoute = normalizeURLForCache(reusableCapture.data.url, normalizeOptions);
+        if (!step.route || cachedRoute === step.route) {
+          const hit = matchSemanticElement(reusableCapture.data, step.locator, normalizeOptions);
+          if (hit) {
+            captured = reusableCapture;
+            target = hit;
+          }
         }
-        if (performance.now() >= deadline) break;
-        const waitMs = pollIntervals[Math.min(pollAttempt, pollIntervals.length - 1)]!;
-        await delay(Math.min(waitMs, Math.max(10, deadline - performance.now())), undefined, { signal: host.operation().signal });
+      }
+
+      if (!captured) {
+        for (let pollAttempt = 0; ; pollAttempt++) {
+          host.operation().signal.throwIfAborted();
+          captured = await host.capture();
+          captures.add(captured);
+          if (!step.locator) break;
+          const currentRoute = normalizeURLForCache(captured.data.url, normalizeOptions);
+          const routeMatches = !step.route || currentRoute === step.route;
+          if (routeMatches) {
+            target = matchSemanticElement(captured.data, step.locator, normalizeOptions);
+            if (target) break;
+          }
+          if (performance.now() >= deadline) break;
+          const waitMs = pollIntervals[Math.min(pollAttempt, pollIntervals.length - 1)]!;
+          await delay(Math.min(waitMs, Math.max(10, deadline - performance.now())), undefined, { signal: host.operation().signal });
+        }
       }
 
       if (!captured) return fail(i);
@@ -430,6 +452,7 @@ export async function attemptTrajectoryReplay(
       try {
         const result = await host.perform(plan, captured, built.values, () => undefined);
         replayedSteps.push(result);
+        reusableCapture = formInputKinds.has(step.kind) ? captured : undefined;
         if (step.valueKey !== undefined && inputsMap.has(step.valueKey)) appliedInputPaths.add(step.valueKey);
         if (result.status === 'dialog') {
           return fail(i);

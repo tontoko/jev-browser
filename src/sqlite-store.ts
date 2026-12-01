@@ -6,6 +6,7 @@ import type { TrajectoryRecord, TrajectoryStore } from './trajectory.js';
 
 interface SqliteStatement {
   get(...params: unknown[]): Record<string, unknown> | undefined;
+  all(...params: unknown[]): Record<string, unknown>[];
   run(...params: unknown[]): unknown;
 }
 interface SqliteDatabase {
@@ -119,6 +120,17 @@ export class SqliteTrajectoryStore implements TrajectoryStore {
   async set(key: string, record: TrajectoryRecord): Promise<void> {
     const db = await this.db();
     db.prepare('INSERT OR REPLACE INTO trajectories (traj_key, payload, updated_at) VALUES (?, ?, ?)').run(key, JSON.stringify(record), Date.now());
+  }
+
+  async list(): Promise<TrajectoryRecord[]> {
+    const db = await this.db();
+    const rows = db.prepare('SELECT payload FROM trajectories ORDER BY updated_at DESC').all();
+    const out: TrajectoryRecord[] = [];
+    for (const row of rows) {
+      if (typeof row.payload !== 'string') continue;
+      try { out.push(JSON.parse(row.payload) as TrajectoryRecord); } catch { /* ignore corrupt */ }
+    }
+    return out;
   }
 
   async delete(key: string): Promise<void> {

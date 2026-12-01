@@ -1,4 +1,5 @@
 import { CachedDecisionEngine, JsonFileDecisionCache } from './cache-key.js';
+import { diffSnapshots, type SnapshotDiff } from './snapshot-diff.js';
 import { SqliteDecisionCache, SqliteTrajectoryStore, isSqlitePath } from './sqlite-store.js';
 import { JsonFileTrajectoryStore, actTrajectoryKeyFor, attemptTrajectoryReplay, buildReplayedRunResult, extractTrajectory, trajectoryKeyFor, type TrajectoryStore } from './trajectory.js';
 import { runGoal, type PendingCommitState, type RunSeed, type ResolvedInput } from './runner.js';
@@ -302,6 +303,7 @@ export class JevBrowser {
     } finally { await this.invalidatePlan(); }
   }
   private defaultTrajectoryStore?: TrajectoryStore;
+  private previousSnapshot?: Snapshot;
   private ownedStores: { close(): Promise<void> }[] = [];
   private engine(): DecisionEngine {
     if (!this.engineInstance) {
@@ -406,9 +408,15 @@ export class JevBrowser {
     return this.exclusive(options, operation => this.scoped(options.scope, operation, async scope => {
       await this.invalidate(); operation.signal.throwIfAborted();
       const observed = await capture(this.page, { ...this.observation(view), scope, requireScope: true, signal: operation.signal, deadline: operation.deadline });
-      try { operation.signal.throwIfAborted(); this.snapshotCapture = observed; return observed.data; }
+      try { operation.signal.throwIfAborted(); this.snapshotCapture = observed; this.previousSnapshot = observed.data; return observed.data; }
       catch (error) { await observed.dispose(); throw error; }
     }));
+  }
+  /** Captures a fresh snapshot and returns only the semantic diff relative to the previous snapshot. */
+  async snapshotDiff(options: OperationOptions = {}): Promise<SnapshotDiff> {
+    const prev = this.previousSnapshot;
+    const current = await this.snapshot(options);
+    return diffSnapshots(prev, current);
   }
   async locateSemantic(description: string, options: SemanticLocateOptions = {}): Promise<SemanticTarget> {
     return (await this.locateSemanticBatch([description],options))[0]!;
