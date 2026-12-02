@@ -157,33 +157,6 @@ export function findLintSuppressions(file, source) {
   return hits;
 }
 
-export function findTypeEscapes(file, source) {
-  const { codeOnly } = scanSource(source);
-  const hits = [];
-  const lines = codeOnly.split('\n');
-  for (let idx = 0; idx < lines.length; idx += 1) {
-    const line = lines[idx];
-    const match = line.match(/\bas\s+any\b|:\s*any\b|<any>/);
-    if (match) {
-      hits.push({ file, line: idx + 1, match: match[0] });
-    }
-  }
-  return hits;
-}
-
-export function findDebugConsole(file, source) {
-  const { codeOnly } = scanSource(source);
-  const hits = [];
-  const lines = codeOnly.split('\n');
-  for (let idx = 0; idx < lines.length; idx += 1) {
-    const line = lines[idx];
-    const match = line.match(/\bconsole\.(?:log|debug)\s*\(|\bdebugger\b/);
-    if (match) {
-      hits.push({ file, line: idx + 1, match: match[0] });
-    }
-  }
-  return hits;
-}
 
 function stripCommentsOnly(source) {
   let out = '';

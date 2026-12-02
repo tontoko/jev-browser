@@ -8,10 +8,29 @@
     "enabled": true,
     "rules": {
       "preset": "none",
-      "correctness": { "preset": "recommended" }
+      "correctness": { "preset": "recommended" },
+      "suspicious": {
+        "noDebugger": "error",
+        "noExplicitAny": "error"
+      }
     }
   },
   "overrides": [
+    {
+      "includes": ["src/**"],
+      "linter": {
+        "rules": {
+          "suspicious": {
+            "noConsole": {
+              "level": "error",
+              "options": {
+                "allow": ["error", "warn"]
+              }
+            }
+          }
+        }
+      }
+    },
     {
       "includes": ["test/**", "scripts/**"],
       "linter": {

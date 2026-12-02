@@ -51,7 +51,7 @@
     "check:examples": "tsc --ignoreConfig --noEmit --module NodeNext --moduleResolution NodeNext --target ES2022 --lib ES2022,DOM,ESNext.Disposable --types node --skipLibCheck --strict --noUncheckedIndexedAccess examples/playwright.spec.ts examples/playwright.config.ts examples/semantic.spec.ts",
     "check:package": "node scripts/check-package.mjs",
     "typecheck": "tsc --noEmit",
-    "lint": "biome lint --error-on-warnings",
+    "lint": "biome lint --error-on-warnings && node scripts/lint-policy.mjs",
     "test:live:matrix": "node --test --test-timeout=300000 test/live-goal-matrix.mjs",
     "example:goal": "node examples/goal.mjs",
     "test:live:semantic": "node --test --test-concurrency=1 --test-timeout=120000 test/live-semantic.mjs",
@@ -60,7 +60,7 @@
     "test:live:observed": "node --test --test-concurrency=1 --test-timeout=90000 test/live-observed-selection.mjs",
     "prebuild": "node --input-type=module -e \"import { rmSync } from 'node:fs'; rmSync('dist', { recursive: true, force: true });\"",
     "check:arch": "node scripts/check-architecture.mjs",
-    "check:rails": "node --test test/rail-hygiene.test.mjs test/rail-architecture.test.mjs test/rail-security-invariants.test.mjs test/rail-property-based.test.mjs"
+    "check:rails": "node --test test/rail-architecture.test.mjs test/rail-security-invariants.test.mjs test/rail-property-based.test.mjs"
   },
   "dependencies": {
     "@modelcontextprotocol/server": "2.4.0"

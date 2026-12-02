@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
-import { homedir } from 'node:os';
+import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test, { describe } from 'node:test';
 import { redactSecrets, redactString } from '../dist/redact.js';
@@ -87,8 +87,7 @@ describe('Polku-style security & fail-closed invariant rails', () => {
   });
 
   test('storageState freshness and policy loader fail closed on missing, expired, or invalid files', () => {
-    const baseDir = path.join(homedir(), '.local', 'share');
-    const dir = mkdtempSync(path.join(baseDir, 'jev-rail-'));
+    const dir = mkdtempSync(path.join(tmpdir(), 'jev-rail-'));
     try {
       const missing = checkStorageStateFreshness(path.join(dir, 'nope.json'), 60_000);
       assert.equal(missing.exists, false);
