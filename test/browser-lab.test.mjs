@@ -89,6 +89,51 @@ test('browser_gpu_info and browser_canvas_inspect detect blank vs animated canva
   assert.deepEqual(dims, { w: 320, h: 240 });
 });
 
+test('browser_canvas_inspect reports motion that is back on its starting pose when the window closes as animated', async t => {
+  const browser = await fixtureBrowser();
+  const context = await browser.newContext();
+  const page = await context.newPage();
+  const core = new JevBrowser({ page });
+  t.after(async () => { await core.close(); await context.close(); await browser.close(); });
+  // A triangle wave with the same period as the motion window: the rect sweeps 40px and returns, so a probe that
+  // compares only the first and last frame of the window sees a still canvas (the orbit/bounce/pulse blind spot).
+  const periodMs = 2000;
+  await page.setContent(`
+    <canvas width="320" height="240" style="width:320px;height:240px"></canvas>
+    <script>
+      const c = document.querySelector('canvas');
+      const ctx = c.getContext('2d');
+      let x = 120;
+      globalThis.pose = () => x;
+      function draw(now) {
+        const phase = (now % ${periodMs}) / ${periodMs};
+        x = 120 + 40 * (phase < 0.5 ? phase * 2 : 2 - phase * 2);
+        ctx.fillStyle = '#101820';
+        ctx.fillRect(0, 0, c.width, c.height);
+        ctx.fillStyle = '#ffd43b';
+        ctx.fillRect(x, 80, 70, 70);
+        requestAnimationFrame(draw);
+      }
+      requestAnimationFrame(draw);
+    </script>
+  `);
+  const { client } = await connectMcp(t, core);
+  // Let the loop draw its first frame before reading the pose.
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+
+  const poseBefore = await page.evaluate(() => globalThis.pose());
+  const res = await client.callTool({ name: 'browser_canvas_inspect', arguments: { selector: 'canvas', motionWindowMs: periodMs } });
+  assert.notEqual(res.isError, true);
+  const poseAfter = await page.evaluate(() => globalThis.pose());
+  // The fixture really comes back: a 40px sweep that ends near where it started. The harness reads the pose a few
+  // IPC round trips outside the tool's window (0.04px/ms), so allow up to 30% of the sweep for that latency.
+  assert.ok(Math.abs(poseAfter - poseBefore) < 12, `expected the sweep to return to its start, ${poseBefore} -> ${poseAfter}`);
+  const { animated, changedPixelRatio, fps } = res.structuredContent.motion;
+  assert.equal(animated, true, `expected a returning sweep to count as animated, measured ${JSON.stringify(res.structuredContent.motion)}`);
+  assert.ok(fps > 0, `expected rAF frames during the motion window, measured ${JSON.stringify(res.structuredContent.motion)}`);
+  assert.ok(changedPixelRatio >= 0.04, `expected the swept area to be reported as moved, measured ${JSON.stringify(res.structuredContent.motion)}`);
+});
+
 test('browser_design_audit detects overflow/contrast/overlap and browser_preview_css fixes them live without reload', async t => {
   const browser = await fixtureBrowser();
   const context = await browser.newContext({ viewport: { width: 800, height: 600 } });
