@@ -2,6 +2,8 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readdir, readFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 const pkg = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'));
 
@@ -21,10 +23,13 @@ test('Playwright and zod are peer dependencies the caller shares, not bundled co
 });
 
 test('source imports playwright-core, never the playwright package', async () => {
-  const dir = new URL('../src/', import.meta.url);
-  for (const name of await readdir(dir)) {
-    const source = await readFile(new URL(name, dir), 'utf8');
-    assert.doesNotMatch(source, /['"]playwright(?:\/[^'"]*)?['"]/, `${name} imports playwright`);
+  const dir = fileURLToPath(new URL('../src/', import.meta.url));
+  for (const entry of await readdir(dir, { recursive: true, withFileTypes: true })) {
+    if (!entry.isFile() || !entry.name.endsWith('.ts')) continue;
+    const full = path.join(entry.parentPath, entry.name);
+    const rel = path.relative(dir, full);
+    const source = await readFile(full, 'utf8');
+    assert.doesNotMatch(source, /['"]playwright(?:\/[^'"]*)?['"]/, `${rel} imports playwright`);
   }
 });
 
