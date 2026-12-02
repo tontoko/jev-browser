@@ -84,6 +84,13 @@ describe('Polku-style security & fail-closed invariant rails', () => {
     assert.equal(redacted.nested.ok, 'plain-text');
     assert.equal(redacted.nested.list[0].includes(secrets[2]), false);
     assert.equal(redacted.self, '[Circular]');
+
+    const sharedEvidence = { text: 'Pro annual', token: secrets[0] };
+    const dag = { results: [{ evidence: sharedEvidence }, { evidence: sharedEvidence }] };
+    const redactedDag = redactSecrets(dag);
+    assert.equal(redactedDag.results[0].evidence.text, 'Pro annual');
+    assert.equal(redactedDag.results[1].evidence.text, 'Pro annual');
+    assert.equal(redactedDag.results[1].evidence.token.includes(secrets[0]), false);
   });
 
   test('storageState freshness and policy loader fail closed on missing, expired, or invalid files', () => {

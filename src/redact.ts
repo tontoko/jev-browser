@@ -33,12 +33,16 @@ function redactSecretsInner(value: unknown, seen: WeakSet<object>): unknown {
   if (!value || typeof value !== 'object') return value;
   if (seen.has(value)) return '[Circular]';
   seen.add(value);
-  if (Array.isArray(value)) return value.map(item => redactSecretsInner(item, seen));
-  const out: Record<string, unknown> = {};
-  for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
-    out[key] = redactSecretsInner(entry, seen);
+  try {
+    if (Array.isArray(value)) return value.map(item => redactSecretsInner(item, seen));
+    const out: Record<string, unknown> = {};
+    for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
+      out[key] = redactSecretsInner(entry, seen);
+    }
+    return out;
+  } finally {
+    seen.delete(value);
   }
-  return out;
 }
 
 export function redactSecrets<T>(value: T): T {
