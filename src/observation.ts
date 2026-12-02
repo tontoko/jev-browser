@@ -12,7 +12,7 @@ let bundle: string | undefined;
  * A page function built from source text, with the arguments of the Function constructor (params..., body) but without compiling it here:
  * Playwright sends `String(fn)` to the page, so only the page evaluates the text. Cloudflare Workers forbid `new Function`.
  */
-function pageFunction(...parts: string[]): (...args: any[]) => any {
+function pageFunction<R = unknown>(...parts: string[]): (...args: unknown[]) => R {
   const body = parts.pop() ?? '', text = `function (${parts.join(', ')}) {\n${body}\n}`;
   const fn = () => { throw new Error('A page function only runs in the page.'); };
   Object.defineProperty(fn, 'toString', { value: () => text });
@@ -32,12 +32,12 @@ async function ensureDom(frame: Frame): Promise<void> {
   if (has) return;
   await installDom(frame);
 }
-function domCallFast(...parts: string[]): (...args: any[]) => any {
+function domCallFast<R = unknown>(...parts: string[]): (...args: unknown[]) => R {
   const body = parts.pop() ?? '';
   return pageFunction(...parts, `const JevDOM = globalThis.${DOM_GLOBAL_KEY};\n${body}`);
 }
 /** 1-RTT fast path: executes immediately if JevDOM is already cached in the frame, returning null sentinel only on first visit. */
-function domCallOrNull(...parts: string[]): (...args: any[]) => any {
+function domCallOrNull<R = unknown>(...parts: string[]): (...args: unknown[]) => R {
   const body = parts.pop() ?? '';
   return pageFunction(...parts, `const JevDOM = globalThis.${DOM_GLOBAL_KEY}; if (!JevDOM) return null;\n${body}`);
 }

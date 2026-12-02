@@ -52,9 +52,9 @@ export function privateFilter(inputs: InputBinding[]): <T>(data: T) => T {
     if (typeof value === 'string' && value && !replacements.has(value)) replacements.set(value, `[input:${input.path}]`);
   }
   const publicTokens = new Set(inputs.flatMap(input => [input.path, `[input:${input.path}]`]));
-  const escape = (value: string) => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const escapeRegExp = (value: string) => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   const alternatives = [...publicTokens, ...[...replacements.keys()].filter(value => value.length >= 3)].sort((a,b) => b.length-a.length);
-  const pattern = alternatives.length ? new RegExp(alternatives.map(escape).join('|'), 'g') : undefined;
+  const pattern = alternatives.length ? new RegExp(alternatives.map(escapeRegExp).join('|'), 'g') : undefined;
   const identifiers = new Set(['id','effectId','resultRecordId','inputPaths','inputPath','semanticInputs','readback','unobserved','ownerId','snapshotId','recordId','parentId','sourceId','control','path','valueKey','fieldName','formId','kind','status','reason','role','tag','inputType','type','key','direction','source','basis','choice','model']);
   function walk(value: unknown): unknown {
     if (typeof value === 'string') {

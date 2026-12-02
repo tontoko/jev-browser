@@ -25,6 +25,10 @@ jobs:
           package-manager-cache: false
       - run: npm ci --ignore-scripts --no-audit --no-fund
       - run: npm run lint
+      - run: npm run typecheck
+      - run: npm run build
+      - run: npm run check:arch
+      - run: npm run check:rails
   verify:
     name: ${{ matrix.os }} / Node ${{ matrix.node }} / ${{ matrix.browser }}${{ matrix.playwright && format(' / playwright-core {0}', matrix.playwright) || '' }}
     runs-on: ${{ matrix.os }}

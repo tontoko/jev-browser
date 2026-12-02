@@ -109,18 +109,20 @@ export class SystemOneScreenJudge implements ScreenJudge {
       throw new BrowserError('PROVIDER_ERROR', 'The screen judge request failed.', { cause });
     }
     const text = await response.text();
-    let json: any; try { json = JSON.parse(text); } catch { json = undefined; }
+    let parsed: unknown; try { parsed = JSON.parse(text); } catch { parsed = undefined; }
+    const json = parsed && typeof parsed === 'object' ? (parsed as Record<string, unknown>) : undefined;
     if (!response.ok || !json || json.success === false) throw new BrowserError('PROVIDER_ERROR', `The screen judge returned HTTP ${response.status}.`);
     // Workers AI (and proxies) wrap the System One answer in `result`.
-    const answer = json.answers ? json : json.result;
-    if (!answer?.answers) throw new BrowserError('INVALID_DECISION', 'The screen judge returned no answers.');
+    const answer = json.answers ? json : (json.result && typeof json.result === 'object' ? (json.result as Record<string, unknown>) : undefined);
+    const answers = answer?.answers && typeof answer.answers === 'object' ? (answer.answers as Record<string, { noul?: unknown } | undefined>) : undefined;
+    if (!answer || !answers) throw new BrowserError('INVALID_DECISION', 'The screen judge returned no answers.');
     const probabilities: Record<string, number> = {};
     for (const id of Object.keys(input.items)) {
-      const value = answer.answers[id]?.noul;
+      const value = answers[id]?.noul;
       if (typeof value !== 'number' || !Number.isFinite(value)) throw new BrowserError('INVALID_DECISION', `The screen judge returned no probability for item ${id}.`);
       probabilities[id] = Math.min(1, Math.max(0, value));
     }
-    return { probabilities, ...(answer.model ? { model: String(answer.model) } : {}), ...(answer.usage ? { usage: answer.usage } : {}) };
+    return { probabilities, ...(answer.model ? { model: String(answer.model) } : {}), ...(answer.usage && typeof answer.usage === 'object' ? { usage: answer.usage as Record<string, unknown> } : {}) };
   }
 }
 export const screenJudge = (value: ScreenJudge | ScreenJudgeOptions): ScreenJudge & { defaultThreshold?: number } =>
