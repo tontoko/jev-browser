@@ -132,7 +132,11 @@ function extractJSON(text: string): unknown {
     const start = candidate.indexOf('{');
     const end = candidate.lastIndexOf('}');
     if (start >= 0 && end > start) {
-      return JSON.parse(candidate.slice(start, end + 1));
+      try {
+        return JSON.parse(candidate.slice(start, end + 1));
+      } catch {
+        // Fall through to INVALID_DECISION below.
+      }
     }
     throw new BrowserError('INVALID_DECISION', 'OpenAI-compatible decision model did not return valid JSON.');
   }
@@ -150,19 +154,17 @@ function parseAnswers(payload: unknown, request: DecisionRequest): DecisionResul
   const answers: DecisionResult['answers'] = {};
   for (const [id, question] of Object.entries(request.questions)) {
     const entry = rawAnswers[id];
-    let choice: string | undefined;
-    let confidence: number | undefined;
-    if (typeof entry === 'string') {
-      choice = entry;
-      confidence = 0.85;
-    } else if (entry && typeof entry === 'object' && !Array.isArray(entry)) {
-      const obj = entry as Record<string, unknown>;
-      if (typeof obj.choice === 'string') choice = obj.choice;
-      if (typeof obj.confidence === 'number') confidence = obj.confidence;
-      else if (obj.confidence === undefined) confidence = 0.85;
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+      throw new BrowserError('INVALID_DECISION', `OpenAI-compatible model returned a non-object answer for question "${id}".`);
     }
-    if (!choice || !Object.hasOwn(question.criteria, choice) || confidence === undefined || !Number.isFinite(confidence) || confidence < 0 || confidence > 1) {
+    const obj = entry as Record<string, unknown>;
+    const choice = typeof obj.choice === 'string' ? obj.choice : undefined;
+    const confidence = typeof obj.confidence === 'number' ? obj.confidence : undefined;
+    if (!choice || !Object.hasOwn(question.criteria, choice)) {
       throw new BrowserError('INVALID_DECISION', `OpenAI-compatible model returned an invalid or missing choice for question "${id}".`);
+    }
+    if (confidence === undefined || !Number.isFinite(confidence) || confidence < 0 || confidence > 1) {
+      throw new BrowserError('INVALID_DECISION', `OpenAI-compatible model returned an invalid or missing confidence for question "${id}".`);
     }
     answers[id] = { choice, confidence };
   }

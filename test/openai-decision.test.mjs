@@ -206,3 +206,49 @@ test('OpenAIDecisionEngine forwards extraBody and falls back when response_forma
   assert.ok(seenBodies[0].response_format);
   assert.equal(seenBodies[1].response_format, undefined);
 });
+
+test('OpenAIDecisionEngine rejects bare strings, omitted confidence, and out-of-range or non-finite confidence with INVALID_DECISION', async () => {
+  const req = {
+    state: { task: 'test' },
+    questions: { q1: { type: 'choice', instructions: 'pick', criteria: { a1: 'ok', a2: 'no' } } },
+  };
+  const invalidPayloads = [
+    '{"answers":{"q1":"a1"}}',
+    '{"answers":{"q1":{"choice":"a1"}}}',
+    '{"answers":{"q1":{"choice":"a1","confidence":null}}}',
+    '{"answers":{"q1":{"choice":"a1","confidence":"0.9"}}}',
+    '{"answers":{"q1":{"choice":"a1","confidence":-0.01}}}',
+    '{"answers":{"q1":{"choice":"a1","confidence":1.01}}}',
+    '{"answers":{"q1":{"choice":"a1","confidence":1e309}}}',
+    '{"answers":{"q1":{"choice":"a1","confidence":NaN}}}',
+  ];
+  for (const content of invalidPayloads) {
+    const eng = new OpenAIDecisionEngine({
+      baseURL: 'http://127.0.0.1:9/v1',
+      model: 'test-model',
+      fetch: async () => new Response(JSON.stringify({
+        model: 'test-model',
+        choices: [{ message: { content } }],
+      }), { status: 200, headers: { 'content-type': 'application/json' } }),
+    });
+    await assert.rejects(
+      () => eng.decide(req),
+      err => err.code === 'INVALID_DECISION',
+      `Expected INVALID_DECISION for payload: ${content}`,
+    );
+  }
+
+  for (const confidence of [0, 0.5, 1]) {
+    const eng = new OpenAIDecisionEngine({
+      baseURL: 'http://127.0.0.1:9/v1',
+      model: 'test-model',
+      fetch: async () => new Response(JSON.stringify({
+        model: 'test-model',
+        choices: [{ message: { content: JSON.stringify({ answers: { q1: { choice: 'a1', confidence } } }) } }],
+      }), { status: 200, headers: { 'content-type': 'application/json' } }),
+    });
+    const res = await eng.decide(req);
+    assert.equal(res.answers.q1.choice, 'a1');
+    assert.equal(res.answers.q1.confidence, confidence);
+  }
+});

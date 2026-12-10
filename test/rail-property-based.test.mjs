@@ -4,6 +4,11 @@ import { formatCompactSnapshot } from '../dist/compact.js';
 import { redactSecrets, redactString } from '../dist/redact.js';
 import { evaluateSafetyPolicy, globToRegExp } from '../dist/safety-policy.js';
 import { pageFingerprint } from '../dist/trajectory.js';
+import { OpenAIDecisionEngine } from '../dist/openai-decision.js';
+import { SystemOneScreenJudge, judgeFromScreen } from '../dist/screen-judge.js';
+import { CachedDecisionEngine, MemoryDecisionCache } from '../dist/cache-key.js';
+import { verifyReadback } from '../dist/completion.js';
+import { flattenInputs } from '../dist/bindings.js';
 
 function createRng(seed) {
   let state = seed >>> 0;
@@ -137,6 +142,119 @@ describe('Polku-style deterministic property-based rails (PBT)', () => {
       const fpB = pageFingerprint(snapshot);
       assert.equal(fpA, fpB, `iteration ${i}: pageFingerprint must be deterministic`);
       assert.ok(typeof fpA === 'string' && fpA.length > 0);
+    }
+  });
+
+  test('PBT: OpenAIDecisionEngine rejects 100 randomized bare-string, omitted, and out-of-range confidences', async () => {
+    const rng = createRng(0x4f50454e);
+    const req = { state: { task: 'pbt' }, questions: { q: { type: 'choice', instructions: 'pick', criteria: { a: 'A', b: 'B' } } } };
+    for (let i = 0; i < 100; i += 1) {
+      const mode = i % 4;
+      let content;
+      if (mode === 0) content = JSON.stringify({ answers: { q: 'a' } });
+      else if (mode === 1) content = JSON.stringify({ answers: { q: { choice: 'a' } } });
+      else if (mode === 2) content = JSON.stringify({ answers: { q: { choice: 'a', confidence: -(0.001 + rng() * 100) } } });
+      else content = JSON.stringify({ answers: { q: { choice: 'a', confidence: 1.001 + rng() * 100 } } });
+      const eng = new OpenAIDecisionEngine({
+        baseURL: 'http://127.0.0.1:9/v1',
+        model: 'pbt-model',
+        fetch: async () => new Response(JSON.stringify({ model: 'pbt-model', choices: [{ message: { content } }] }), { status: 200 }),
+      });
+      await assert.rejects(() => eng.decide(req), err => err.code === 'INVALID_DECISION', `iteration ${i}: expected INVALID_DECISION for ${content}`);
+    }
+  });
+
+  test('PBT: SystemOneScreenJudge and judgeFromScreen reject 100 randomized out-of-range/non-finite probabilities', async () => {
+    const rng = createRng(0x5343524e);
+    const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/lXcAAAAASUVORK5CYII=';
+    const screen = {
+      observationId: 'obs-pbt', viewport: { width: 1, height: 1 }, navigated: false,
+      frames: [{ mimeType: 'image/png', data: png, capturedAt: '2026-01-01T00:00:00.000Z', elapsedMs: 1 }],
+      action: { id: 'look-pbt', kind: 'look', startedAt: '2026-01-01T00:00:00.000Z', durationMs: 1, outcome: 'observed' },
+    };
+    for (let i = 0; i < 100; i += 1) {
+      const bad = i % 3 === 0 ? -(0.001 + rng() * 50) : i % 3 === 1 ? 1.001 + rng() * 100 : pick(rng, [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]);
+      await assert.rejects(
+        () => judgeFromScreen(screen, { items: { check: 'Valid?' } }, { judge: { judge: async () => ({ probabilities: { check: bad } }) } }),
+        err => err.code === 'INVALID_DECISION',
+        `iteration ${i}: judgeFromScreen must reject ${bad}`,
+      );
+      if (Number.isFinite(bad)) {
+        const sys = new SystemOneScreenJudge({
+          baseURL: 'http://127.0.0.1:9/',
+          model: 'pbt',
+          fetch: async () => new Response(JSON.stringify({ answers: { check: { noul: bad } } }), { status: 200 }),
+        });
+        await assert.rejects(
+          () => sys.judge({ images: [{ data: png, mimeType: 'image/png' }], state: {}, items: { check: 'Valid?' } }),
+          err => err.code === 'INVALID_DECISION',
+          `iteration ${i}: SystemOneScreenJudge must reject ${bad}`,
+        );
+      }
+    }
+  });
+
+  test('PBT: CachedDecisionEngine always bypasses semantic compare_*/source_* requests and caches action requests (100 cases)', async () => {
+    const rng = createRng(0x43414348);
+    let innerCalls = 0;
+    const inner = {
+      async decide(req) {
+        innerCalls += 1;
+        const answers = Object.fromEntries(Object.entries(req.questions).map(([id, q]) => [id, { choice: Object.keys(q.criteria)[0], confidence: 0.9 }]));
+        return { answers, model: 'pbt' };
+      },
+    };
+    const store = new MemoryDecisionCache();
+    const cached = new CachedDecisionEngine(inner, { store });
+    for (let i = 0; i < 100; i += 1) {
+      const year = 1990 + Math.floor(rng() * 40);
+      const month = String(1 + Math.floor(rng() * 12)).padStart(2, '0');
+      const day = String(1 + Math.floor(rng() * 28)).padStart(2, '0');
+      const qKey = i % 2 === 0 ? `compare_${i % 3}` : `source_${i % 3}`;
+      await cached.decide({
+        state: { task: 'semantic', date: `${year}-${month}-${day}` },
+        questions: { [qKey]: { type: 'choice', instructions: `Date ${year}-${month}-${day}`, criteria: { equivalent: 'eq', different: 'diff' } } },
+      });
+    }
+    assert.equal(innerCalls, 100);
+    assert.equal(cached.stats.hits, 0);
+    assert.equal(store.size, 0);
+
+    // Volatile action requests still hit the normalized cache
+    const actionReq = (port, day) => ({
+      state: { task: 'Save', page: { url: `http://127.0.0.1:${port}/form`, title: `Day 2026-01-${day}` } },
+      questions: { action: { type: 'choice', instructions: 'pick', criteria: { a0: 'Save', a1: 'Cancel' } } },
+    });
+    await cached.decide(actionReq(41000, '10'));
+    await cached.decide(actionReq(49999, '25'));
+    assert.equal(cached.stats.hits, 1);
+    assert.equal(store.size, 1);
+  });
+
+  test('PBT: verifyReadback rejects __none__ whenever an unclaimed source matches the input field (100 randomized records)', async () => {
+    const rng = createRng(0x52454144);
+    const fields = ['name', 'phone', 'city', 'company', 'department', 'firstName'];
+    for (let i = 0; i < 100; i += 1) {
+      const field = pick(rng, fields);
+      const email = `user${i}@example.invalid`;
+      const expectedVal = `Expected-${randomAlphaNum(rng, 4, 8)}`;
+      const wrongVal = `Wrong-${randomAlphaNum(rng, 4, 8)}`;
+      const displayLabel = field.replace(/([a-z])([A-Z])/g, '$1 $2').replace(/^./, c => c.toUpperCase());
+      const inputs = flattenInputs({ email, [field]: expectedVal }).map(item => ({ ...item, applied: true }));
+      const snapshot = {
+        id: `snap-${i}`, url: 'https://example.invalid/new', title: 'Record', elements: [],
+        scroll: { y: 0, maxY: 0, height: 720 }, truncated: false, truncatedTexts: false, truncatedElements: false,
+        texts: [
+          { id: 'email', frame: 0, text: email, context: `Email ${email}`, role: 'definition' },
+          { id: 'conflict', frame: 0, text: wrongVal, context: `${displayLabel} ${wrongVal}`, role: 'definition' },
+        ],
+        records: [{ id: `rec-${i}`, frame: 0, textIds: ['email', 'conflict'], context: `Email ${email} ${displayLabel} ${wrongVal}`, readOnly: true }],
+      };
+      const rejected = await verifyReadback(
+        new Map(), snapshot, 'Create record', inputs,
+        async () => ({ answers: { completion: { choice: 'complete', confidence: 1 }, read_0: { choice: 'email', confidence: 1 }, read_1: { choice: '__none__', confidence: 1 } } }),
+      );
+      assert.equal(rejected, undefined, `iteration ${i}: __none__ must not hide conflicting field ${field}`);
     }
   });
 });

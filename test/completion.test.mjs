@@ -71,3 +71,39 @@ test('readback: a non-result marked incomplete cannot authorize another commit',
  const result=await verifyReadback(new Map(),snapshot,'Create and continue',actual,async()=>({answers:{completion:{choice:'incomplete',confidence:1},read_0:{choice:'email',confidence:1},read_1:{choice:'name',confidence:1}}}));
  assert.equal(result,undefined);assert.ok(actual.every(input=>input.readback===false));
 });
+
+test('readback: answering __none__ cannot hide a displayed conflicting field matched by context',async()=>{
+ const changed={...snapshot,texts:snapshot.texts.map(source=>source.id==='name'?{...source,text:'Wrong Name',context:'Name Wrong Name'}:source),records:[{...snapshot.records[0],context:'Email fixture@example.invalid Name Wrong Name'}]};
+ const result=await verifyReadback(new Map(),changed,'Create the contact',inputs(),async()=>({answers:{completion:{choice:'complete',confidence:1},read_0:{choice:'email',confidence:1},read_1:{choice:'__none__',confidence:1}}}));
+ assert.equal(result,undefined);
+});
+
+test('readback: answering __none__ cannot hide a displayed conflicting field matched by sibling term',async()=>{
+ const supplied=flattenInputs({customer:{email:'fixture@example.invalid',fullName:'Alice Example'}}).map(i=>({...i,applied:true}));
+ const current={...snapshot,
+  texts:[
+   {id:'email_term',frame:0,text:'Email',context:'Record',role:'term'},
+   {id:'email_val',frame:0,text:'fixture@example.invalid',context:'Record',role:'definition'},
+   {id:'name_term',frame:0,text:'Full Name',context:'Record',role:'term'},
+   {id:'name_val',frame:0,text:'Bob Wrong',context:'Record',role:'definition'},
+  ],
+  records:[{id:'rec',frame:0,textIds:['email_term','email_val','name_term','name_val'],context:'Email fixture@example.invalid Full Name Bob Wrong',readOnly:true}],
+ };
+ const result=await verifyReadback(new Map(),current,'Create the customer',supplied,async()=>({answers:{completion:{choice:'complete',confidence:1},read_0:{choice:'email_val',confidence:1},read_1:{choice:'__none__',confidence:1}}}));
+ assert.equal(result,undefined);
+});
+
+test('readback: genuinely undisplayed field stays unobserved even when unrelated unclaimed sources exist',async()=>{
+ const supplied=flattenInputs({email:'fixture@example.invalid',nickname:'Ally'}).map(i=>({...i,applied:true}));
+ const current={...snapshot,
+  texts:[
+   {id:'email',frame:0,text:'fixture@example.invalid',context:'Email fixture@example.invalid',role:'definition'},
+   {id:'created',frame:0,text:'2026-01-01',context:'Created At 2026-01-01',role:'definition'},
+  ],
+  records:[{id:'rec',frame:0,textIds:['email','created'],context:'Email fixture@example.invalid Created At 2026-01-01',readOnly:true}],
+ };
+ const result=await verifyReadback(new Map(),current,'Create the contact',supplied,async()=>({answers:{completion:{choice:'complete',confidence:1},read_0:{choice:'email',confidence:1},read_1:{choice:'__none__',confidence:1}}}));
+ assert.equal(result?.stage,'final');
+ assert.deepEqual(result?.verification.readback,['/email']);
+ assert.deepEqual(result?.verification.unobserved,['/nickname']);
+});
