@@ -1,6 +1,6 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import { BrowserError } from './errors.js';
-import { JevDecisionEngine, setting, wireDecisionRequest, type DecisionEngine, type DecisionRequest, type DecisionResult, type JevOptions } from './decision.js';
+import { JevDecisionEngine, setting, wireDecisionRequest, type DecisionEngine, type DecisionFetch, type DecisionRequest, type DecisionResult, type JevOptions } from './decision.js';
 import { createNoRedirectFetch, validateEndpointURL } from './url-policy.js';
 
 export interface OpenAIDecisionOptions {
@@ -19,7 +19,7 @@ export interface OpenAIDecisionOptions {
   responseFormat?: 'json_object' | 'none';
   /** Extra top-level fields merged into the request body (e.g. `{ thinking: { type: 'disabled' } }`). */
   extraBody?: Record<string, unknown>;
-  fetch?: typeof globalThis.fetch;
+  fetch?: DecisionFetch;
 }
 
 const SYSTEM_PROMPT = [
@@ -209,7 +209,7 @@ export class OpenAIDecisionEngine implements DecisionEngine {
     this.#headers = { ...(options.headers ?? {}) };
     this.responseFormat = options.responseFormat ?? 'json_object';
     this.extraBody = options.extraBody ? { ...options.extraBody } : undefined;
-    this.fetchFn = createNoRedirectFetch(options.fetch);
+    this.fetchFn = createNoRedirectFetch(options.fetch as typeof globalThis.fetch | undefined);
   }
 
   async decide(request: DecisionRequest, options: { signal?: AbortSignal; maxRetries?: number } = {}): Promise<DecisionResult> {
@@ -325,7 +325,7 @@ export function createDecisionEngine(options: JevOptions = {}): DecisionEngine {
       model: options.model,
       timeoutMs: options.timeoutMs,
       headers: options.headers,
-      fetch: options.fetch as typeof globalThis.fetch | undefined,
+      fetch: options.fetch,
     });
   }
   return new JevDecisionEngine(options);
