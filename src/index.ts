@@ -1,3 +1,6 @@
+import { installNodeRuntime } from './browser/node-runtime.js';
+installNodeRuntime();
+
 export { JevBrowser } from './browser.js';
 export { JevDecisionEngine } from './decision.js';
 export { OpenAIDecisionEngine, createDecisionEngine } from './openai-decision.js';
@@ -25,10 +28,11 @@ export { SystemOneScreenJudge, judgeFromScreen } from './screen-judge.js';
 export type { ScreenJudge, ScreenJudgeOptions, ScreenJudgeInput, ScreenJudgeItem, ScreenJudgeRequest, ScreenJudgeResult } from './screen-judge.js';
 export { ChatCompletionsImageUnderstanding, decideFromScreen } from './image-understanding.js';
 export type { VisualObservation, ImageDescription, ImageUnderstanding, ImageUnderstandingOptions, VisualEvidence, VisualDecisionResult, ScreenDecideRequest } from './image-understanding.js';
-export { normalizeURLForCache, normalizeTextForCache, normalizeValueForCache, normalizedCacheKey, MemoryDecisionCache, JsonFileDecisionCache, CachedDecisionEngine } from './cache-key.js';
+export { normalizeURLForCache, normalizeTextForCache, normalizeValueForCache, normalizedCacheKey, MemoryDecisionCache, CachedDecisionEngine } from './cache-key.js';
 export type { CacheNormalizer, CacheNormalizeOptions, DecisionCacheStore } from './cache-key.js';
-export { MemoryTrajectoryStore, JsonFileTrajectoryStore, trajectoryKeyFor, extractTrajectory, matchSemanticElement } from './trajectory.js';
+export { MemoryTrajectoryStore, trajectoryKeyFor, extractTrajectory, matchSemanticElement } from './trajectory.js';
 export type { SemanticLocatorSpec, TrajectoryStep, TrajectoryRecord, TrajectoryStore } from './trajectory.js';
+export { JsonFileDecisionCache, JsonFileTrajectoryStore } from './node-stores.js';
 export { SqliteDecisionCache, SqliteTrajectoryStore, isSqlitePath } from './sqlite-store.js';
 export { TieredDecisionEngine } from './tiered-decision.js';
 export type { TieredDecisionOptions, TieredDecisionStats } from './tiered-decision.js';

@@ -1,5 +1,7 @@
 import { serveStdio } from '@modelcontextprotocol/server/stdio';
 import { JevBrowser } from './browser.js';
+import { installNodeRuntime } from './browser/node-runtime.js';
+installNodeRuntime();
 import { createMcpServer, type ToolProfile } from './mcp.js';
 import { BrowserError, publicError } from './errors.js';
 import type { BrowserLaunchOptions } from './types.js';
