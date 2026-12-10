@@ -1,6 +1,5 @@
 import { randomUUID } from 'node:crypto';
 import type { Page } from 'playwright-core';
-import type { EntryType } from '@typesafe-ai/sdk';
 import {
   actionCandidates,
   actionDescription,
@@ -14,6 +13,7 @@ import {
   decisionRequestBytes,
   type DecisionEngine,
   type DecisionRequest,
+  type DecisionState,
 } from '../decision.js';
 import { BrowserError, diagnostic, obscuredTarget } from '../errors.js';
 import type { NativeBrowser } from '../native.js';
@@ -83,7 +83,7 @@ export async function chooseActionOp(
     }
     const actions = actionCandidates(observed.data, values, view.maxCandidates);
     if (!actions.size && !allowDone) return null;
-    const criteria: Record<string, EntryType> = {};
+    const criteria: Record<string, DecisionState> = {};
     for (const [id, action] of actions) criteria[id] = json(actionDescription(action));
     criteria.__none__ = 'No matching safe next action is grounded in this observation, or required input is missing. Do not guess.';
     if (allowDone) {
@@ -328,7 +328,7 @@ export async function executeActOp(
         traj.normalize,
         traj.repairEngine ? { engine: traj.repairEngine, minConfidence: traj.minRepairConfidence } : undefined,
       );
-      if (attempt.completed && attempt.steps[0]) {
+      if ((attempt.status === 'verified' || attempt.status === 'unverified') && attempt.steps[0]) {
         if (attempt.repairedSteps > 0 && traj.record) {
           await traj.store.set(actKey, extractTrajectory(actKey, instructionOrPlan, startURL, attempt.steps, traj.normalize));
         }

@@ -1,7 +1,8 @@
 import { createHash } from 'node:crypto';
 import { BrowserError } from './errors.js';
-import { loopback, setting, workersAiModel } from './decision.js';
+import { setting, workersAiModel } from './decision.js';
 import type { ScreenResult } from './screen.js';
+import { createNoRedirectFetch, validateEndpointURL } from './url-policy.js';
 
 /**
  * Opt-in itemized screen judging: one viewport capture (plus optional page text or HTML) is sent with many
@@ -60,6 +61,11 @@ const probability = (value: unknown, name: string) => {
   if (typeof value !== 'number' || !Number.isFinite(value) || value < 0 || value > 1) throw new BrowserError('INVALID_ARGUMENT', `${name} must be a number from 0 to 1.`);
   return value;
 };
+const judgedProbability = (value: unknown, id: string): number => {
+  if (typeof value !== 'number' || !Number.isFinite(value)) throw new BrowserError('INVALID_DECISION', `The screen judge returned no probability for item ${id}.`);
+  if (value < 0 || value > 1) throw new BrowserError('INVALID_DECISION', `The screen judge returned an out-of-range probability (${value}) for item ${id}; expected a number between 0 and 1.`);
+  return value;
+};
 export function validateJudgeRequest(request: ScreenJudgeRequest) {
   if (!request || typeof request !== 'object' || !request.items || typeof request.items !== 'object') throw new BrowserError('INVALID_ARGUMENT', 'screenJudge needs items.');
   const ids = Object.keys(request.items);
@@ -83,9 +89,10 @@ export class SystemOneScreenJudge implements ScreenJudge {
   readonly #url: string; readonly #model: string; readonly #workers: boolean;
   readonly #fetch: typeof globalThis.fetch; readonly #timeoutMs: number;
   constructor(options: ScreenJudgeOptions) {
-    const url = URL.parse(setting(options?.baseURL) ?? '');
-    if (!url || !['http:', 'https:'].includes(url.protocol)) throw new BrowserError('CONFIG', 'The screen judge baseURL must be an HTTP(S) URL.');
-    if (url.protocol === 'http:' && !loopback(url.hostname)) throw new BrowserError('CONFIG', 'The screen judge must use HTTPS, or HTTP to a loopback host.');
+    const url = validateEndpointURL(setting(options?.baseURL), {
+      label: 'screen judge',
+      insecureMessage: 'The screen judge must use HTTPS, or HTTP to a loopback host.',
+    });
     const workers = workersAiModel(url);
     const model = setting(options.model) ?? workers;
     if (!model) throw new BrowserError('CONFIG', 'The screen judge needs model unless baseURL is a Workers AI run URL.');
@@ -94,7 +101,7 @@ export class SystemOneScreenJudge implements ScreenJudge {
     this.#apiKey = setting(options.apiKey);
     if (this.#workers && !this.#apiKey) throw new BrowserError('CONFIG', 'A Workers AI run URL needs a Cloudflare API token in apiKey.');
     this.defaultThreshold = probability(options.threshold ?? 0.5, 'threshold');
-    this.#fetch = options.fetch ?? globalThis.fetch;
+    this.#fetch = createNoRedirectFetch(options.fetch);
     this.#timeoutMs = options.timeoutMs ?? 30_000;
   }
   async judge(input: ScreenJudgeInput, options: { signal?: AbortSignal } = {}) {
@@ -118,9 +125,7 @@ export class SystemOneScreenJudge implements ScreenJudge {
     if (!answer || !answers) throw new BrowserError('INVALID_DECISION', 'The screen judge returned no answers.');
     const probabilities: Record<string, number> = {};
     for (const id of Object.keys(input.items)) {
-      const value = answers[id]?.noul;
-      if (typeof value !== 'number' || !Number.isFinite(value)) throw new BrowserError('INVALID_DECISION', `The screen judge returned no probability for item ${id}.`);
-      probabilities[id] = Math.min(1, Math.max(0, value));
+      probabilities[id] = judgedProbability(answers[id]?.noul, id);
     }
     return { probabilities, ...(answer.model ? { model: String(answer.model) } : {}), ...(answer.usage && typeof answer.usage === 'object' ? { usage: answer.usage as Record<string, unknown> } : {}) };
   }
@@ -149,8 +154,7 @@ export async function judgeFromScreen(
   options.signal?.throwIfAborted();
   const result: ScreenJudgeResult['items'] = {};
   for (const id of Object.keys(items)) {
-    const p = out.probabilities?.[id];
-    if (typeof p !== 'number' || !Number.isFinite(p)) throw new BrowserError('INVALID_DECISION', `The screen judge returned no probability for item ${id}.`);
+    const p = judgedProbability(out.probabilities?.[id], id);
     result[id] = { probability: p, threshold: thresholds[id]!, passed: p >= thresholds[id]! };
   }
   const failed = Object.keys(result).filter(id => !result[id]!.passed);

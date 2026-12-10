@@ -25,6 +25,7 @@ const REPO_ROOT = path.resolve(import.meta.dirname, '..');
 const PURE_LEAF_AND_LAB_MODULES = [
   'src/types.ts',
   'src/errors.ts',
+  'src/url-policy.ts',
   'src/safety-policy.ts',
   'src/safety-policy-core.ts',
   'src/redact.ts',
@@ -323,6 +324,20 @@ await check('secret-encapsulation', () => {
     1,
     'mutation check: secret-encapsulation must fail when #private class field is missing or only in a comment',
   );
+});
+
+await check('optional-sdk-isolation', () => {
+  const sdkImportRe = /['"]@typesafe-ai\/sdk(?:\/[^'"]*)?['"]/;
+  const leakedSrc = srcFiles.filter(file => file !== 'src/decision.ts' && sdkImportRe.test(readFileSync(path.join(REPO_ROOT, file), 'utf8')));
+  assert.deepEqual(leakedSrc, [], `Only src/decision.ts may reference @typesafe-ai/sdk, found: ${leakedSrc.join(', ')}`);
+
+  const pkg = JSON.parse(readFileSync(path.join(REPO_ROOT, 'package.json'), 'utf8'));
+  const dtsFiles = new Set(['dist/decision.d.ts']);
+  for (const target of Object.values(pkg.exports)) {
+    if (typeof target !== 'string' && target.types) dtsFiles.add(target.types.replace(/^\.\//, ''));
+  }
+  const leakedDts = [...dtsFiles].filter(file => sdkImportRe.test(readFileSync(path.join(REPO_ROOT, file), 'utf8')));
+  assert.deepEqual(leakedDts, [], `Public .d.ts files must not import optional @typesafe-ai/sdk, found: ${leakedDts.join(', ')}`);
 });
 
 let commandCount = 0;
