@@ -1,15 +1,61 @@
 #!/usr/bin/env node
+import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
-import { checkRepoLongFileRatchet } from './rails/long-file-ratchet.mjs';
+import {
+  PROD_MAX_LINES,
+  TEST_MAX_LINES,
+  checkRepoLongFileRatchet,
+  validateLongFileBaseline,
+} from './rails/long-file-ratchet.mjs';
 import { findLintSuppressions, trackedFiles } from './rails/source-scanner.mjs';
 
 const REPO_ROOT = path.resolve(import.meta.dirname, '..');
 const failures = [];
 
+function runSelfChecks() {
+  const templateBypass = 'const msg = `hello ${/* @ts-ignore */ 1}`;';
+  assert.equal(
+    findLintSuppressions('synthetic/template.ts', templateBypass).length,
+    1,
+    'mutation check: must catch suppression inside template expression',
+  );
+
+  const regexBypass = "function f() { return /'/; // biome-ignore lint/suspicious/noExplicitAny: bypass\n}";
+  assert.equal(
+    findLintSuppressions('synthetic/regex.ts', regexBypass).length,
+    1,
+    'mutation check: must catch suppression after keyword-preceded regex literal',
+  );
+
+  const stringLiteral = "const ok = '// @ts-ignore biome-ignore eslint-disable oxlint-disable';";
+  assert.equal(
+    findLintSuppressions('synthetic/string.ts', stringLiteral).length,
+    0,
+    'mutation check: must not flag suppression text inside string literals',
+  );
+
+  assert.throws(
+    () => validateLongFileBaseline({ limits: { prod: PROD_MAX_LINES + 1, test: TEST_MAX_LINES }, longFile: {} }),
+    /limits\.prod/,
+    'mutation check: must reject inflated limits.prod',
+  );
+  assert.throws(
+    () => validateLongFileBaseline({ limits: { prod: PROD_MAX_LINES, test: TEST_MAX_LINES + 1 }, longFile: {} }),
+    /limits\.test/,
+    'mutation check: must reject inflated limits.test',
+  );
+}
+
+try {
+  runSelfChecks();
+} catch (error) {
+  failures.push(`self-check: ${error instanceof Error ? error.message : String(error)}`);
+}
+
 const files = trackedFiles(
   REPO_ROOT,
-  rel => /^(?:src|scripts)\/.*\.[cm]?[jt]s$/.test(rel) && !rel.endsWith('.d.ts'),
+  rel => /^(?:src|scripts|test|examples)\/.*\.[cm]?[jt]s$/.test(rel) && !rel.endsWith('.d.ts'),
 );
 
 for (const file of files) {
@@ -19,13 +65,21 @@ for (const file of files) {
   }
 }
 
-const ratchet = checkRepoLongFileRatchet(REPO_ROOT);
-for (const msg of ratchet.growth) failures.push(`long-file-growth: ${msg}`);
-for (const msg of ratchet.drift) failures.push(`long-file-drift: ${msg}`);
+try {
+  const ratchet = checkRepoLongFileRatchet(REPO_ROOT);
+  for (const msg of ratchet.growth) failures.push(`long-file-growth: ${msg}`);
+  for (const msg of ratchet.drift) failures.push(`long-file-drift: ${msg}`);
 
-if (failures.length > 0) {
+  if (failures.length > 0) {
+    console.error('Lint policy checks failed:\n' + failures.map(f => `  - ${f}`).join('\n'));
+    process.exit(1);
+  }
+
+  console.log(
+    `lint:policy passed (${files.length} src/scripts/test/examples files checked for zero suppressions, ${ratchet.fileCount} files checked by long-file ratchet, self-checks verified).`,
+  );
+} catch (error) {
+  failures.push(`long-file-ratchet: ${error instanceof Error ? error.message : String(error)}`);
   console.error('Lint policy checks failed:\n' + failures.map(f => `  - ${f}`).join('\n'));
   process.exit(1);
 }
-
-console.log(`lint:policy passed (${files.length} src/scripts checked for zero suppressions, ${ratchet.fileCount} files checked by long-file ratchet).`);

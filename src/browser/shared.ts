@@ -1,15 +1,15 @@
 import { isDeepStrictEqual } from 'node:util';
 import type { Page } from 'playwright-core';
 import type { EntryType } from '@typesafe-ai/sdk';
-import { CachedDecisionEngine, JsonFileDecisionCache, type CacheNormalizeOptions } from '../cache-key.js';
+import { CachedDecisionEngine, type CacheNormalizeOptions } from '../cache-key.js';
 import type { DecisionEngine } from '../decision.js';
 import { BrowserError, browserError, diagnostic, obscuredTarget } from '../errors.js';
 import { flattenInputs } from '../bindings.js';
 import type { Captured } from '../observation.js';
 import type { PendingCommitState, ResolvedInput } from '../runner.js';
-import { SqliteDecisionCache, SqliteTrajectoryStore, isSqlitePath } from '../sqlite-store.js';
-import { JsonFileTrajectoryStore, type TrajectoryStore } from '../trajectory.js';
+import type { TrajectoryStore } from '../trajectory.js';
 import type { ActionPlan, BrowserOptions, GoalCheckpoint, OperationOptions, RunOptions, RunResult, RunValue } from '../types.js';
+import { requireNodeRuntime } from './runtime-adapters.js';
 
 export interface Operation {
   signal: AbortSignal;
@@ -93,8 +93,8 @@ export function wrapDecisionCache(
 ): DecisionEngine {
   const cacheFile = options.decisionCacheFile?.trim() || process.env.JEV_DECISION_CACHE_FILE?.trim();
   if (!cacheFile || base instanceof CachedDecisionEngine) return base;
-  const store = isSqlitePath(cacheFile) ? new SqliteDecisionCache(cacheFile) : new JsonFileDecisionCache(cacheFile);
-  if ('close' in store) ownedStores.push(store);
+  const store = requireNodeRuntime('decisionCacheFile').createDecisionCacheStore(cacheFile);
+  if (store.close) ownedStores.push({ close: () => store.close!() });
   return new CachedDecisionEngine(base, { store });
 }
 
@@ -112,10 +112,8 @@ export function resolveTrajectoryConfig(
   let defaultTraj: TrajectoryStore | undefined;
   if (!override && defaultTrajFile) {
     if (!state.getDefault()) {
-      const store = isSqlitePath(defaultTrajFile)
-        ? new SqliteTrajectoryStore(defaultTrajFile)
-        : new JsonFileTrajectoryStore(defaultTrajFile);
-      if ('close' in store) state.ownedStores.push(store);
+      const store = requireNodeRuntime('trajectoryFile').createTrajectoryStore(defaultTrajFile);
+      if (store.close) state.ownedStores.push({ close: () => store.close!() });
       state.setDefault(store);
     }
     defaultTraj = state.getDefault();

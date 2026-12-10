@@ -1,6 +1,7 @@
 import { execFileSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
+import { parseSync } from 'oxc-parser';
 
 export const SUPPRESSION_DIRECTIVE_RE =
   /\b(?:biome-ignore(?:-(?:start|end))?|eslint-disable(?:-(?:next-)?line)?|oxlint-disable(?:-(?:next-)?line)?)\b|@ts-(?:ignore|nocheck|expect-error)\b/;
@@ -15,206 +16,241 @@ export function trackedFiles(repoRoot, filter = () => true) {
     .sort();
 }
 
-/**
- * Lexes JS/TS source into comment tokens and code-only text (with comments and
- * string/template/regex literals masked to spaces while preserving line numbers).
- */
-export function scanSource(source) {
-  const comments = [];
-  const codeChars = [];
-  const len = source.length;
-  let i = 0;
-  let line = 1;
-  let prevNonSpace = '';
-
-  const pushSpace = ch => {
-    codeChars.push(ch === '\n' ? '\n' : ' ');
-    if (ch === '\n') line += 1;
-  };
-
-  while (i < len) {
-    const ch = source[i];
-    const next = source[i + 1];
-
-    if (ch === '/' && next === '/') {
-      const start = i;
-      const startLine = line;
-      while (i < len && source[i] !== '\n') {
-        codeChars.push(' ');
-        i += 1;
-      }
-      comments.push({ line: startLine, text: source.slice(start, i) });
-      continue;
-    }
-
-    if (ch === '/' && next === '*') {
-      const start = i;
-      const startLine = line;
-      pushSpace(source[i++]);
-      pushSpace(source[i++]);
-      while (i < len && !(source[i] === '*' && source[i + 1] === '/')) {
-        pushSpace(source[i++]);
-      }
-      if (i < len) {
-        pushSpace(source[i++]);
-        pushSpace(source[i++]);
-      }
-      comments.push({ line: startLine, text: source.slice(start, i) });
-      continue;
-    }
-
-    if (ch === "'" || ch === '"') {
-      const quote = ch;
-      pushSpace(source[i++]);
-      while (i < len) {
-        const c = source[i];
-        if (c === '\\' && i + 1 < len) {
-          pushSpace(source[i++]);
-          pushSpace(source[i++]);
-          continue;
-        }
-        pushSpace(source[i++]);
-        if (c === quote) break;
-      }
-      prevNonSpace = quote;
-      continue;
-    }
-
-    if (ch === '`') {
-      pushSpace(source[i++]);
-      let depth = 0;
-      while (i < len) {
-        const c = source[i];
-        if (c === '\\' && i + 1 < len) {
-          pushSpace(source[i++]);
-          pushSpace(source[i++]);
-          continue;
-        }
-        if (c === '$' && source[i + 1] === '{') {
-          depth += 1;
-          pushSpace(source[i++]);
-          pushSpace(source[i++]);
-          continue;
-        }
-        if (depth > 0 && c === '}') {
-          depth -= 1;
-          pushSpace(source[i++]);
-          continue;
-        }
-        if (depth === 0 && c === '`') {
-          pushSpace(source[i++]);
-          break;
-        }
-        pushSpace(source[i++]);
-      }
-      prevNonSpace = '`';
-      continue;
-    }
-
-    if (ch === '/' && next !== '/' && next !== '*' && /[\s(=,:;!&|?{[\n+\-*%^~<>]/.test(prevNonSpace || '(')) {
-      let j = i + 1;
-      let inClass = false;
-      let closed = false;
-      while (j < len && source[j] !== '\n') {
-        if (source[j] === '\\') {
-          j += 2;
-          continue;
-        }
-        if (source[j] === '[') inClass = true;
-        else if (source[j] === ']') inClass = false;
-        else if (source[j] === '/' && !inClass) {
-          closed = true;
-          j += 1;
-          while (j < len && /[a-z]/i.test(source[j])) j += 1;
-          break;
-        }
-        j += 1;
-      }
-      if (closed) {
-        while (i < j) pushSpace(source[i++]);
-        prevNonSpace = '/';
-        continue;
-      }
-    }
-
-    codeChars.push(ch);
-    if (ch === '\n') line += 1;
-    else if (!/\s/.test(ch)) prevNonSpace = ch;
-    i += 1;
+export function parseSource(file, source) {
+  const parsed = parseSync(file, source, {
+    sourceType: file.endsWith('.cjs') ? 'script' : 'module',
+  });
+  if (parsed.errors.length > 0) {
+    const details = parsed.errors.map(e => e.message).join('; ');
+    throw new Error(`Failed to parse ${file}: ${details}`);
   }
+  return parsed;
+}
 
-  return { comments, codeOnly: codeChars.join('') };
+function buildLineStarts(source) {
+  const starts = [0];
+  for (let i = 0; i < source.length; i += 1) {
+    if (source.charCodeAt(i) === 10) starts.push(i + 1);
+  }
+  return starts;
+}
+
+function lineNumberAt(lineStarts, offset) {
+  let lo = 0;
+  let hi = lineStarts.length - 1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >>> 1;
+    if (lineStarts[mid] <= offset) lo = mid + 1;
+    else hi = mid - 1;
+  }
+  return hi + 1;
+}
+
+function walkAst(node, visit) {
+  if (!node || typeof node !== 'object') return;
+  if (Array.isArray(node)) {
+    for (const item of node) walkAst(item, visit);
+    return;
+  }
+  if (typeof node.type === 'string') {
+    visit(node);
+  }
+  for (const key of Object.keys(node)) {
+    if (key === 'type' || key === 'start' || key === 'end') continue;
+    const child = node[key];
+    if (child && typeof child === 'object') walkAst(child, visit);
+  }
+}
+
+function unwrapExpr(node) {
+  let current = node;
+  while (
+    current &&
+    (current.type === 'ParenthesizedExpression' ||
+      current.type === 'TSAsExpression' ||
+      current.type === 'TSSatisfiesExpression' ||
+      current.type === 'TSTypeAssertion' ||
+      current.type === 'TSNonNullExpression' ||
+      current.type === 'ChainExpression')
+  ) {
+    current = current.expression;
+  }
+  return current;
+}
+
+function extractStaticString(node) {
+  const expr = unwrapExpr(node);
+  if (!expr) return undefined;
+  if (expr.type === 'Literal' && typeof expr.value === 'string') {
+    return expr.value;
+  }
+  if (expr.type === 'TemplateLiteral' && expr.expressions.length === 0 && expr.quasis.length === 1) {
+    const quasi = expr.quasis[0];
+    return quasi.value.cooked ?? quasi.value.raw;
+  }
+  return undefined;
+}
+
+function memberPropertyName(node) {
+  if (!node || node.type !== 'MemberExpression') return undefined;
+  if (!node.computed && node.property?.type === 'Identifier') return node.property.name;
+  if (node.computed) return extractStaticString(node.property);
+  return undefined;
+}
+
+function isCreateRequireCall(node) {
+  const expr = unwrapExpr(node);
+  if (!expr || expr.type !== 'CallExpression') return false;
+  const callee = unwrapExpr(expr.callee);
+  if (!callee) return false;
+  if (callee.type === 'Identifier' && callee.name === 'createRequire') return true;
+  return memberPropertyName(callee) === 'createRequire';
 }
 
 export function findLintSuppressions(file, source) {
-  const { comments } = scanSource(source);
+  const parsed = parseSource(file, source);
+  const lineStarts = buildLineStarts(source);
   const hits = [];
-  for (const comment of comments) {
-    if (SUPPRESSION_DIRECTIVE_RE.test(comment.text)) {
-      hits.push({ file, line: comment.line, text: comment.text.trim().split('\n')[0] });
+  for (const comment of parsed.comments) {
+    if (SUPPRESSION_DIRECTIVE_RE.test(comment.value)) {
+      const raw = source.slice(comment.start, comment.end).trim().split('\n')[0];
+      hits.push({ file, line: lineNumberAt(lineStarts, comment.start), text: raw });
     }
   }
   return hits;
 }
 
-
-function stripCommentsOnly(source) {
-  let out = '';
-  let i = 0;
-  const len = source.length;
-  while (i < len) {
-    const ch = source[i];
-    const next = source[i + 1];
-    if (ch === '/' && next === '/') {
-      while (i < len && source[i] !== '\n') i += 1;
-      continue;
+export function hasPrivateClassField(file, source, fieldName) {
+  const parsed = parseSource(file, source);
+  let found = false;
+  walkAst(parsed.program, node => {
+    if (found) return;
+    if (
+      node.type === 'PropertyDefinition' &&
+      node.key?.type === 'PrivateIdentifier' &&
+      node.key.name === fieldName
+    ) {
+      found = true;
     }
-    if (ch === '/' && next === '*') {
-      i += 2;
-      while (i < len && !(source[i] === '*' && source[i + 1] === '/')) {
-        if (source[i] === '\n') out += '\n';
-        i += 1;
-      }
-      i += 2;
-      continue;
-    }
-    out += ch;
-    i += 1;
-  }
-  return out;
+  });
+  return found;
 }
 
 export function parseModuleImports(file, source) {
-  const clean = stripCommentsOnly(source);
+  const parsed = parseSource(file, source);
+  const lineStarts = buildLineStarts(source);
   const staticRuntime = new Set();
   const dynamicRuntime = new Set();
   const typeOnly = new Set();
+  const unresolvedDynamic = [];
+  const createRequireAliases = new Set();
 
   const resolveSpec = spec => {
     if (!spec.startsWith('.')) return spec;
     return path.posix.normalize(path.posix.join(path.posix.dirname(file), spec)).replace(/\.js$/, '.ts');
   };
 
-  for (const m of clean.matchAll(/^\s*(?:import|export)\s+(type\s+)?([\s\S]*?)\s+from\s+['"]([^'"]+)['"]/gm)) {
-    const isTopType = Boolean(m[1]);
-    const clause = m[2].trim();
-    const spec = resolveSpec(m[3]);
-    let allNamedType = false;
-    if (!isTopType && clause.startsWith('{') && clause.endsWith('}')) {
-      const items = clause.slice(1, -1).split(',').map(s => s.trim()).filter(Boolean);
-      allNamedType = items.length > 0 && items.every(item => /^type\s+/.test(item));
+  const recordDynamicArg = (arg, callNode, kind) => {
+    const lit = extractStaticString(arg);
+    if (lit !== undefined) {
+      dynamicRuntime.add(resolveSpec(lit));
+      return;
     }
-    if (isTopType || allNamedType) typeOnly.add(spec);
-    else staticRuntime.add(spec);
-  }
+    unresolvedDynamic.push({
+      file,
+      line: lineNumberAt(lineStarts, callNode.start),
+      kind,
+      expression: arg ? source.slice(arg.start, arg.end).trim() : '<missing>',
+    });
+  };
 
-  for (const m of clean.matchAll(/^\s*import\s+['"]([^'"]+)['"]/gm)) {
-    staticRuntime.add(resolveSpec(m[1]));
-  }
+  // First pass: collect local bindings created by createRequire(...)
+  walkAst(parsed.program, node => {
+    if (node.type === 'VariableDeclarator' && node.id?.type === 'Identifier' && isCreateRequireCall(node.init)) {
+      createRequireAliases.add(node.id.name);
+    }
+  });
 
-  for (const m of clean.matchAll(/\bimport\s*\(\s*['"]([^'"]+)['"]\s*\)/g)) {
-    dynamicRuntime.add(resolveSpec(m[1]));
-  }
+  // Second pass: extract static, type-only, dynamic, and indirect runtime imports
+  walkAst(parsed.program, node => {
+    if (node.type === 'ImportDeclaration') {
+      const spec = resolveSpec(node.source.value);
+      const isType =
+        node.importKind === 'type' ||
+        (node.specifiers.length > 0 && node.specifiers.every(s => s.importKind === 'type'));
+      if (isType) typeOnly.add(spec);
+      else staticRuntime.add(spec);
+      return;
+    }
+
+    if (node.type === 'ExportNamedDeclaration' && node.source) {
+      const spec = resolveSpec(node.source.value);
+      const isType =
+        node.exportKind === 'type' ||
+        (node.specifiers.length > 0 && node.specifiers.every(s => s.exportKind === 'type'));
+      if (isType) typeOnly.add(spec);
+      else staticRuntime.add(spec);
+      return;
+    }
+
+    if (node.type === 'ExportAllDeclaration') {
+      const spec = resolveSpec(node.source.value);
+      if (node.exportKind === 'type') typeOnly.add(spec);
+      else staticRuntime.add(spec);
+      return;
+    }
+
+    if (node.type === 'TSImportEqualsDeclaration') {
+      const ref = node.moduleReference;
+      if (ref?.type === 'TSExternalModuleReference') {
+        const lit = extractStaticString(ref.expression);
+        if (lit !== undefined) {
+          if (node.importKind === 'type') typeOnly.add(resolveSpec(lit));
+          else staticRuntime.add(resolveSpec(lit));
+        }
+      }
+      return;
+    }
+
+    if (node.type === 'ImportExpression') {
+      recordDynamicArg(node.source, node, 'import()');
+      return;
+    }
+
+    if (node.type === 'CallExpression') {
+      const callee = unwrapExpr(node.callee);
+      if (!callee) return;
+
+      if (callee.type === 'Identifier' && callee.name === 'require') {
+        recordDynamicArg(node.arguments[0], node, 'require()');
+        return;
+      }
+
+      if (callee.type === 'Identifier' && createRequireAliases.has(callee.name)) {
+        recordDynamicArg(node.arguments[0], node, 'createRequire()');
+        return;
+      }
+
+      if (isCreateRequireCall(callee)) {
+        recordDynamicArg(node.arguments[0], node, 'createRequire()');
+        return;
+      }
+
+      if (callee.type === 'MemberExpression') {
+        const prop = memberPropertyName(callee);
+        if (prop === 'getBuiltinModule') {
+          recordDynamicArg(node.arguments[0], node, 'process.getBuiltinModule()');
+          return;
+        }
+        if (prop === 'resolve') {
+          const obj = unwrapExpr(callee.object);
+          if (isCreateRequireCall(obj) || (obj?.type === 'Identifier' && createRequireAliases.has(obj.name))) {
+            recordDynamicArg(node.arguments[0], node, 'createRequire().resolve()');
+          }
+        }
+      }
+    }
+  });
 
   return {
     staticRuntime: [...staticRuntime].sort(),
@@ -222,20 +258,29 @@ export function parseModuleImports(file, source) {
     runtime: [...new Set([...staticRuntime, ...dynamicRuntime])].sort(),
     typeOnly: [...typeOnly].sort(),
     all: [...new Set([...staticRuntime, ...dynamicRuntime, ...typeOnly])].sort(),
+    unresolvedDynamic,
   };
 }
 
 export function buildImportGraph(files, readFile) {
   const staticRuntime = new Map();
+  const dynamicRuntime = new Map();
   const runtime = new Map();
+  const typeOnly = new Map();
   const all = new Map();
+  const unresolvedDynamic = new Map();
   for (const file of files) {
     const parsed = parseModuleImports(file, readFile(file));
     staticRuntime.set(file, parsed.staticRuntime);
+    dynamicRuntime.set(file, parsed.dynamicRuntime);
     runtime.set(file, parsed.runtime);
+    typeOnly.set(file, parsed.typeOnly);
     all.set(file, parsed.all);
+    if (parsed.unresolvedDynamic.length > 0) {
+      unresolvedDynamic.set(file, parsed.unresolvedDynamic);
+    }
   }
-  return { staticRuntime, runtime, all };
+  return { staticRuntime, dynamicRuntime, runtime, typeOnly, all, unresolvedDynamic };
 }
 
 export function buildRepoImportGraph(repoRoot, files) {
