@@ -44,3 +44,19 @@ export { matchesAllowedDomain, loadSafetyPolicyFile, checkStorageStateFreshness,
 export type { BlockedRequestRule, SafetyPolicy, BlockedPolicyEvent, StorageStateFreshness } from './safety-policy.js';
 export type { HealEvent } from './trajectory.js';
 export type { PerfBudgets, ServerTimingMetric } from './perf-audit.js';
+export { ActorSessionPool, DEFAULT_ACTOR_ID } from './replay/actor-pool.js';
+export type {
+  ActorBrowserOptions,
+  ActorSession,
+  ActorSessionPoolMode,
+  ActorSessionPoolOptions,
+  FixedMapActorPoolOptions,
+  IsolatedContextActorPoolOptions,
+  ReplayStepContext,
+  ReplayStepOutcome,
+  ReplayTrace,
+  ReplayTraceStep,
+  SharedContextActorPoolOptions,
+  SinglePageActorPoolOptions,
+} from './replay/actor-pool.js';
+

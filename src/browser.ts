@@ -20,7 +20,7 @@ import type { TrajectoryStore } from './trajectory.js';
 import type { ActionPlan, ActOptions, ActResult, BrowserLaunchOptions, BrowserOptions, DiagnoseResult, ExtractOptions, ExtractResult, FindElementsQuery, FindElementsResult, OperationOptions, ReadPageResult, ResumeOptions, RunOptions, RunResult, SemanticCompareOptions, SemanticComparisonRequest, SemanticComparisonResult, SemanticLocateOptions, SemanticTarget, Snapshot, WebMcpToolInfo } from './types.js';
 import { chooseActionOp, executeActOp, executeCapturedOp, type ActionExecutionHost } from './browser/action-execution.js';
 import { releaseContinuationPages, resumeGoalOp, runGoalOp, storeContinuation, type GoalRunnerHost } from './browser/goal-runner.js';
-import { installNetworkPolicies, validateNavigationURL } from './browser/launch-and-policy.js';
+import { getManagedContextPolicy, hasNetworkOrGpuPolicy, installNetworkPolicies, validateNavigationURL } from './browser/launch-and-policy.js';
 import { getNodeRuntime, requireNodeRuntime } from './browser/runtime-adapters.js';
 import { buildDiagnoseResult, captureAnnotatedScreenshot, executeWebMcp, extractPageContent, filterSnapshotElements, runPerfAuditOp, type TakeScreenshotRequest } from './browser/page-inspection.js';
 import { ensureScreenController, runScreenOp, screenDecideOp, screenJudgeOp, type ScreenOpsHost } from './browser/screen-ops.js';
@@ -95,13 +95,19 @@ export class JevBrowser {
       },
       this.options,
     );
-    if (this.options.blockResources?.length || this.options.allowedDomains?.length || this.options.safetyPolicy || this.options.gpuInspect || this.options.gpu) {
+    if (hasNetworkOrGpuPolicy(this.options)) {
       this.policyReady = this.setupNetworkPolicies();
       void this.policyReady.catch(() => undefined);
     }
   }
 
   private async setupNetworkPolicies(): Promise<void> {
+    const managed = getManagedContextPolicy(this.page.context());
+    if (managed) {
+      const installed = await managed;
+      this.redirectGuard = installed.redirectGuard;
+      return;
+    }
     const installed = await installNetworkPolicies(this.page, this.options, event => this.recordBlocked(event));
     this.redirectGuard = installed.redirectGuard;
     this.policyRouteCleanup = installed.cleanup;

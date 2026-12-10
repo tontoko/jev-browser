@@ -59,6 +59,11 @@ export class RedirectGuard {
    */
   static async install(context: BrowserContext, policy: RedirectPolicy, onBlocked: (event: BlockedPolicyEvent) => void, acceptUnverified: boolean, engine: string): Promise<RedirectGuard | undefined> {
     if (!hasRedirectPolicy(policy)) return undefined;
+    if (context.pages().length === 0 && engine !== 'chromium') {
+      if (acceptUnverified) return undefined;
+      const configured = [...(policy.allowedDomains.length ? ['allowedDomains'] : []), ...(policy.safetyPolicy ? ['safetyPolicy'] : [])].join(' and ');
+      throw new BrowserError('CONFIG', `${configured} cannot check HTTP redirect hops on ${engine}: this browser cannot pause them, so a redirect from an allowed page could reach a blocked URL unverified. Use chromium, or set allowUnverifiedRedirects: true (CLI --allow-unverified-redirects) to accept that.`);
+    }
     const guard = new RedirectGuard(context, policy, onBlocked);
     try { for (const page of context.pages()) await guard.guardPage(page); }
     catch (error) {

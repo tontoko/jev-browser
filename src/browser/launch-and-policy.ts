@@ -1,4 +1,4 @@
-import type { Page, Route } from 'playwright-core';
+import type { BrowserContext, Page, Route } from 'playwright-core';
 import { BrowserError } from '../errors.js';
 import { GPU_INSPECT_INIT_SCRIPT } from '../gpu-lab.js';
 import { publicURL } from '../observation.js';
@@ -6,17 +6,78 @@ import { RedirectGuard, hasRedirectPolicy, policyDenies, type RedirectPolicy } f
 import type { BlockedPolicyEvent } from '../safety-policy-core.js';
 import type { BrowserLaunchOptions, BrowserOptions } from '../types.js';
 
+export interface InstalledNetworkPolicies {
+  redirectGuard?: RedirectGuard;
+  cleanup?: () => Promise<void>;
+}
+
+interface ManagedContextPolicyEntry {
+  ready: Promise<InstalledNetworkPolicies>;
+}
+
+const managedContextPolicies = new WeakMap<BrowserContext, ManagedContextPolicyEntry>();
+
+export function hasNetworkOrGpuPolicy(options: Omit<BrowserOptions, 'page'> | undefined): boolean {
+  if (!options) return false;
+  return Boolean(
+    options.blockResources?.length ||
+      options.allowedDomains?.length ||
+      options.safetyPolicy ||
+      options.gpuInspect ||
+      options.gpu,
+  );
+}
+
+export function getManagedContextPolicy(context: BrowserContext): Promise<InstalledNetworkPolicies> | undefined {
+  return managedContextPolicies.get(context)?.ready;
+}
+
+export function installContextNetworkPolicies(
+  context: BrowserContext,
+  options: Omit<BrowserOptions, 'page'>,
+  recordBlocked: (event: BlockedPolicyEvent) => void,
+): { ready: Promise<InstalledNetworkPolicies>; cleanup: () => Promise<void> } {
+  const existing = managedContextPolicies.get(context);
+  if (existing) {
+    return {
+      ready: existing.ready,
+      cleanup: async () => undefined,
+    };
+  }
+  const ready = installPoliciesForContext(context, options, recordBlocked);
+  void ready.catch(() => undefined);
+  const entry: ManagedContextPolicyEntry = { ready };
+  managedContextPolicies.set(context, entry);
+  return {
+    ready,
+    cleanup: async () => {
+      if (managedContextPolicies.get(context) === entry) {
+        managedContextPolicies.delete(context);
+      }
+      const installed = await ready.catch(() => undefined);
+      await installed?.cleanup?.();
+    },
+  };
+}
+
 export async function installNetworkPolicies(
   page: Page,
   options: BrowserOptions,
   recordBlocked: (event: BlockedPolicyEvent) => void,
-): Promise<{ redirectGuard?: RedirectGuard; cleanup?: () => Promise<void> }> {
+): Promise<InstalledNetworkPolicies> {
+  return installPoliciesForContext(page.context(), options, recordBlocked);
+}
+
+async function installPoliciesForContext(
+  context: BrowserContext,
+  options: Omit<BrowserOptions, 'page'>,
+  recordBlocked: (event: BlockedPolicyEvent) => void,
+): Promise<InstalledNetworkPolicies> {
   const blocked = new Set<string>(options.blockResources ?? []);
   const policy: RedirectPolicy = {
     allowedDomains: options.allowedDomains?.filter(Boolean) ?? [],
     safetyPolicy: options.safetyPolicy,
   };
-  const context = page.context();
   if (options.gpuInspect || options.gpu) {
     await context.addInitScript({ content: GPU_INSPECT_INIT_SCRIPT }).catch(() => undefined);
   }
