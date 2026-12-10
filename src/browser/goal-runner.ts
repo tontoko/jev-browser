@@ -271,7 +271,8 @@ async function executeGoalOp(
   let replayedAppliedInputs: string[] = [];
   let result: RunResult | undefined;
   let failure: BrowserError | undefined;
-  if (trajStore && trajKey) {
+  const hasDeterministicOracle = Boolean(options.until || options.expect);
+  if (trajStore && trajKey && hasDeterministicOracle) {
     const saved = await trajStore.get(trajKey);
     if (saved && saved.steps.length) {
       const replayStart = performance.now();
@@ -286,11 +287,13 @@ async function executeGoalOp(
       const replayMs = performance.now() - replayStart;
       replayedSteps = attempt.steps;
       replayedAppliedInputs = attempt.appliedInputPaths;
-      if (attempt.completed) {
+      if (attempt.status === 'verified') {
         result = buildReplayedRunResult(
           trajKey,
           attempt.steps,
           options,
+          attempt.verification,
+          attempt.appliedInputPaths,
           replayMs,
           attempt.repairedSteps,
           attempt.repairUsage,

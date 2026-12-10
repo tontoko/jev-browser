@@ -8,6 +8,7 @@ import {
   JevBrowser,
   CachedDecisionEngine,
   MemoryDecisionCache,
+  MemoryTrajectoryStore,
   JsonFileTrajectoryStore,
   SqliteDecisionCache,
   SqliteTrajectoryStore,
@@ -15,6 +16,7 @@ import {
   normalizeTextForCache,
   normalizedCacheKey,
 } from '../dist/index.js';
+import { compareSemanticWork } from '../dist/semantic.js';
 import { engine, fixtureBrowser } from './helpers.mjs';
 
 let browser;
@@ -289,4 +291,279 @@ test('SqliteDecisionCache and SqliteTrajectoryStore persist ACID records concurr
   assert.equal(r2.replay?.hit, true);
   assert.equal(typeof r2.timings?.replayMs, 'number');
   assert.equal(calls, callsAfter1);
+});
+
+async function startApiBookingServer(t, state) {
+  const server = createServer((req, res) => {
+    if (req.method === 'POST' && req.url === '/api/bookings') {
+      state.submitCount++;
+      const chunks = [];
+      req.on('data', chunk => chunks.push(chunk));
+      req.on('end', () => {
+        if (state.statusCode >= 400) {
+          res.writeHead(state.statusCode, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ error: 'backend failed' }));
+          return;
+        }
+        res.writeHead(state.statusCode, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, id: state.submitCount }));
+      });
+      return;
+    }
+    res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+    res.end(`<!doctype html>
+      <html><body>
+        <h1>Booking Form</h1>
+        <form id="f">
+          <label>Student name <input name="student" type="text" required></label>
+          <button type="submit">Save booking</button>
+        </form>
+        <p id="out"></p>
+        <script>
+          document.getElementById('f').onsubmit = async e => {
+            e.preventDefault();
+            const fd = new FormData(e.target);
+            const r = await fetch('/api/bookings', { method: 'POST', body: JSON.stringify({ student: fd.get('student') }) });
+            document.getElementById('out').textContent = r.ok ? 'OK:' + fd.get('student') : 'ERR:' + r.status;
+          };
+        </script>
+      </body></html>`);
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  const addr = server.address();
+  return `http://127.0.0.1:${addr.port}/bookings`;
+}
+
+function makeStudentBookingDecider(counter) {
+  return {
+    async decide(request, opts) {
+      counter.calls++;
+      return engine((q, r, id) => {
+        if (id.startsWith('bind_')) {
+          return r.state.page.elements.find(e => e.name === 'Student name')?.id ?? '__none__';
+        }
+        if (id.startsWith('effect_')) return r.state.actions?.[id.slice(7)]?.kind === 'click' ? 'commit' : 'advance';
+        if (id === 'action') return c => c?.kind === 'click';
+        if (id === 'verify' || id === 'readback') return '__none__';
+        return '__none__';
+      }).decide(request, opts);
+    },
+  };
+}
+
+test('trajectory replay requires deterministic oracle, supports expectNetwork, and blocks false completion on failed backend', async t => {
+  const store = new MemoryTrajectoryStore();
+  const state = { statusCode: 201, submitCount: 0 };
+  const url = await startApiBookingServer(t, state);
+  const counter = { calls: 0 };
+  const decider = makeStudentBookingDecider(counter);
+  const page = await browser.newPage();
+  const core = new JevBrowser({ page, engine: decider });
+  t.after(async () => { await core.close(); await page.close(); });
+
+  // 1. Cold run with expectNetwork succeeds and records trajectory.
+  await page.goto(url);
+  const cold = await core.run('Fill the student name and submit.', {
+    values: { student: 'Alice' },
+    trajectory: store,
+    expectNetwork: { method: 'POST', url: '/api/bookings', status: 201 },
+    settleTimeoutMs: 500,
+    timeoutMs: 8000,
+  });
+  assert.equal(cold.status, 'complete');
+  assert.equal(cold.reason, 'verified');
+  assert.equal(cold.replay?.hit, false);
+  assert.equal(state.submitCount, 1);
+  assert.ok(counter.calls > 0);
+
+  // 2. Warm run with expectNetwork replays with zero LLM calls and caller condition verification.
+  const callsAfterCold = counter.calls;
+  await page.goto(url);
+  const warmNet = await core.run('Fill the student name and submit.', {
+    values: { student: 'Bob' },
+    trajectory: store,
+    expectNetwork: { method: 'POST', url: '/api/bookings', status: 201 },
+    settleTimeoutMs: 500,
+    timeoutMs: 8000,
+  });
+  assert.equal(warmNet.status, 'complete');
+  assert.equal(warmNet.reason, 'verified');
+  assert.equal(warmNet.verification?.source, 'caller');
+  assert.equal(warmNet.verification?.basis, 'condition');
+  assert.equal(warmNet.replay?.hit, true);
+  assert.equal(warmNet.usage?.requests, 0);
+  assert.deepEqual(warmNet.inputs, [{ path: '/student', applied: true, readback: false }]);
+  assert.equal(warmNet.matchedNetwork?.length, 1);
+  assert.equal(counter.calls, callsAfterCold, 'expectNetwork warm run must use zero LLM calls');
+  assert.equal(state.submitCount, 2);
+
+  // 3. Replay without until/expect skips zero-LLM replay (no duplicate submit) and fails closed when backend returns 500.
+  state.statusCode = 500;
+  const submitsBeforeNoOracle = state.submitCount;
+  await page.goto(url);
+  const noOracle = await core.run('Fill the student name and submit.', {
+    values: { student: 'Carol' },
+    trajectory: store,
+    settleTimeoutMs: 500,
+    timeoutMs: 8000,
+  });
+  assert.equal(noOracle.status, 'unverified', 'Oracle-less run must not falsely report complete on backend 500');
+  assert.notEqual(noOracle.reason, 'ui-readback');
+  assert.equal(noOracle.replay?.hit, false);
+  assert.equal(noOracle.replay?.replayedSteps, 0, 'Oracle-less run must skip replay before runGoal');
+  assert.equal(state.submitCount, submitsBeforeNoOracle + 1, 'Skipping replay avoids duplicate form submission');
+
+  // 4. Failed backend submission with expectNetwork fails the replay oracle and never reports complete.
+  await page.goto(url);
+  const failedNet = await core.run('Fill the student name and submit.', {
+    values: { student: 'Dave' },
+    trajectory: store,
+    expectNetwork: { method: 'POST', url: '/api/bookings', status: 201 },
+    maxSteps: 3,
+    settleTimeoutMs: 500,
+    timeoutMs: 8000,
+  });
+  assert.notEqual(failedNet.status, 'complete');
+  assert.equal(failedNet.replay?.hit, false);
+});
+
+test('single-step act() trajectory replay succeeds with zero LLM calls without until/expect', async t => {
+  const store = new MemoryTrajectoryStore();
+  const state = { statusCode: 201, submitCount: 0 };
+  const url = await startApiBookingServer(t, state);
+  let llmCalls = 0;
+  const decider = {
+    async decide(request, opts) {
+      llmCalls++;
+      return engine((q, r, id) => {
+        if (id === 'action') return c => c?.kind === 'click';
+        return '__none__';
+      }).decide(request, opts);
+    },
+  };
+  const page = await browser.newPage();
+  const core = new JevBrowser({ page, engine: decider });
+  t.after(async () => { await core.close(); await page.close(); });
+
+  await page.goto(url);
+  const act1 = await core.act('Click Save booking', { trajectory: store, timeoutMs: 8000 });
+  assert.equal(act1.status, 'executed');
+  assert.equal(llmCalls, 1);
+
+  await page.goto(url);
+  const act2 = await core.act('Click Save booking', { trajectory: store, timeoutMs: 8000 });
+  assert.equal(act2.status, 'executed');
+  assert.equal(llmCalls, 1, 'Second act() must replay with zero LLM calls');
+});
+
+test('stale cached trajectory missing a supplied input path cannot verify completion even if until is true', async t => {
+  const store = new MemoryTrajectoryStore();
+  const state = { statusCode: 201, submitCount: 0 };
+  const url = await startApiBookingServer(t, state);
+  const counter = { calls: 0 };
+  const decider = makeStudentBookingDecider(counter);
+  const page = await browser.newPage();
+  const core = new JevBrowser({ page, engine: decider });
+  t.after(async () => { await core.close(); await page.close(); });
+
+  await page.goto(url);
+  const cold = await core.run('Fill the student name and submit.', {
+    values: { student: 'Alice' },
+    trajectory: store,
+    until: async () => true,
+    settleTimeoutMs: 500,
+    timeoutMs: 8000,
+  });
+  assert.equal(cold.status, 'complete');
+  const saved = store.get(cold.replay.key);
+  assert.ok(saved && saved.steps.length >= 2);
+  // Corrupt the cached trajectory to drop the fill step (keeping only the click step).
+  const clickOnly = saved.steps.filter(step => step.kind !== 'fill');
+  store.set(cold.replay.key, { ...saved, steps: clickOnly });
+
+  const callsBefore = counter.calls;
+  await page.goto(url);
+  const warm = await core.run('Fill the student name and submit.', {
+    values: { student: 'Bob' },
+    trajectory: store,
+    until: async () => true,
+    settleTimeoutMs: 500,
+    timeoutMs: 8000,
+  });
+  assert.equal(warm.replay?.hit, false, 'Stale trajectory missing /student must not verify as a replay hit');
+  assert.ok(counter.calls > callsBefore, 'Missing supplied input must fall back to runGoal');
+  assert.deepEqual(warm.inputs, [{ path: '/student', applied: true, readback: false }]);
+});
+
+test('CachedDecisionEngine bypasses cache for semantic compare_* and source_* requests across differing dates, times, UUIDs, and tokens', async () => {
+  let innerCalls = 0;
+  const inner = {
+    async decide(req) {
+      innerCalls++;
+      const answers = {};
+      for (const [id, q] of Object.entries(req.questions)) {
+        if (id.startsWith('compare_')) {
+          const actualLine = q.instructions.split('\n').find(line => line.startsWith('Actual grounded evidence:')) ?? '';
+          const isMatch = actualLine.includes('2026-01-15')
+            || actualLine.includes('09:30')
+            || actualLine.includes('550e8400-e29b-41d4-a716-446655440000')
+            || actualLine.includes('abcdef0123456789abcdef0123456789');
+          answers[id] = { choice: isMatch ? 'equivalent' : 'different', confidence: 0.99 };
+        } else if (id.startsWith('source_')) {
+          const firstCandidate = Object.keys(q.criteria).find(k => k.startsWith('candidate_')) ?? '__none__';
+          answers[id] = { choice: firstCandidate, confidence: 0.99 };
+        }
+      }
+      return { answers, model: 'test-semantic', usage: { input_tokens: 10, output_tokens: 5 } };
+    },
+  };
+  const store = new MemoryDecisionCache();
+  const cached = new CachedDecisionEngine(inner, { store });
+  const signal = new AbortController().signal;
+
+  const pairs = [
+    ['2026-01-15', 'Jan 15, 2026', '1999-12-31'],
+    ['09:30', '9:30 AM', '18:45'],
+    ['550e8400-e29b-41d4-a716-446655440000', 'booking 550e8400-e29b-41d4-a716-446655440000', '6ba7b810-9dad-11d1-80b4-00c04fd430c8'],
+    ['abcdef0123456789abcdef0123456789', 'token abcdef0123456789abcdef0123456789', '11111111111111111111111111111111'],
+  ];
+
+  for (const [matchingActual, expected, contradictingActual] of pairs) {
+    const [passRes] = await compareSemanticWork(
+      undefined,
+      [{ evidence: { sourceId: 't0', frame: 0, role: 'text', text: matchingActual, context: matchingActual }, expected, threshold: 0.8, sourceThreshold: 0.8 }],
+      cached,
+      signal,
+      50,
+    );
+    assert.equal(passRes.status, 'passed');
+
+    const [failRes] = await compareSemanticWork(
+      undefined,
+      [{ evidence: { sourceId: 't0', frame: 0, role: 'text', text: contradictingActual, context: contradictingActual }, expected, threshold: 0.8, sourceThreshold: 0.8 }],
+      cached,
+      signal,
+      50,
+    );
+    assert.equal(failRes.status, 'failed');
+  }
+
+  // source_* binding requests must also bypass cache
+  const snapA = {
+    id: 's1', url: 'http://127.0.0.1:4000/a', title: 'A', elements: [], scroll: { y: 0, maxY: 0, height: 720 },
+    truncated: false, truncatedTexts: false, truncatedElements: false,
+    texts: [{ id: 't0', frame: 0, role: 'text', text: '2026-01-15', context: 'Date 2026-01-15' }],
+  };
+  const snapB = {
+    ...snapA, id: 's2',
+    texts: [{ id: 't0', frame: 0, role: 'text', text: '1999-12-31', context: 'Date 1999-12-31' }],
+  };
+  const [srcPass] = await compareSemanticWork(snapA, [{ description: 'booking date', expected: 'Jan 15, 2026', threshold: 0.8, sourceThreshold: 0.8 }], cached, signal, 50);
+  const [srcFail] = await compareSemanticWork(snapB, [{ description: 'booking date', expected: 'Jan 15, 2026', threshold: 0.8, sourceThreshold: 0.8 }], cached, signal, 50);
+  assert.equal(srcPass.status, 'passed');
+  assert.equal(srcFail.status, 'failed');
+  assert.equal(cached.stats.hits, 0);
+  assert.equal(store.size, 0);
+  assert.equal(innerCalls, pairs.length * 2 + 4);
 });

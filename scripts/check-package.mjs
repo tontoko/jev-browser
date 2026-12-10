@@ -15,6 +15,7 @@ import { checkInstalledSelection } from './check-installed-selection.mjs';
 import { checkInstalledScreen } from './check-installed-screen.mjs';
 import { checkInstalledVision } from './check-installed-vision.mjs';
 import { checkInstalledRunner, checkInstalledMinimum } from './check-installed-runner.mjs';
+import { checkInstalledTypes } from './check-installed-types.mjs';
 import { StdioClientTransport } from '@modelcontextprotocol/client/stdio';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
@@ -153,7 +154,8 @@ try {
   const vision = await checkInstalledVision(pkg,directory,env);
   const runner = await checkInstalledRunner(npm,tarball,env);
   const minimum = await checkInstalledMinimum(npm,tarball,env);
-  console.log(JSON.stringify({ ...goals, ...semantic, ...resume, ...selections, ...screen, ...vision, ...runner, ...minimum, package: packed.name, version: packed.version, filename: packed.filename, sha256: createHash('sha256').update(await readFile(tarball)).digest('hex'), installedSDK: true, nativePlaywrightAssertions: true, installedPersistentCLI: true, installedMCP: true, entryCount: packed.entryCount }, null, 2));
+  const types = await checkInstalledTypes(npm,tarball,env);
+  console.log(JSON.stringify({ ...goals, ...semantic, ...resume, ...selections, ...screen, ...vision, ...runner, ...minimum, ...types, package: packed.name, version: packed.version, filename: packed.filename, sha256: createHash('sha256').update(await readFile(tarball)).digest('hex'), installedSDK: true, nativePlaywrightAssertions: true, installedPersistentCLI: true, installedMCP: true, entryCount: packed.entryCount }, null, 2));
 } finally {
   if (site) { site.closeAllConnections(); await new Promise(resolve => site.close(resolve)); }
   await rm(directory, { recursive: true, force: true, maxRetries: 8, retryDelay: 125 });

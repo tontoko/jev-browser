@@ -97,3 +97,39 @@ test('screenJudge without a judge is a CONFIG error', async t => {
   assert.equal(browser.hasJudge, false);
   await assert.rejects(browser.screenJudge({ items: { a: 'Q?' } }), /needs a judge endpoint/);
 });
+
+test('SystemOneScreenJudge and judgeFromScreen reject probabilities outside [0, 1] or non-finite with INVALID_DECISION', async () => {
+  for (const bad of [-0.01, 1.01, 40, -100, Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
+    const customJudge = { judge: async () => ({ probabilities: { a: bad }, model: 'custom' }) };
+    await assert.rejects(
+      () => judgeFromScreen(screen(), { items: { a: 'Q?' } }, { judge: customJudge }),
+      err => err.code === 'INVALID_DECISION',
+      `judgeFromScreen must reject ${bad}`,
+    );
+  }
+
+  for (const rawValue of ['-0.01', '1.01', '40', '-100', '1e309', '-1e309']) {
+    const rawBody = `{"answers":{"a":{"noul":${rawValue}}},"model":"fixture"}`;
+    const systemOne = new SystemOneScreenJudge({
+      baseURL: 'http://127.0.0.1:9/',
+      model: 'm',
+      fetch: async () => new Response(rawBody, { status: 200, headers: { 'content-type': 'application/json' } }),
+    });
+    await assert.rejects(
+      () => systemOne.judge({ images: [{ data: png, mimeType: 'image/png' }], state: {}, items: { a: 'Q?' } }),
+      err => err.code === 'INVALID_DECISION',
+      `SystemOneScreenJudge must reject ${rawValue}`,
+    );
+  }
+
+  for (const boundary of [0, 1]) {
+    const systemOne = new SystemOneScreenJudge({
+      baseURL: 'http://127.0.0.1:9/',
+      model: 'm',
+      fetch: recorder({ a: { noul: boundary } }, { envelope: false }).fetch,
+    });
+    const out = await judgeFromScreen(screen(), { items: { a: 'Q?' }, threshold: 0.5 }, { judge: systemOne });
+    assert.equal(out.items.a.probability, boundary);
+    assert.equal(out.items.a.passed, boundary >= 0.5);
+  }
+});
