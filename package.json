@@ -23,6 +23,10 @@
     "./workers": {
       "types": "./dist/workers.d.ts",
       "import": "./dist/workers.js"
+    },
+    "./trace": {
+      "types": "./dist/trace.d.ts",
+      "import": "./dist/trace.js"
     }
   },
   "bin": {

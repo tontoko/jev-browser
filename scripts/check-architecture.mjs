@@ -105,6 +105,46 @@ await check('layer-boundaries', () => {
   assert.deepEqual(violations, []);
 });
 
+await check('trace-isolation', () => {
+  const pkg = JSON.parse(readFileSync(path.join(REPO_ROOT, 'package.json'), 'utf8'));
+  for (const section of ['dependencies', 'optionalDependencies', 'peerDependencies']) {
+    const deps = pkg[section] ?? {};
+    for (const name of Object.keys(deps)) {
+      assert.equal(/(?:^|\/)statewalk$/.test(name), false, `package.json ${section} must not depend on ${name}`);
+    }
+  }
+
+  const findStatewalkImports = importMap => {
+    const hits = [];
+    for (const [file, deps] of importMap.entries()) {
+      for (const dep of deps) {
+        if (/^statewalk(?:\/|$)|\/statewalk(?:\/|$)/.test(dep)) hits.push(`${file} -> ${dep}`);
+      }
+    }
+    return hits;
+  };
+  assert.deepEqual(findStatewalkImports(graph.all), [], 'src/ must have zero imports from statewalk');
+
+  const synthetic = buildImportGraph(
+    ['src/trace.ts'],
+    () => "import { explore } from 'statewalk'; export const x = explore;",
+  );
+  assert.equal(findStatewalkImports(synthetic.all).length, 1, 'mutation check: must catch statewalk imports');
+
+  for (const isolated of ['src/index.ts', 'src/workers.ts', 'src/dom.ts']) {
+    const closure = transitiveClosure(graph.all, isolated);
+    const traceRefs = [...closure].filter(dep => dep === 'src/trace.ts' || dep.startsWith('src/trace/'));
+    assert.deepEqual(traceRefs, [], `${isolated} must remain isolated from src/trace*`);
+  }
+
+  for (const file of srcFiles) {
+    if (file !== 'src/trace.ts' && !file.startsWith('src/trace/')) continue;
+    for (const dep of graph.all.get(file) ?? []) {
+      assert.equal(/^(?:@playwright\/test|playwright\/test)(?:\/|$)/.test(dep), false, `${file} must never import ${dep}`);
+    }
+  }
+});
+
 await check('secret-encapsulation', () => {
   for (const [file, pattern] of [
     ['src/browser.ts', /#apiKey\b/],
