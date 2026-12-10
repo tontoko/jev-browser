@@ -1,7 +1,8 @@
 import type { BrowserContext, CDPSession, Page } from 'playwright-core';
 import { BrowserError } from './errors.js';
 import { publicURL } from './observation.js';
-import { evaluateSafetyPolicy, matchesAllowedDomain, type BlockedPolicyEvent, type SafetyPolicy } from './safety-policy.js';
+import { evaluateSafetyPolicy, type BlockedPolicyEvent, type SafetyPolicy } from './safety-policy.js';
+import { evaluateOriginPolicy } from './url-policy.js';
 
 /** The two policies a redirect hop can bypass: a hostname allowlist and the URL and request rules of a SafetyPolicy. */
 export interface RedirectPolicy {
@@ -18,17 +19,17 @@ export function hasRedirectPolicy(policy: RedirectPolicy): boolean {
 
 /**
  * Why the policy denies a request or a redirect hop, or undefined when it allows it.
- * A hop is judged exactly like the request it becomes: the hostname allowlist and `allowedOrigins` apply to document
- * navigations only, the URL and method rules to every request.
+ * A hop is judged exactly like the request it becomes: allowlists fail closed on navigations and protect
+ * subresources against private/local/metadata SSRF (or confine all subresources when enforceSubresourceOrigins is true).
  */
 export function policyDenies(policy: RedirectPolicy, request: Checked): string | undefined {
-  if (request.isNavigation && policy.allowedDomains.length) {
-    const url = request.url;
-    if ((url.startsWith('http://') || url.startsWith('https://')) && !matchesAllowedDomain(url, policy.allowedDomains)) {
-      let host = url;
-      try { host = new URL(url).hostname; } catch { /* an unparsable URL is reported as it is */ }
-      return `Navigation to ${host} is blocked by allowedDomains.`;
-    }
+  if (policy.allowedDomains.length) {
+    const originReason = evaluateOriginPolicy(request.url, policy.allowedDomains, {
+      isNavigation: request.isNavigation,
+      enforceSubresourceOrigins: policy.safetyPolicy?.enforceSubresourceOrigins === true,
+      label: 'allowedDomains',
+    });
+    if (originReason) return originReason;
   }
   return policy.safetyPolicy ? evaluateSafetyPolicy(policy.safetyPolicy, request) : undefined;
 }

@@ -1,22 +1,9 @@
-import { statSync } from 'node:fs';
-import { readFileSync } from 'node:fs';
+import { readFileSync, statSync } from 'node:fs';
 import { z } from 'zod';
 import { BrowserError } from './errors.js';
-export function matchesAllowedDomain(url: string, allowedDomains: readonly string[]): boolean {
-  let host: string;
-  try { host = new URL(url).hostname.toLowerCase(); } catch { return false; }
-  for (const raw of allowedDomains) {
-    const pattern = raw.trim().toLowerCase().replace(/^https?:\/\//, "").split("/")[0]?.split(":")[0] ?? "";
-    if (!pattern) continue;
-    if (pattern.startsWith("*.")) {
-      const suffix = pattern.slice(2);
-      if (host === suffix || host.endsWith("." + suffix)) return true;
-    } else if (host === pattern) {
-      return true;
-    }
-  }
-  return false;
-}
+import { evaluateOriginPolicy, expandUrlVariants, matchesAllowedDomain } from './url-policy.js';
+
+export { matchesAllowedDomain };
 
 export interface BlockedRequestRule {
   method?: string;
@@ -25,8 +12,10 @@ export interface BlockedRequestRule {
 }
 
 export interface SafetyPolicy {
-  /** Hostnames or *.domain.tld patterns allowed for navigation. */
+  /** Hostnames, origin URLs, or *.domain.tld patterns allowed for navigation (and subresources when enforceSubresourceOrigins is true). */
   allowedOrigins?: readonly string[];
+  /** When true, confines all subresource requests to allowedOrigins/allowedDomains instead of only blocking private/local/metadata hosts. */
+  enforceSubresourceOrigins?: boolean;
   /** Glob-like URL patterns (e.g. "*checkout*", "*stripe.com*", "*\/delete*") blocked for navigation and requests. */
   blockedUrlPatterns?: readonly string[];
   /** Method + URL rules blocked before hitting the network (e.g. destructive DELETE or POST /account/delete). */
@@ -50,6 +39,7 @@ export interface StorageStateFreshness {
 
 const safetyPolicySchema = z.object({
   allowedOrigins: z.array(z.string().min(1)).optional(),
+  enforceSubresourceOrigins: z.boolean().optional(),
   blockedUrlPatterns: z.array(z.string().min(1)).optional(),
   blockedRequests: z.array(z.object({
     method: z.string().min(1).optional(),
@@ -98,23 +88,8 @@ export function globToRegExp(pattern: string): RegExp {
   return new RegExp(escaped, 'i');
 }
 
-/** A URL plus its percent-decoded forms (double encoding included), so `/%64elete` cannot slip past a `*delete*` rule. */
-function urlVariants(url: string): string[] {
-  const variants = [url];
-  let current = url;
-  // Byte-wise: never throws on a malformed escape, which would otherwise disable the check for that URL.
-  for (let round = 0; round < 2; round++) {
-    const decoded = current.replace(/%([0-9a-f]{2})/gi, (_, hex: string) => String.fromCharCode(Number.parseInt(hex, 16)));
-    if (decoded === current) break;
-    variants.push(decoded);
-    current = decoded;
-  }
-  return variants;
-}
-
-/** The first pattern that matches the URL or any of its decoded forms, or undefined. */
-function blockedPattern(patterns: readonly string[], url: string): string | undefined {
-  const variants = urlVariants(url);
+/** The first pattern that matches any canonicalized or percent-decoded URL variant, or undefined. */
+function blockedPattern(patterns: readonly string[], variants: readonly string[]): string | undefined {
   for (const pattern of patterns) {
     const re = globToRegExp(pattern);
     if (variants.some(variant => re.test(variant))) return pattern;
@@ -133,25 +108,30 @@ export function evaluateSafetyPolicy(
   const method = (request.method ?? 'GET').toUpperCase();
   const url = request.url;
 
-  if (request.isNavigation && policy.allowedOrigins?.length) {
-    const trimmed = url.trim();
-    const lower = trimmed.toLowerCase();
-    if (lower !== 'about:blank') {
-      if (!(lower.startsWith('http://') || lower.startsWith('https://')) || !matchesAllowedDomain(trimmed, policy.allowedOrigins)) {
-        return `Navigation to ${url} is outside allowedOrigins.`;
-      }
-    }
+  if (policy.allowedOrigins?.length) {
+    const originReason = evaluateOriginPolicy(url, policy.allowedOrigins, {
+      isNavigation: request.isNavigation === true,
+      enforceSubresourceOrigins: policy.enforceSubresourceOrigins === true,
+      label: 'allowedOrigins',
+    });
+    if (originReason) return originReason;
   }
 
-  if (policy.blockedUrlPatterns?.length) {
-    const pattern = blockedPattern(policy.blockedUrlPatterns, url);
+  const hasPatternRules = Boolean(policy.blockedUrlPatterns?.length || policy.blockedRequests?.length);
+  const expanded = hasPatternRules ? expandUrlVariants(url) : undefined;
+  if (expanded?.exceededDecodeLimit) {
+    return 'URL exceeded percent-decoding depth limit.';
+  }
+
+  if (policy.blockedUrlPatterns?.length && expanded) {
+    const pattern = blockedPattern(policy.blockedUrlPatterns, expanded.variants);
     if (pattern) return `URL matched blockedUrlPatterns (${pattern}).`;
   }
 
-  if (policy.blockedRequests?.length) {
+  if (policy.blockedRequests?.length && expanded) {
     for (const rule of policy.blockedRequests) {
       if (rule.method && rule.method.toUpperCase() !== method) continue;
-      if (blockedPattern([rule.urlPattern], url)) {
+      if (blockedPattern([rule.urlPattern], expanded.variants)) {
         return rule.reason ?? `${method} request matched blockedRequests (${rule.urlPattern}).`;
       }
     }

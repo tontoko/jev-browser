@@ -1,6 +1,7 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import { BrowserError } from './errors.js';
-import { JevDecisionEngine, loopback, setting, wireDecisionRequest, type DecisionEngine, type DecisionRequest, type DecisionResult, type JevOptions } from './decision.js';
+import { JevDecisionEngine, setting, wireDecisionRequest, type DecisionEngine, type DecisionRequest, type DecisionResult, type JevOptions } from './decision.js';
+import { createNoRedirectFetch, validateEndpointURL } from './url-policy.js';
 
 export interface OpenAIDecisionOptions {
   /** OpenAI-compatible API base URL (e.g. https://api.deepseek.com/v1 or https://open.bigmodel.cn/api/paas/v4). */
@@ -110,11 +111,12 @@ function expandEffectAnswers(
   return expanded;
 }
 
-function resolveCompletionsURL(rawBase: string): URL {
-  const parsed = URL.parse(rawBase);
-  if (!parsed || !['http:', 'https:'].includes(parsed.protocol)) {
-    throw new BrowserError('CONFIG', 'The OpenAI-compatible decision baseURL must be an HTTP(S) URL.');
-  }
+function resolveCompletionsURL(rawBase: string, allowPlaintextHttp: boolean): URL {
+  const parsed = validateEndpointURL(rawBase, {
+    label: 'OpenAI-compatible decision',
+    allowPlaintextHttp,
+    insecureMessage: 'An API key is sent only over HTTPS or to a loopback endpoint. Use an https:// baseURL.',
+  });
   const cleanPath = parsed.pathname.replace(/\/+$/, '');
   if (!cleanPath.endsWith('/chat/completions')) {
     parsed.pathname = `${cleanPath}/chat/completions`;
@@ -190,11 +192,8 @@ export class OpenAIDecisionEngine implements DecisionEngine {
     if (!rawBase) {
       throw new BrowserError('CONFIG', 'OpenAI-compatible decision engine requires baseURL, JEV_OPENAI_BASE_URL, or OPENAI_BASE_URL.');
     }
-    const url = resolveCompletionsURL(rawBase);
     const apiKey = setting(options.apiKey) ?? setting(process.env.JEV_OPENAI_API_KEY) ?? setting(process.env.OPENAI_API_KEY);
-    if (apiKey && url.protocol === 'http:' && !loopback(url.hostname)) {
-      throw new BrowserError('CONFIG', 'An API key is sent only over HTTPS or to a loopback endpoint. Use an https:// baseURL.');
-    }
+    const url = resolveCompletionsURL(rawBase, !apiKey);
     const model = setting(options.model) ?? setting(process.env.JEV_OPENAI_MODEL) ?? setting(process.env.JEV_MODEL);
     if (!model) {
       throw new BrowserError('CONFIG', 'OpenAI-compatible decision engine requires model, JEV_OPENAI_MODEL, or JEV_MODEL.');
@@ -208,7 +207,7 @@ export class OpenAIDecisionEngine implements DecisionEngine {
     this.#headers = { ...(options.headers ?? {}) };
     this.responseFormat = options.responseFormat ?? 'json_object';
     this.extraBody = options.extraBody ? { ...options.extraBody } : undefined;
-    this.fetchFn = options.fetch ?? globalThis.fetch;
+    this.fetchFn = createNoRedirectFetch(options.fetch);
   }
 
   async decide(request: DecisionRequest, options: { signal?: AbortSignal; maxRetries?: number } = {}): Promise<DecisionResult> {

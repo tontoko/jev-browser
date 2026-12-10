@@ -1,6 +1,7 @@
 import type { ChoiceQuestion, EntryType, Fetch, Usage } from '@typesafe-ai/sdk';
 import { z } from 'zod';
 import { BrowserError } from './errors.js';
+import { createNoRedirectFetch, isLoopbackHost, validateEndpointURL } from './url-policy.js';
 
 export interface DecisionRequest {
   state: EntryType;
@@ -64,10 +65,11 @@ const workersAiRun = /^\/client\/v4\/accounts\/[^/]+\/ai\/run\/@cf\/[^/]+\/([^/]
 export const workersAiModel = (url: URL): string | undefined =>
   url.protocol === 'https:' && url.hostname === 'api.cloudflare.com' ? workersAiRun.exec(url.pathname)?.[1] : undefined;
 /** Sends the SDK's System One request to a Workers AI run URL and hands the SDK the unwrapped `result`. */
-const workersAiFetch = (runUrl: string, model: string, inner: Fetch = globalThis.fetch): Fetch =>
-  (async (_input: unknown, init?: RequestInit) => {
+const workersAiFetch = (runUrl: string, model: string, inner: Fetch = globalThis.fetch): Fetch => {
+  const safeFetch = createNoRedirectFetch(inner as typeof globalThis.fetch);
+  return (async (_input: unknown, init?: RequestInit) => {
     const body = typeof init?.body === 'string' ? (JSON.parse(init.body) as Record<string, unknown>) : {};
-    const response = await inner(runUrl, { ...init, body: JSON.stringify({ ...body, model }) });
+    const response = await safeFetch(runUrl, { ...init, body: JSON.stringify({ ...body, model }) });
     const text = await response.text();
     let envelope: unknown;
     try { envelope = JSON.parse(text); } catch { envelope = undefined; }
@@ -78,9 +80,10 @@ const workersAiFetch = (runUrl: string, model: string, inner: Fetch = globalThis
       return new Response(text, { status: response.ok ? 502 : response.status, headers });
     return new Response(JSON.stringify(record.result), { status: 200, headers });
   }) as Fetch;
+};
 /** Empty or whitespace-only settings are unset, matching `.env` files that leave a key blank. */
 export const setting = (value: string | undefined) => value?.trim() || undefined;
-export const loopback = (host: string) => host === 'localhost' || host === '[::1]' || /^127\.\d+\.\d+\.\d+$/.test(host);
+export const loopback = isLoopbackHost;
 
 /** Hosted Jev answers an over-long request with HTTP 400 `{"detail":{"error_type":"max_tokens_exceeded"}}`. */
 const tokenLimitRejection = (error: unknown): boolean => {
@@ -104,8 +107,8 @@ export class JevDecisionEngine implements DecisionEngine {
   };
   private clientPromise?: Promise<TypeSafeClientLike>;
   constructor(options: JevOptions = {}) {
-    const url = URL.parse(setting(options.baseURL) ?? setting(process.env.JEV_BASE_URL) ?? hostedOrigin);
-    if (!url || !['http:', 'https:'].includes(url.protocol)) throw new BrowserError('CONFIG', 'The decision baseURL must be an HTTP(S) URL.');
+    const rawBase = setting(options.baseURL) ?? setting(process.env.JEV_BASE_URL) ?? hostedOrigin;
+    const url = validateEndpointURL(rawBase, { label: 'decision', allowPlaintextHttp: true });
     // Hosted keys from the environment stay with hosted Jev; another endpoint needs apiKey or JEV_ENDPOINT_API_KEY, else a keyless placeholder.
     const hosted = url.origin === hostedOrigin;
     const workersModel = workersAiModel(url);
@@ -113,8 +116,13 @@ export class JevDecisionEngine implements DecisionEngine {
     if (hosted && !apiKey) throw new BrowserError('CONFIG', 'Hosted Jev needs apiKey, JEV_API_KEY or TYPESAFE_API_KEY. A custom System One baseURL or JEV_BASE_URL needs no hosted key.');
     if (workersModel && !apiKey)
       throw new BrowserError('CONFIG', 'A Workers AI run URL needs a Cloudflare API token in apiKey or JEV_ENDPOINT_API_KEY.');
-    if (apiKey && url.protocol === 'http:' && !loopback(url.hostname))
-      throw new BrowserError('CONFIG', 'An API key is sent only over HTTPS or to a loopback endpoint. Use an https:// decision baseURL.');
+    if (apiKey) {
+      validateEndpointURL(url.href, {
+        label: 'decision',
+        insecureMessage: 'An API key is sent only over HTTPS or to a loopback endpoint. Use an https:// decision baseURL.',
+      });
+    }
+    const safeFetch = createNoRedirectFetch(options.fetch as typeof globalThis.fetch | undefined);
     this.#clientConfig = {
       apiKey: apiKey ?? 'local',
       // Always explicit, so the SDK's own TYPESAFE_BASE_URL cannot redirect a hosted key.
@@ -123,7 +131,7 @@ export class JevDecisionEngine implements DecisionEngine {
       timeout: options.timeoutMs ?? 15_000,
       retry: { maxRetries: 0 },
       logLevel: 'off',
-      fetch: workersModel ? workersAiFetch(url.href, workersModel, options.fetch) : options.fetch,
+      fetch: (workersModel ? workersAiFetch(url.href, workersModel, safeFetch as Fetch) : safeFetch) as Fetch,
     };
   }
   async decide(request: DecisionRequest, options: { signal?: AbortSignal; maxRetries?: number } = {}): Promise<DecisionResult> {
