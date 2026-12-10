@@ -1,7 +1,8 @@
 import { createHash } from 'node:crypto';
 import { BrowserError } from './errors.js';
-import { loopback, setting, workersAiModel } from './decision.js';
+import { setting, workersAiModel } from './decision.js';
 import type { ScreenResult } from './screen.js';
+import { createNoRedirectFetch, validateEndpointURL } from './url-policy.js';
 
 /**
  * Opt-in itemized screen judging: one viewport capture (plus optional page text or HTML) is sent with many
@@ -88,9 +89,10 @@ export class SystemOneScreenJudge implements ScreenJudge {
   readonly #url: string; readonly #model: string; readonly #workers: boolean;
   readonly #fetch: typeof globalThis.fetch; readonly #timeoutMs: number;
   constructor(options: ScreenJudgeOptions) {
-    const url = URL.parse(setting(options?.baseURL) ?? '');
-    if (!url || !['http:', 'https:'].includes(url.protocol)) throw new BrowserError('CONFIG', 'The screen judge baseURL must be an HTTP(S) URL.');
-    if (url.protocol === 'http:' && !loopback(url.hostname)) throw new BrowserError('CONFIG', 'The screen judge must use HTTPS, or HTTP to a loopback host.');
+    const url = validateEndpointURL(setting(options?.baseURL), {
+      label: 'screen judge',
+      insecureMessage: 'The screen judge must use HTTPS, or HTTP to a loopback host.',
+    });
     const workers = workersAiModel(url);
     const model = setting(options.model) ?? workers;
     if (!model) throw new BrowserError('CONFIG', 'The screen judge needs model unless baseURL is a Workers AI run URL.');
@@ -99,7 +101,7 @@ export class SystemOneScreenJudge implements ScreenJudge {
     this.#apiKey = setting(options.apiKey);
     if (this.#workers && !this.#apiKey) throw new BrowserError('CONFIG', 'A Workers AI run URL needs a Cloudflare API token in apiKey.');
     this.defaultThreshold = probability(options.threshold ?? 0.5, 'threshold');
-    this.#fetch = options.fetch ?? globalThis.fetch;
+    this.#fetch = createNoRedirectFetch(options.fetch);
     this.#timeoutMs = options.timeoutMs ?? 30_000;
   }
   async judge(input: ScreenJudgeInput, options: { signal?: AbortSignal } = {}) {

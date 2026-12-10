@@ -1,6 +1,5 @@
 import { z } from 'zod';
-import type { EntryType } from '@typesafe-ai/sdk';
-import type { DecisionEngine, DecisionRequest } from './decision.js';
+import type { DecisionEngine, DecisionRequest, DecisionState } from './decision.js';
 import type { ExtractResult, Snapshot, TextEvidence } from './types.js';
 import { BrowserError } from './errors.js';
 
@@ -36,7 +35,7 @@ export async function extractGrounded<S extends Record<string, z.ZodType>>(
   for (const [index, [name, field]] of Object.entries(schema.shape).entries()) {
     checkFieldSchema(field);
     const sources = new Map<string, { value: string | number | boolean; evidence: TextEvidence }>();
-    const criteria: Record<string, EntryType> = { __none__: 'No observed source actually supplies this field. Never guess.' };
+    const criteria: Record<string, DecisionState> = { __none__: 'No observed source actually supplies this field. Never guess.' };
     for (const source of snapshot.texts) {
       // A shortened source does not hold the complete displayed value.
       if (source.truncated) continue;

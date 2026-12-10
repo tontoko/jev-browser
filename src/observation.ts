@@ -1,5 +1,5 @@
-import { readFileSync } from 'node:fs';
 import { domSource } from './dom-source.js';
+import { getNodeRuntime } from './browser/runtime-adapters.js';
 import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import type { ElementHandle, JSHandle, Page, Frame, Locator } from 'playwright-core';
@@ -18,7 +18,15 @@ function pageFunction<R = unknown>(...parts: string[]): (...args: unknown[]) => 
   Object.defineProperty(fn, 'toString', { value: () => text });
   return fn;
 }
-const source = () => bundle ??= domSource ?? readFileSync(new URL('./dom.bundle.cjs', import.meta.url), 'utf8');
+const source = () => {
+  if (bundle !== undefined) return bundle;
+  const resolved = domSource ?? getNodeRuntime()?.readDomBundleFallback();
+  if (resolved === undefined) {
+    throw new BrowserError('CONFIG', 'DOM bundle source is unavailable. Run npm run build.');
+  }
+  bundle = resolved;
+  return bundle;
+};
 const DOM_GLOBAL_KEY = '__jevDomV1';
 const installedFrames = new WeakMap<Frame, string>();
 /** Inject the JevDOM bundle into a frame's global scope once per document, avoiding repeated 46KB CDP transfers. */
