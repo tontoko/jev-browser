@@ -274,6 +274,9 @@ export class ActorSessionPool {
     if (this.sharedPolicyReadies.length > 0) {
       await Promise.all(this.sharedPolicyReadies);
     }
+    if (this.closed) {
+      throw new BrowserError('CLOSED', 'This actor session pool is closed.');
+    }
     const existing = this.sessions.get(id);
     if (existing) {
       if (existing.page.isClosed()) {
@@ -405,17 +408,22 @@ export class ActorSessionPool {
       if (list) list.push(id);
       else wrappedPagesByContext.set(context, [id]);
     }
+    const sharedContexts: BrowserContext[] = [];
     for (const [context, actorIds] of wrappedPagesByContext) {
       if (actorIds.length < 2) continue;
       for (const id of actorIds) {
-        if (hasNetworkOrGpuPolicy(actorOptions?.[id])) {
+        const perActor = actorOptions && Object.hasOwn(actorOptions, id) ? actorOptions[id] : undefined;
+        if (hasNetworkOrGpuPolicy(perActor)) {
           throw new BrowserError(
             'CONFIG',
             `Actor "${id}" shares a BrowserContext with other fixed actors and cannot specify per-actor network or GPU policies; configure shared policies via browserOptions.`,
           );
         }
       }
-      if (hasNetworkOrGpuPolicy(browserOptions)) {
+      sharedContexts.push(context);
+    }
+    if (hasNetworkOrGpuPolicy(browserOptions)) {
+      for (const context of sharedContexts) {
         this.installSharedContextPolicy(context, browserOptions!);
       }
     }
@@ -428,7 +436,8 @@ export class ActorSessionPool {
   ): void {
     try {
       for (const [id, target] of Object.entries(actors)) {
-        const merged = { ...browserOptions, ...actorOptions?.[id] };
+        const perActor = actorOptions && Object.hasOwn(actorOptions, id) ? actorOptions[id] : undefined;
+        const merged = { ...browserOptions, ...perActor };
         this.registerInternal(id, target, merged);
       }
     } catch (error) {
@@ -446,7 +455,8 @@ export class ActorSessionPool {
 
   private mergeBrowserOptions(actorId: string, override?: ActorBrowserOptions): ActorBrowserOptions {
     const base = this.options.browserOptions;
-    const perActor = this.options.mode === 'single' ? undefined : this.options.actorOptions?.[actorId];
+    const map = this.options.mode === 'single' ? undefined : this.options.actorOptions;
+    const perActor = map && Object.hasOwn(map, actorId) ? map[actorId] : undefined;
     return { ...base, ...perActor, ...override };
   }
 
@@ -525,9 +535,13 @@ export class ActorSessionPool {
     }
 
     if (this.options.mode === 'isolated-context') {
+      const perActorCtx =
+        this.options.actorContextOptions && Object.hasOwn(this.options.actorContextOptions, actorId)
+          ? this.options.actorContextOptions[actorId]
+          : undefined;
       const contextOptions: BrowserContextOptions = {
         ...this.options.contextOptions,
-        ...this.options.actorContextOptions?.[actorId],
+        ...perActorCtx,
       };
       const context = await this.options.browser.newContext(contextOptions);
       let browser: JevBrowser | undefined;

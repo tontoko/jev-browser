@@ -23,6 +23,10 @@
     "./workers": {
       "types": "./dist/workers.d.ts",
       "import": "./dist/workers.js"
+    },
+    "./trace": {
+      "types": "./dist/trace.d.ts",
+      "import": "./dist/trace.js"
     }
   },
   "bin": {
@@ -66,7 +70,7 @@
     "@modelcontextprotocol/server": "2.4.0"
   },
   "optionalDependencies": {
-    "@typesafe-ai/sdk": "0.6.0"
+    "@typesafe-ai/sdk": "0.7.0"
   },
   "peerDependencies": {
     "@cloudflare/playwright": "^1.3.6",

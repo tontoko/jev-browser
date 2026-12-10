@@ -3,7 +3,7 @@ import { BrowserError } from '../errors.js';
 import { GPU_INSPECT_INIT_SCRIPT } from '../gpu-lab.js';
 import { publicURL } from '../observation.js';
 import { RedirectGuard, hasRedirectPolicy, policyDenies, type RedirectPolicy } from '../redirect-guard.js';
-import { evaluateSafetyPolicy, matchesAllowedDomain, type BlockedPolicyEvent } from '../safety-policy-core.js';
+import type { BlockedPolicyEvent } from '../safety-policy-core.js';
 import type { BrowserLaunchOptions, BrowserOptions } from '../types.js';
 
 export interface InstalledNetworkPolicies {
@@ -59,6 +59,7 @@ export function installContextNetworkPolicies(
     },
   };
 }
+
 export async function installNetworkPolicies(
   page: Page,
   options: BrowserOptions,
@@ -137,7 +138,7 @@ async function installPoliciesForContext(
       await route.abort('blockedbyclient').catch(() => undefined);
       return;
     }
-    await route.continue().catch(() => undefined);
+    await route.fallback().catch(() => undefined);
   };
   await context.route('**/*', handler);
   return {
@@ -154,24 +155,21 @@ export function validateNavigationURL(
   options: BrowserOptions,
   recordBlocked: (event: BlockedPolicyEvent) => void,
 ): string {
-  let parsed: URL;
-  try {
-    parsed = new URL(url);
-  } catch {
+  const parsed = URL.parse(url.trim());
+  if (!parsed) {
     throw new BrowserError('INVALID_URL', 'A valid HTTP(S) URL is required.');
   }
   if (!['http:', 'https:'].includes(parsed.protocol)) {
     throw new BrowserError('INVALID_URL', 'Only HTTP(S) navigation is supported.');
   }
-  if (options.allowedDomains?.length && !matchesAllowedDomain(parsed.href, options.allowedDomains)) {
-    throw new BrowserError('ACTION_DENIED', `Navigation to ${parsed.hostname} is blocked by allowedDomains.`);
-  }
-  if (options.safetyPolicy) {
-    const reason = evaluateSafetyPolicy(options.safetyPolicy, { url: parsed.href, method: 'GET', isNavigation: true });
-    if (reason) {
-      recordBlocked({ timestamp: new Date().toISOString(), method: 'GET', url: publicURL(parsed.href), reason });
-      throw new BrowserError('ACTION_DENIED', reason);
-    }
+  const policy: RedirectPolicy = {
+    allowedDomains: options.allowedDomains?.filter(Boolean) ?? [],
+    safetyPolicy: options.safetyPolicy,
+  };
+  const reason = policyDenies(policy, { url: parsed.href, method: 'GET', isNavigation: true });
+  if (reason) {
+    recordBlocked({ timestamp: new Date().toISOString(), method: 'GET', url: publicURL(parsed.href), reason });
+    throw new BrowserError('ACTION_DENIED', reason);
   }
   return parsed.href;
 }

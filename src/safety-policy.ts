@@ -15,6 +15,7 @@ export {
 
 const safetyPolicySchema = z.object({
   allowedOrigins: z.array(z.string().min(1)).optional(),
+  enforceSubresourceOrigins: z.boolean().optional(),
   blockedUrlPatterns: z.array(z.string().min(1)).optional(),
   blockedRequests: z.array(z.object({
     method: z.string().min(1).optional(),
