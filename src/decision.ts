@@ -1,16 +1,35 @@
-import type { ChoiceQuestion, EntryType, Fetch, Usage } from '@typesafe-ai/sdk';
 import { z } from 'zod';
 import { BrowserError } from './errors.js';
 
+/** A JSON-compatible value for decision state, instructions, and criteria. */
+export type DecisionJsonValue = string | number | boolean | null | DecisionJsonValue[] | { [key: string]: DecisionJsonValue };
+/** Text, a JSON object or array, or `null` for decision state, instructions, and criteria. */
+export type DecisionEntry = string | { [key: string]: DecisionJsonValue } | DecisionJsonValue[] | null;
+/** Labels mapped to descriptions, or `null` for undescribed labels. */
+export type DecisionChoiceCriteria = { [label: string]: DecisionEntry };
+/** A question that selects between named alternatives. */
+export interface DecisionChoiceQuestion<T extends DecisionChoiceCriteria = DecisionChoiceCriteria> {
+  type: 'choice';
+  instructions?: DecisionEntry;
+  criteria: T;
+}
+/** Token usage for a decision request. */
+export interface DecisionUsage {
+  readonly input_tokens: number;
+  readonly output_tokens: number;
+}
+/** HTTP fetch implementation compatible with the global `fetch`. */
+export type DecisionFetch = (input: string, init?: RequestInit) => Promise<Response>;
+
 export interface DecisionRequest {
-  state: EntryType;
-  questions: Record<string, ChoiceQuestion>;
+  state: DecisionEntry;
+  questions: Record<string, DecisionChoiceQuestion>;
 }
 export interface DecisionResult {
   answers: Record<string, { choice: string; confidence: number }>;
   model?: string;
   models?: string[];
-  usage?: Usage;
+  usage?: DecisionUsage;
   elapsedMs?: number;
 }
 /** A small test seam, not a model router. Production uses JevDecisionEngine. */
@@ -25,7 +44,7 @@ export interface JevOptions {
   model?: string;
   timeoutMs?: number;
   headers?: Record<string, string>;
-  fetch?: Fetch;
+  fetch?: DecisionFetch;
 }
 const choiceAnswer = z.object({ choice: z.string(), confidence: z.number().min(0).max(1) });
 const wireResult = z.object({
@@ -35,8 +54,7 @@ const wireResult = z.object({
 });
 /** The whole-request budget shared by every decision call, measured on the wire form. */
 export const DECISION_REQUEST_BYTES = 128 * 1024;
-type Json = null | boolean | number | string | Json[] | { [key: string]: Json };
-const omitMainFrame = (value: Json): void => {
+const omitMainFrame = (value: DecisionJsonValue): void => {
   if (Array.isArray(value)) { for (const item of value) omitMainFrame(item); return; }
   if (typeof value !== 'object' || value === null) return;
   if (value.frame === 0) delete value.frame;
@@ -47,7 +65,7 @@ const omitMainFrame = (value: Json): void => {
  * Every other field, value and key order stays exactly as built, because the model is sensitive to request shape.
  */
 export function wireDecisionRequest(request: DecisionRequest): DecisionRequest {
-  const copy = JSON.parse(JSON.stringify(request)) as { state: Json; questions: Record<string, { criteria?: Json }> };
+  const copy = JSON.parse(JSON.stringify(request)) as { state: DecisionJsonValue; questions: Record<string, { criteria?: DecisionJsonValue }> };
   omitMainFrame(copy.state);
   for (const question of Object.values(copy.questions)) if (question.criteria !== undefined) omitMainFrame(question.criteria);
   return copy as unknown as DecisionRequest;
@@ -64,8 +82,8 @@ const workersAiRun = /^\/client\/v4\/accounts\/[^/]+\/ai\/run\/@cf\/[^/]+\/([^/]
 export const workersAiModel = (url: URL): string | undefined =>
   url.protocol === 'https:' && url.hostname === 'api.cloudflare.com' ? workersAiRun.exec(url.pathname)?.[1] : undefined;
 /** Sends the SDK's System One request to a Workers AI run URL and hands the SDK the unwrapped `result`. */
-const workersAiFetch = (runUrl: string, model: string, inner: Fetch = globalThis.fetch): Fetch =>
-  (async (_input: unknown, init?: RequestInit) => {
+const workersAiFetch = (runUrl: string, model: string, inner: DecisionFetch = globalThis.fetch): DecisionFetch =>
+  async (_input: string, init?: RequestInit) => {
     const body = typeof init?.body === 'string' ? (JSON.parse(init.body) as Record<string, unknown>) : {};
     const response = await inner(runUrl, { ...init, body: JSON.stringify({ ...body, model }) });
     const text = await response.text();
@@ -77,7 +95,7 @@ const workersAiFetch = (runUrl: string, model: string, inner: Fetch = globalThis
     if (!response.ok || !record || record.success === false || record.result === undefined)
       return new Response(text, { status: response.ok ? 502 : response.status, headers });
     return new Response(JSON.stringify(record.result), { status: 200, headers });
-  }) as Fetch;
+  };
 /** Empty or whitespace-only settings are unset, matching `.env` files that leave a key blank. */
 export const setting = (value: string | undefined) => value?.trim() || undefined;
 export const loopback = (host: string) => host === 'localhost' || host === '[::1]' || /^127\.\d+\.\d+\.\d+$/.test(host);
@@ -100,7 +118,7 @@ export class JevDecisionEngine implements DecisionEngine {
     timeout: number;
     retry: { maxRetries: number };
     logLevel: 'off';
-    fetch?: Fetch;
+    fetch?: DecisionFetch;
   };
   private clientPromise?: Promise<TypeSafeClientLike>;
   constructor(options: JevOptions = {}) {

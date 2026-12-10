@@ -1,8 +1,7 @@
 import { isDeepStrictEqual } from 'node:util';
 import type { Page } from 'playwright-core';
-import type { EntryType } from '@typesafe-ai/sdk';
 import { CachedDecisionEngine, JsonFileDecisionCache, type CacheNormalizeOptions } from '../cache-key.js';
-import type { DecisionEngine } from '../decision.js';
+import type { DecisionEngine, DecisionEntry } from '../decision.js';
 import { BrowserError, browserError, diagnostic, obscuredTarget } from '../errors.js';
 import { flattenInputs } from '../bindings.js';
 import type { Captured } from '../observation.js';
@@ -81,7 +80,7 @@ export const OBSERVATION_HARD_LIMITS: Readonly<Limits> = Object.freeze({
 export const elementRef = /^r[0-9a-f]+_e[0-9]+_[0-9]+$/;
 export const viewKeys = ['maxElements', 'maxTexts', 'maxCandidates', 'exclude'] as const;
 
-export const json = (value: unknown): EntryType => JSON.parse(JSON.stringify(value)) as EntryType;
+export const json = (value: unknown): DecisionEntry => JSON.parse(JSON.stringify(value)) as DecisionEntry;
 export const refId = (value: string): string => (value.startsWith('ref:') ? value.slice(4) : value);
 export const isRefScope = (scope: string | undefined): scope is string =>
   typeof scope === 'string' && elementRef.test(refId(scope));

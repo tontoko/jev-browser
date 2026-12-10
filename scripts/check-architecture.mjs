@@ -6,12 +6,13 @@
  * Run via `npm run check:arch`.
  */
 import assert from 'node:assert/strict';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import {
   buildImportGraph,
   buildRepoImportGraph,
   findCycles,
+  parseModuleImports,
   trackedFiles,
   transitiveClosure,
 } from './rails/source-scanner.mjs';
@@ -142,9 +143,108 @@ await check('contract-wiring', async () => {
   }
 });
 
+function collectDtsEntries(dir, relBase = 'dist') {
+  const entries = [];
+  if (!existsSync(dir)) return entries;
+  for (const dirent of readdirSync(dir, { withFileTypes: true })) {
+    const full = path.join(dir, dirent.name);
+    const rel = `${relBase}/${dirent.name}`;
+    if (dirent.isDirectory()) {
+      entries.push(...collectDtsEntries(full, rel));
+    } else if (/\.d\.[cm]?ts$/.test(dirent.name)) {
+      entries.push({ file: rel, content: readFileSync(full, 'utf8') });
+    }
+  }
+  return entries.sort((a, b) => a.file.localeCompare(b.file));
+}
+
+function packageNameFromSpecifier(spec) {
+  if (spec.startsWith('.') || spec.startsWith('/') || spec.startsWith('dist/')) return null;
+  if (spec.startsWith('node:')) return 'node:';
+  if (spec.startsWith('@')) return spec.split('/').slice(0, 2).join('/');
+  return spec.split('/')[0];
+}
+
+function allowedPublicDtsPackages(pkg) {
+  const allowed = new Set(Object.keys(pkg.dependencies ?? {}));
+  for (const name of Object.keys(pkg.peerDependencies ?? {})) {
+    if (pkg.peerDependenciesMeta?.[name]?.optional !== true) allowed.add(name);
+  }
+  return allowed;
+}
+
+function findDisallowedDtsImports(dtsEntries, pkg) {
+  const allowed = allowedPublicDtsPackages(pkg);
+  const violations = [];
+  for (const { file, content } of dtsEntries) {
+    const specs = new Set(parseModuleImports(file, content).all);
+    for (const match of content.matchAll(/^\s*\/\/\/\s*<reference\s+types=["']([^"']+)["']\s*\/>/gm)) {
+      const ref = match[1];
+      if (ref !== 'node') specs.add(ref);
+    }
+    for (const spec of specs) {
+      const pkgName = packageNameFromSpecifier(spec);
+      if (pkgName === null || pkgName === 'node:') continue;
+      if (!allowed.has(pkgName)) violations.push(`${file} -> ${spec} (${pkgName})`);
+    }
+  }
+  return violations.sort();
+}
+
+let dtsCount = 0;
+await check('public-dts-boundary', () => {
+  const pkg = JSON.parse(readFileSync(path.join(REPO_ROOT, 'package.json'), 'utf8'));
+  const dtsEntries = collectDtsEntries(path.join(REPO_ROOT, 'dist'));
+  dtsCount = dtsEntries.length;
+  assert.ok(dtsEntries.length > 0, 'expected emitted dist/**/*.d.ts files (run npm run build first)');
+  assert.deepEqual(
+    findDisallowedDtsImports(dtsEntries, pkg),
+    [],
+    'emitted dist/**/*.d.ts must only import dependencies, non-optional peerDependencies, or node:*',
+  );
+
+  assert.equal(
+    findDisallowedDtsImports([{ file: 'dist/decision.d.ts', content: "import type { EntryType } from '@typesafe-ai/sdk';" }], pkg).length,
+    1,
+    'mutation check: must reject optionalDependency import from @typesafe-ai/sdk',
+  );
+  assert.equal(
+    findDisallowedDtsImports([{ file: 'dist/workers.d.ts', content: "import type { Browser } from '@cloudflare/playwright';" }], pkg).length,
+    1,
+    'mutation check: must reject optional peerDependency import from @cloudflare/playwright',
+  );
+  assert.equal(
+    findDisallowedDtsImports([{ file: 'dist/inline.d.ts', content: "export type Leak = import('@typesafe-ai/sdk').Usage;" }], pkg).length,
+    1,
+    'mutation check: must reject inline import() type from @typesafe-ai/sdk',
+  );
+  assert.equal(
+    findDisallowedDtsImports([{ file: 'dist/dev.d.ts', content: "import type { TestType } from '@playwright/test';" }], pkg).length,
+    1,
+    'mutation check: must reject devDependency import from @playwright/test',
+  );
+  assert.deepEqual(
+    findDisallowedDtsImports(
+      [{
+        file: 'dist/ok.d.ts',
+        content: [
+          "import type { Page } from 'playwright-core';",
+          "import { z } from 'zod';",
+          "import type { McpServer } from '@modelcontextprotocol/server';",
+          "import type { Readable } from 'node:stream';",
+          "import type { DecisionRequest } from './decision.js';",
+        ].join('\n'),
+      }],
+      pkg,
+    ),
+    [],
+    'mutation check: allowed dependencies, non-optional peers, node:*, and relative imports must pass',
+  );
+});
+
 if (failures.length > 0) {
   console.error('Architecture guardrail checks failed:\n' + failures.map(f => `  - ${f}`).join('\n'));
   process.exit(1);
 }
 
-console.log(`check:arch passed (${srcFiles.length} src modules, ${commandCount} commands, cycles, boundaries & contracts verified).`);
+console.log(`check:arch passed (${srcFiles.length} src modules, ${dtsCount} d.ts files, ${commandCount} commands, cycles, boundaries & contracts verified).`);

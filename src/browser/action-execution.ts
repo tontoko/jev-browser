@@ -1,6 +1,5 @@
 import { randomUUID } from 'node:crypto';
 import type { Page } from 'playwright-core';
-import type { EntryType } from '@typesafe-ai/sdk';
 import {
   actionCandidates,
   actionDescription,
@@ -13,6 +12,7 @@ import {
   DECISION_REQUEST_BYTES,
   decisionRequestBytes,
   type DecisionEngine,
+  type DecisionEntry,
   type DecisionRequest,
 } from '../decision.js';
 import { BrowserError, diagnostic, obscuredTarget } from '../errors.js';
@@ -83,7 +83,7 @@ export async function chooseActionOp(
     }
     const actions = actionCandidates(observed.data, values, view.maxCandidates);
     if (!actions.size && !allowDone) return null;
-    const criteria: Record<string, EntryType> = {};
+    const criteria: Record<string, DecisionEntry> = {};
     for (const [id, action] of actions) criteria[id] = json(actionDescription(action));
     criteria.__none__ = 'No matching safe next action is grounded in this observation, or required input is missing. Do not guess.';
     if (allowDone) {

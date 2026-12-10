@@ -2,7 +2,18 @@ export { JevBrowser } from './browser.js';
 export { JevDecisionEngine } from './decision.js';
 export { OpenAIDecisionEngine, createDecisionEngine } from './openai-decision.js';
 export type { OpenAIDecisionOptions } from './openai-decision.js';
-export type { DecisionEngine, DecisionRequest, DecisionResult, JevOptions } from './decision.js';
+export type {
+  DecisionChoiceCriteria,
+  DecisionChoiceQuestion,
+  DecisionEngine,
+  DecisionEntry,
+  DecisionFetch,
+  DecisionJsonValue,
+  DecisionRequest,
+  DecisionResult,
+  DecisionUsage,
+  JevOptions,
+} from './decision.js';
 export { BrowserError } from './errors.js';
 export type { BrowserErrorCode, BrowserErrorOptions } from './errors.js';
 export { screenSchema } from './screen.js';

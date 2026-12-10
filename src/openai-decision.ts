@@ -1,6 +1,6 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import { BrowserError } from './errors.js';
-import { JevDecisionEngine, loopback, setting, wireDecisionRequest, type DecisionEngine, type DecisionRequest, type DecisionResult, type JevOptions } from './decision.js';
+import { JevDecisionEngine, loopback, setting, wireDecisionRequest, type DecisionEngine, type DecisionFetch, type DecisionRequest, type DecisionResult, type JevOptions } from './decision.js';
 
 export interface OpenAIDecisionOptions {
   /** OpenAI-compatible API base URL (e.g. https://api.deepseek.com/v1 or https://open.bigmodel.cn/api/paas/v4). */
@@ -18,7 +18,7 @@ export interface OpenAIDecisionOptions {
   responseFormat?: 'json_object' | 'none';
   /** Extra top-level fields merged into the request body (e.g. `{ thinking: { type: 'disabled' } }`). */
   extraBody?: Record<string, unknown>;
-  fetch?: typeof globalThis.fetch;
+  fetch?: DecisionFetch;
 }
 
 const SYSTEM_PROMPT = [
@@ -183,7 +183,7 @@ export class OpenAIDecisionEngine implements DecisionEngine {
   readonly #headers: Record<string, string>;
   private readonly responseFormat: 'json_object' | 'none';
   private readonly extraBody: Record<string, unknown> | undefined;
-  private readonly fetchFn: typeof globalThis.fetch;
+  private readonly fetchFn: DecisionFetch;
 
   constructor(options: OpenAIDecisionOptions = {}) {
     const rawBase = setting(options.baseURL) ?? setting(process.env.JEV_OPENAI_BASE_URL) ?? setting(process.env.OPENAI_BASE_URL);
@@ -324,7 +324,7 @@ export function createDecisionEngine(options: JevOptions = {}): DecisionEngine {
       model: options.model,
       timeoutMs: options.timeoutMs,
       headers: options.headers,
-      fetch: options.fetch as typeof globalThis.fetch | undefined,
+      fetch: options.fetch,
     });
   }
   return new JevDecisionEngine(options);
