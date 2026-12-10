@@ -5,6 +5,8 @@ import { fileURLToPath } from 'node:url';
 import { createInterface } from 'node:readline';
 import { once } from 'node:events';
 import { JevBrowser } from './browser.js';
+import { installNodeRuntime } from './browser/node-runtime.js';
+installNodeRuntime();
 import { parseCommand, executeCommand, commandSchemas } from './commands.js';
 import { BrowserError, publicError } from './errors.js';
 import { startMcpStdio } from './stdio.js';

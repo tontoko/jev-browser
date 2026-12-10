@@ -1,6 +1,4 @@
 import { randomUUID } from 'node:crypto';
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
-import { dirname } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { inputBindings } from './actions.js';
 import { flattenInputs, inputAction } from './bindings.js';
@@ -63,34 +61,6 @@ export class MemoryTrajectoryStore implements TrajectoryStore {
     this.records.delete(key);
   }
   get size(): number { return this.records.size; }
-}
-
-export class JsonFileTrajectoryStore implements TrajectoryStore {
-  private records: Record<string, TrajectoryRecord>;
-  constructor(private readonly filePath: string) {
-    try { this.records = JSON.parse(readFileSync(filePath, 'utf8')) as Record<string, TrajectoryRecord>; }
-    catch { this.records = {}; }
-  }
-  get(key: string): TrajectoryRecord | undefined {
-    const rec = this.records[key];
-    return rec ? structuredClone(rec) : undefined;
-  }
-  private persist(): void {
-    mkdirSync(dirname(this.filePath), { recursive: true });
-    const tmp = `${this.filePath}.tmp.${process.pid}.${randomUUID()}`;
-    writeFileSync(tmp, JSON.stringify(this.records, null, 2), 'utf8');
-    renameSync(tmp, this.filePath);
-  }
-  set(key: string, record: TrajectoryRecord): void {
-    try { this.records = { ...(JSON.parse(readFileSync(this.filePath, 'utf8')) as Record<string, TrajectoryRecord>), ...this.records }; }
-    catch { /* fresh file */ }
-    this.records[key] = structuredClone(record);
-    this.persist();
-  }
-  delete(key: string): void {
-    delete this.records[key];
-    this.persist();
-  }
 }
 
 export function pageFingerprint(snapshot: Snapshot, normalizeOptions?: CacheNormalizeOptions): string {

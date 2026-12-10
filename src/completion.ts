@@ -6,6 +6,53 @@ import type { RunVerification, Snapshot, TextEvidence } from './types.js';
 export interface CommitReadback { verification: RunVerification; stage: 'final' | 'continue' }
 import type { InputBinding } from './bindings.js';
 const normalized = (text: string) => text.replace(/\s+/g,' ').trim();
+const fieldTokens = (text: string): string[] =>
+  text.replace(/([\p{Ll}\p{N}])(\p{Lu})/gu, '$1 $2').toLowerCase().split(/[^\p{L}\p{N}]+/u).filter(Boolean);
+const containsTokenSequence = (haystack: string[], needle: string[]): boolean => {
+  if (!needle.length || needle.length > haystack.length) return false;
+  for (let i = 0; i <= haystack.length - needle.length; i++) {
+    if (needle.every((token, offset) => haystack[i + offset] === token)) return true;
+  }
+  return false;
+};
+const contextWithoutValue = (source: TextEvidence): string => {
+  const ctx = normalized(source.context);
+  const val = normalized(source.text);
+  if (!val || ctx === val) return '';
+  const idx = ctx.lastIndexOf(val);
+  return idx >= 0 ? `${ctx.slice(0, idx)} ${ctx.slice(idx + val.length)}` : ctx;
+};
+const inputFieldMatches = (input: InputBinding, candidateLabel: string): boolean => {
+  const hayTokens = fieldTokens(candidateLabel);
+  if (!hayTokens.length) return false;
+  const leaf = input.path.split('/').pop()?.replaceAll('~1', '/').replaceAll('~0', '~') ?? '';
+  return [fieldTokens(input.label), fieldTokens(leaf)].some(needle => containsTokenSequence(hayTokens, needle));
+};
+const hasConflictingUnclaimedSource = (
+  input: InputBinding,
+  sources: TextEvidence[],
+  valueSources: TextEvidence[],
+  claimed: Set<string>,
+): boolean => {
+  const valueContextCounts = new Map<string, number>();
+  for (const source of valueSources) {
+    const ctx = normalized(source.context);
+    valueContextCounts.set(ctx, (valueContextCounts.get(ctx) ?? 0) + 1);
+  }
+  for (const [index, source] of sources.entries()) {
+    if (['term', 'heading'].includes(source.role) || claimed.has(source.id)) continue;
+    if (inputFieldMatches(input, contextWithoutValue(source))) return true;
+    const prev = index > 0 ? sources[index - 1] : undefined;
+    if (prev?.role === 'term' && inputFieldMatches(input, prev.text)) return true;
+    const ctx = normalized(source.context);
+    if (ctx && valueContextCounts.get(ctx) === 1) {
+      if (sources.some(candidate => candidate.role === 'term' && normalized(candidate.context) === ctx && inputFieldMatches(input, candidate.text))) {
+        return true;
+      }
+    }
+  }
+  return false;
+};
 const hasAnchor = (inputs: InputBinding[]) => inputs.some(input => typeof input.value === 'number' || typeof input.value === 'string' && normalized(input.value).length > 0);
 
 export function recordCounts(snapshot: Snapshot): Map<string, number> {
@@ -55,14 +102,18 @@ export async function verifyReadback(
   const result=await decide({state:{task:instruction,commit:{attempted:true,inputsMatched:true},page:{url:snapshot.url,title:snapshot.title,texts:snapshot.texts.filter(source=>['status','alert','heading'].includes(source.role)).map(({id,text,context,role})=>({id,text,context,role}))},record:{id:record.id,context:record.context},sources:sources.map(source=>({id:source.id,text:source.text,context:source.context})),inputs:inputs.map(input=>({path:input.path,label:input.label,applied:input.applied}))},questions});
   const completion=result.answers.completion?.choice;
   if(completion!=='complete'&&completion!=='continue')return;
-  const readback:string[]=[],unobserved:string[]=[];
+  const valueSources = sources.filter(source => !['term', 'heading'].includes(source.role));
+  const readback:string[]=[],unobserved:string[]=[],unobservedInputs:InputBinding[]=[];
+  const claimed = new Set<string>();
   for(const[index,input]of inputs.entries()){
     const choice=result.answers[`read_${index}`]?.choice;
-    if(choice==='__none__'){unobserved.push(input.path);continue;}
-    const source=sources.find(source=>source.id===choice);
+    if(choice==='__none__'){unobserved.push(input.path);unobservedInputs.push(input);continue;}
+    const source=valueSources.find(source=>source.id===choice);
     if(!source||!sourceMatches(input,source))return;
+    claimed.add(source.id);
     readback.push(input.path);
   }
+  if(unobservedInputs.some(input=>hasConflictingUnclaimedSource(input,sources,valueSources,claimed)))return;
   const identities=inputs.filter(input=>readback.includes(input.path));
   const identity=hasAnchor(identities);
   if(!identity)return;
