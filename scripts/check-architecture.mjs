@@ -25,6 +25,7 @@ const REPO_ROOT = path.resolve(import.meta.dirname, '..');
 const PURE_LEAF_AND_LAB_MODULES = [
   'src/types.ts',
   'src/errors.ts',
+  'src/url-policy.ts',
   'src/safety-policy.ts',
   'src/safety-policy-core.ts',
   'src/redact.ts',

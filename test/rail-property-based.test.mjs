@@ -2,7 +2,8 @@ import assert from 'node:assert/strict';
 import test, { describe } from 'node:test';
 import { formatCompactSnapshot } from '../dist/compact.js';
 import { redactSecrets, redactString } from '../dist/redact.js';
-import { evaluateSafetyPolicy, globToRegExp } from '../dist/safety-policy.js';
+import { policyDenies } from '../dist/redirect-guard.js';
+import { evaluateSafetyPolicy, globToRegExp, matchesAllowedDomain } from '../dist/safety-policy.js';
 import { pageFingerprint } from '../dist/trajectory.js';
 import { OpenAIDecisionEngine } from '../dist/openai-decision.js';
 import { SystemOneScreenJudge, judgeFromScreen } from '../dist/screen-judge.js';
@@ -255,6 +256,73 @@ describe('Polku-style deterministic property-based rails (PBT)', () => {
         async () => ({ answers: { completion: { choice: 'complete', confidence: 1 }, read_0: { choice: 'email', confidence: 1 }, read_1: { choice: '__none__', confidence: 1 } } }),
       );
       assert.equal(rejected, undefined, `iteration ${i}: __none__ must not hide conflicting field ${field}`);
+    }
+  });
+
+  test('PBT: allowlist scheme/port/IPv6 rules enforce exact constraints across 150 randomized URLs', () => {
+    const rng = createRng(0x55524c50);
+    for (let i = 0; i < 150; i += 1) {
+      const port = 1000 + Math.floor(rng() * 50000);
+      const otherPort = port === 8443 ? 8444 : 8443;
+      const slug = randomAlphaNum(rng, 2, 10);
+      const rule = `https://app.example:${port}`;
+      assert.equal(matchesAllowedDomain(`https://app.example:${port}/${slug}`, [rule]), true);
+      assert.equal(matchesAllowedDomain(`http://app.example:${port}/${slug}`, [rule]), false);
+      assert.equal(matchesAllowedDomain(`https://app.example:${otherPort}/${slug}`, [rule]), false);
+      assert.equal(matchesAllowedDomain(`http://[::1]:${port}/${slug}`, [`[::1]:${port}`]), true);
+      assert.equal(matchesAllowedDomain(`http://[::1]:${otherPort}/${slug}`, [`[::1]:${port}`]), false);
+    }
+  });
+
+  test('PBT: multi-pass percent-encoding and path traversal never evade blockedUrlPatterns (150 cases)', () => {
+    const rng = createRng(0x454e4344);
+    const policy = { blockedUrlPatterns: ['**/account/delete**', '*checkout*'] };
+    const encodeChar = (ch, rounds) => {
+      let out = `%${ch.charCodeAt(0).toString(16)}`;
+      for (let r = 1; r < rounds; r += 1) out = out.replace(/%/g, '%25');
+      return out;
+    };
+    for (let i = 0; i < 150; i += 1) {
+      const rounds = 1 + Math.floor(rng() * 8);
+      const encodedCheckout = `https://app.example/${encodeChar('c', rounds)}heckout/${randomAlphaNum(rng, 2, 6)}`;
+      assert.ok(evaluateSafetyPolicy(policy, { url: encodedCheckout }), `iteration ${i}: ${rounds}-pass encoded checkout must be blocked`);
+
+      const junk = randomAlphaNum(rng, 2, 6);
+      const traversal = pick(rng, [
+        `https://app.example/account//delete/${junk}`,
+        `https://app.example/account/./delete/${junk}`,
+        `https://app.example/${junk}/../account/delete`,
+        `https://app.example/account\\delete\\${junk}`,
+      ]);
+      assert.ok(evaluateSafetyPolicy(policy, { url: traversal }), `iteration ${i}: traversal ${traversal} must be blocked`);
+
+      const overEncoded = `https://app.example/${encodeChar('c', 9 + Math.floor(rng() * 3))}heckout`;
+      assert.ok(evaluateSafetyPolicy(policy, { url: overEncoded }), `iteration ${i}: over-encoded URL must fail closed`);
+    }
+  });
+
+  test('PBT: subresource SSRF blocks randomized private/local/metadata hosts while allowing public hosts unless strict (150 cases)', () => {
+    const rng = createRng(0x53535246);
+    const policy = { allowedDomains: ['https://app.example'], safetyPolicy: { allowedOrigins: ['https://app.example'] } };
+    const strictPolicy = { allowedDomains: ['https://app.example'], safetyPolicy: { allowedOrigins: ['https://app.example'], enforceSubresourceOrigins: true } };
+    for (let i = 0; i < 150; i += 1) {
+      const a = 1 + Math.floor(rng() * 250);
+      const b = 1 + Math.floor(rng() * 250);
+      const privateTarget = pick(rng, [
+        `http://127.0.${a}.${b}/p`,
+        `http://10.${a}.${b}.1/p`,
+        `http://172.${16 + Math.floor(rng() * 16)}.${a}.${b}/p`,
+        `http://192.168.${a}.${b}/p`,
+        `http://169.254.${a}.${b}/latest/meta-data/`,
+        `http://[::1]:${1000 + a}/p`,
+        `http://[fd${a.toString(16).padStart(2, '0')}::1]/p`,
+        `http://metadata.google.internal/${randomAlphaNum(rng, 2, 6)}`,
+      ]);
+      assert.ok(policyDenies(policy, { url: privateTarget, method: 'GET', isNavigation: false }), `iteration ${i}: must block private subresource ${privateTarget}`);
+
+      const publicCdn = `https://cdn-${randomAlphaNum(rng, 3, 6).toLowerCase()}.example.net/${randomAlphaNum(rng, 3, 8)}.js`;
+      assert.equal(policyDenies(policy, { url: publicCdn, method: 'GET', isNavigation: false }), undefined);
+      assert.ok(policyDenies(strictPolicy, { url: publicCdn, method: 'GET', isNavigation: false }));
     }
   });
 });
