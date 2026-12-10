@@ -1,6 +1,4 @@
-import { createHash, randomUUID } from 'node:crypto';
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
-import { dirname } from 'node:path';
+import { createHash } from 'node:crypto';
 import { wireDecisionRequest, type DecisionEngine, type DecisionRequest, type DecisionResult } from './decision.js';
 
 export interface CacheNormalizer {
@@ -120,29 +118,6 @@ export class MemoryDecisionCache implements DecisionCacheStore {
   clear(): void { this.map.clear(); }
 }
 
-export class JsonFileDecisionCache implements DecisionCacheStore {
-  private data: Record<string, DecisionResult>;
-  constructor(private readonly filePath: string) {
-    try { this.data = JSON.parse(readFileSync(filePath, 'utf8')) as Record<string, DecisionResult>; }
-    catch { this.data = {}; }
-  }
-  get(key: string): DecisionResult | undefined {
-    const hit = this.data[key];
-    return hit ? structuredClone(hit) : undefined;
-  }
-  set(key: string, result: DecisionResult): void {
-    let merged: Record<string, DecisionResult>;
-    try { merged = { ...(JSON.parse(readFileSync(this.filePath, 'utf8')) as Record<string, DecisionResult>), ...this.data }; }
-    catch { merged = { ...this.data }; }
-    merged[key] = structuredClone(result);
-    this.data = merged;
-    mkdirSync(dirname(this.filePath), { recursive: true });
-    const tmp = `${this.filePath}.tmp.${process.pid}.${randomUUID()}`;
-    writeFileSync(tmp, JSON.stringify(this.data, null, 2), 'utf8');
-    renameSync(tmp, this.filePath);
-  }
-}
-
 function cachedResultFits(result: DecisionResult, request: DecisionRequest): boolean {
   for (const [id, question] of Object.entries(request.questions)) {
     const answer = result.answers?.[id];
@@ -150,6 +125,10 @@ function cachedResultFits(result: DecisionResult, request: DecisionRequest): boo
     if (!Number.isFinite(answer.confidence) || answer.confidence < 0 || answer.confidence > 1) return false;
   }
   return true;
+}
+
+function isSemanticVerificationRequest(request: DecisionRequest): boolean {
+  return Object.keys(request.questions).some(key => key.startsWith('compare_') || key.startsWith('source_'));
 }
 
 /**
@@ -171,6 +150,9 @@ export class CachedDecisionEngine implements DecisionEngine {
 
   async decide(request: DecisionRequest, options?: { signal?: AbortSignal; maxRetries?: number }): Promise<DecisionResult> {
     options?.signal?.throwIfAborted();
+    if (isSemanticVerificationRequest(request)) {
+      return this.inner.decide(request, options);
+    }
     const key = normalizedCacheKey(wireDecisionRequest(request), this.normalizeOptions);
     const cached = await this.store.get(key);
     if (cached && cachedResultFits(cached, request)) {

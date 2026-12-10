@@ -1,7 +1,8 @@
 import { createHash } from 'node:crypto';
 import { BrowserError } from './errors.js';
-import { loopback, setting, type DecisionEngine, type DecisionRequest, type DecisionResult } from './decision.js';
+import { setting, type DecisionEngine, type DecisionRequest, type DecisionResult } from './decision.js';
 import type { ScreenResult } from './screen.js';
+import { createNoRedirectFetch, validateEndpointURL } from './url-policy.js';
 
 /** Only captured pixels and their geometry. No DOM, source, route or expected answer. */
 export interface VisualObservation {
@@ -75,14 +76,11 @@ export class ChatCompletionsImageUnderstanding implements ImageUnderstanding {
   private readonly fetcher: typeof globalThis.fetch;
 
   constructor(options: ImageUnderstandingOptions) {
-    const base = URL.parse(setting(options?.baseURL) ?? '');
-    if (!base || !['http:', 'https:'].includes(base.protocol))
-      throw new BrowserError('CONFIG', 'Image understanding requires an explicit HTTP(S) baseURL.');
-    if (base.username || base.password || base.search || base.hash)
-      throw new BrowserError('CONFIG', 'The image baseURL must not contain credentials, a query or a fragment.');
     // Screenshots can hold anything on the page, so they travel only over HTTPS or stay on this machine.
-    if (base.protocol === 'http:' && !loopback(base.hostname))
-      throw new BrowserError('CONFIG', 'Screenshots are sent only over HTTPS or to a loopback endpoint. Use an https:// image baseURL.');
+    const base = validateEndpointURL(setting(options?.baseURL), {
+      label: 'image',
+      insecureMessage: 'Screenshots are sent only over HTTPS or to a loopback endpoint. Use an https:// image baseURL.',
+    });
     if (typeof options.model !== 'string' || !options.model.trim())
       throw new BrowserError('CONFIG', 'Image understanding requires an explicit image-capable model.');
     const timeoutMs = options.timeoutMs ?? 30_000;
@@ -93,7 +91,7 @@ export class ChatCompletionsImageUnderstanding implements ImageUnderstanding {
     this.model = options.model.trim();
     this.#apiKey = setting(options.apiKey);
     this.timeoutMs = timeoutMs;
-    this.fetcher = options.fetch ?? globalThis.fetch;
+    this.fetcher = createNoRedirectFetch(options.fetch);
   }
 
   async describe(observation: VisualObservation, options: { signal?: AbortSignal } = {}): Promise<ImageDescription> {

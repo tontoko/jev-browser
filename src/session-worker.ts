@@ -3,6 +3,8 @@ import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { writeFile, rm } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { JevBrowser } from './browser.js';
+import { installNodeRuntime } from './browser/node-runtime.js';
+installNodeRuntime();
 import { publicURL } from './observation.js';
 import { executeCommand, parseCommand } from './commands.js';
 import { BrowserError, publicError } from './errors.js';

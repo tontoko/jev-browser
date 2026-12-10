@@ -1,6 +1,7 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import { BrowserError } from './errors.js';
-import { JevDecisionEngine, loopback, setting, wireDecisionRequest, type DecisionEngine, type DecisionRequest, type DecisionResult, type JevOptions } from './decision.js';
+import { JevDecisionEngine, setting, wireDecisionRequest, type DecisionEngine, type DecisionFetch, type DecisionRequest, type DecisionResult, type JevOptions } from './decision.js';
+import { createNoRedirectFetch, validateEndpointURL } from './url-policy.js';
 
 export interface OpenAIDecisionOptions {
   /** OpenAI-compatible API base URL (e.g. https://api.deepseek.com/v1 or https://open.bigmodel.cn/api/paas/v4). */
@@ -18,7 +19,7 @@ export interface OpenAIDecisionOptions {
   responseFormat?: 'json_object' | 'none';
   /** Extra top-level fields merged into the request body (e.g. `{ thinking: { type: 'disabled' } }`). */
   extraBody?: Record<string, unknown>;
-  fetch?: typeof globalThis.fetch;
+  fetch?: DecisionFetch;
 }
 
 const SYSTEM_PROMPT = [
@@ -110,11 +111,12 @@ function expandEffectAnswers(
   return expanded;
 }
 
-function resolveCompletionsURL(rawBase: string): URL {
-  const parsed = URL.parse(rawBase);
-  if (!parsed || !['http:', 'https:'].includes(parsed.protocol)) {
-    throw new BrowserError('CONFIG', 'The OpenAI-compatible decision baseURL must be an HTTP(S) URL.');
-  }
+function resolveCompletionsURL(rawBase: string, allowPlaintextHttp: boolean): URL {
+  const parsed = validateEndpointURL(rawBase, {
+    label: 'OpenAI-compatible decision',
+    allowPlaintextHttp,
+    insecureMessage: 'An API key is sent only over HTTPS or to a loopback endpoint. Use an https:// baseURL.',
+  });
   const cleanPath = parsed.pathname.replace(/\/+$/, '');
   if (!cleanPath.endsWith('/chat/completions')) {
     parsed.pathname = `${cleanPath}/chat/completions`;
@@ -132,7 +134,11 @@ function extractJSON(text: string): unknown {
     const start = candidate.indexOf('{');
     const end = candidate.lastIndexOf('}');
     if (start >= 0 && end > start) {
-      return JSON.parse(candidate.slice(start, end + 1));
+      try {
+        return JSON.parse(candidate.slice(start, end + 1));
+      } catch {
+        // Fall through to INVALID_DECISION below.
+      }
     }
     throw new BrowserError('INVALID_DECISION', 'OpenAI-compatible decision model did not return valid JSON.');
   }
@@ -150,19 +156,17 @@ function parseAnswers(payload: unknown, request: DecisionRequest): DecisionResul
   const answers: DecisionResult['answers'] = {};
   for (const [id, question] of Object.entries(request.questions)) {
     const entry = rawAnswers[id];
-    let choice: string | undefined;
-    let confidence: number | undefined;
-    if (typeof entry === 'string') {
-      choice = entry;
-      confidence = 0.85;
-    } else if (entry && typeof entry === 'object' && !Array.isArray(entry)) {
-      const obj = entry as Record<string, unknown>;
-      if (typeof obj.choice === 'string') choice = obj.choice;
-      if (typeof obj.confidence === 'number') confidence = obj.confidence;
-      else if (obj.confidence === undefined) confidence = 0.85;
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+      throw new BrowserError('INVALID_DECISION', `OpenAI-compatible model returned a non-object answer for question "${id}".`);
     }
-    if (!choice || !Object.hasOwn(question.criteria, choice) || confidence === undefined || !Number.isFinite(confidence) || confidence < 0 || confidence > 1) {
+    const obj = entry as Record<string, unknown>;
+    const choice = typeof obj.choice === 'string' ? obj.choice : undefined;
+    const confidence = typeof obj.confidence === 'number' ? obj.confidence : undefined;
+    if (!choice || !Object.hasOwn(question.criteria, choice)) {
       throw new BrowserError('INVALID_DECISION', `OpenAI-compatible model returned an invalid or missing choice for question "${id}".`);
+    }
+    if (confidence === undefined || !Number.isFinite(confidence) || confidence < 0 || confidence > 1) {
+      throw new BrowserError('INVALID_DECISION', `OpenAI-compatible model returned an invalid or missing confidence for question "${id}".`);
     }
     answers[id] = { choice, confidence };
   }
@@ -190,11 +194,8 @@ export class OpenAIDecisionEngine implements DecisionEngine {
     if (!rawBase) {
       throw new BrowserError('CONFIG', 'OpenAI-compatible decision engine requires baseURL, JEV_OPENAI_BASE_URL, or OPENAI_BASE_URL.');
     }
-    const url = resolveCompletionsURL(rawBase);
     const apiKey = setting(options.apiKey) ?? setting(process.env.JEV_OPENAI_API_KEY) ?? setting(process.env.OPENAI_API_KEY);
-    if (apiKey && url.protocol === 'http:' && !loopback(url.hostname)) {
-      throw new BrowserError('CONFIG', 'An API key is sent only over HTTPS or to a loopback endpoint. Use an https:// baseURL.');
-    }
+    const url = resolveCompletionsURL(rawBase, !apiKey);
     const model = setting(options.model) ?? setting(process.env.JEV_OPENAI_MODEL) ?? setting(process.env.JEV_MODEL);
     if (!model) {
       throw new BrowserError('CONFIG', 'OpenAI-compatible decision engine requires model, JEV_OPENAI_MODEL, or JEV_MODEL.');
@@ -208,7 +209,7 @@ export class OpenAIDecisionEngine implements DecisionEngine {
     this.#headers = { ...(options.headers ?? {}) };
     this.responseFormat = options.responseFormat ?? 'json_object';
     this.extraBody = options.extraBody ? { ...options.extraBody } : undefined;
-    this.fetchFn = options.fetch ?? globalThis.fetch;
+    this.fetchFn = createNoRedirectFetch(options.fetch as typeof globalThis.fetch | undefined);
   }
 
   async decide(request: DecisionRequest, options: { signal?: AbortSignal; maxRetries?: number } = {}): Promise<DecisionResult> {
@@ -324,7 +325,7 @@ export function createDecisionEngine(options: JevOptions = {}): DecisionEngine {
       model: options.model,
       timeoutMs: options.timeoutMs,
       headers: options.headers,
-      fetch: options.fetch as typeof globalThis.fetch | undefined,
+      fetch: options.fetch,
     });
   }
   return new JevDecisionEngine(options);

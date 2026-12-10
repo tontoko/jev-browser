@@ -25,9 +25,7 @@ export const isSqlitePath = (filePath: string): boolean => SQLITE_EXT_RE.test(fi
 
 async function openWalDatabase(filePath: string): Promise<SqliteDatabase> {
   if (filePath !== ':memory:') mkdirSync(dirname(filePath), { recursive: true });
-  // Dynamic specifier keeps Cloudflare Workers (workerd) bundles free of node:sqlite.
-  const modName = 'node:sqlite';
-  const sqlite = await import(/* @vite-ignore */ modName) as unknown as NodeSqliteModule;
+  const sqlite = await import('node:sqlite') as unknown as NodeSqliteModule;
   const db = new sqlite.DatabaseSync(filePath);
   if (filePath !== ':memory:') db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;');
   db.exec('PRAGMA busy_timeout = 5000;');
