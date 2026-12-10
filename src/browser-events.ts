@@ -1,7 +1,7 @@
 import type { BrowserContext, ConsoleMessage, Dialog, Download, ElementHandle, FileChooser, Frame, Locator, Page, Request, Route } from 'playwright-core';
 import type { Response as PwResponse } from 'playwright-core';
 import { BrowserError } from './errors.js';
-import { FileAccess } from './paths.js';
+import { getNodeRuntime, unavailableFileAccess, type FileAccessLike } from './browser/runtime-adapters.js';
 import { publicURL } from './observation.js';
 import type { BrowserOptions, BrowserDialog } from './types.js';
 
@@ -17,7 +17,7 @@ interface TrackedPage { id: number; navigation: number; chooser?: FileChooser; h
 const push = <T>(entries: T[], entry: T, limit: number) => { entries.push(entry); if (entries.length > limit) entries.shift(); };
 /** Mechanical browser operations. The shared core supplies locking, authorization and reference identity. */
 export class BrowserEvents {
-  protected readonly files: FileAccess;
+  protected readonly files: FileAccessLike;
   protected readonly context: BrowserContext;
   private readonly tracked = new Map<Page, TrackedPage>();
   private pageCount = 0;
@@ -38,7 +38,7 @@ export class BrowserEvents {
 
   constructor(protected readonly host: NativeHost, protected readonly options: BrowserOptions) {
     this.context = host.page().context();
-    this.files = new FileAccess(options.fileRoots ?? [process.cwd()], options.outputDir ?? '.jev-browser/artifacts');
+    this.files = getNodeRuntime()?.createFileAccess(options.fileRoots, options.outputDir) ?? unavailableFileAccess();
     for (const page of this.context.pages()) this.attach(page);
     this.context.on('page', this.onPage);
   }

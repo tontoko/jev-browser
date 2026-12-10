@@ -12,18 +12,32 @@ export function lineLimitForPath(rel, limits = { prod: PROD_MAX_LINES, test: TES
   return TEST_FILE_RE.test(rel) ? limits.test : limits.prod;
 }
 
+export function validateLongFileBaseline(parsed) {
+  const prod = parsed?.limits?.prod ?? PROD_MAX_LINES;
+  const test = parsed?.limits?.test ?? TEST_MAX_LINES;
+  if (typeof prod !== 'number' || !Number.isSafeInteger(prod) || prod < 1 || prod > PROD_MAX_LINES) {
+    throw new Error(
+      `Invalid long-file baseline: limits.prod (${String(prod)}) must be an integer between 1 and ${PROD_MAX_LINES}.`,
+    );
+  }
+  if (typeof test !== 'number' || !Number.isSafeInteger(test) || test < 1 || test > TEST_MAX_LINES) {
+    throw new Error(
+      `Invalid long-file baseline: limits.test (${String(test)}) must be an integer between 1 and ${TEST_MAX_LINES}.`,
+    );
+  }
+  const longFile = parsed?.longFile && typeof parsed.longFile === 'object' ? parsed.longFile : {};
+  return {
+    limits: { prod, test },
+    longFile,
+  };
+}
+
 export function loadLongFileBaseline(baselinePath) {
   if (!existsSync(baselinePath)) {
     return { limits: { prod: PROD_MAX_LINES, test: TEST_MAX_LINES }, longFile: {} };
   }
   const parsed = JSON.parse(readFileSync(baselinePath, 'utf8'));
-  return {
-    limits: {
-      prod: typeof parsed?.limits?.prod === 'number' ? parsed.limits.prod : PROD_MAX_LINES,
-      test: typeof parsed?.limits?.test === 'number' ? parsed.limits.test : TEST_MAX_LINES,
-    },
-    longFile: parsed?.longFile && typeof parsed.longFile === 'object' ? parsed.longFile : {},
-  };
+  return validateLongFileBaseline(parsed);
 }
 
 export function evaluateLongFileRatchet(lineCounts, baseline) {

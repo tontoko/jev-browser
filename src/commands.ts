@@ -145,11 +145,14 @@ export const commandSchemas = {
 };
 export type CommandName = keyof typeof commandSchemas;
 export type Command = { [K in CommandName]: { command: K } & z.output<(typeof commandSchemas)[K]> }[CommandName];
-const descriptions: Partial<Record<CommandName, string>> = {
+export const commandDescriptions: Record<CommandName, string> = {
   screen: 'Observe viewport pixels or send one physical input. Start with action look. click, move, drag, scroll, type, press, back, forward and reload require the latest observationId; field descriptions state each action\'s arguments. Rejected requests keep that observationId usable; after failed captures, back, forward or reload can recover without one. Returns fresh images, real timestamps and whether the main frame navigated, never DOM, selectors, labels or URL metadata.',
   screen_decide: 'Opt-in, needs --vision-base-url and --vision-model. Capture the viewport once, have the configured image endpoint describe it, and answer the questions with Jev from that description only. Sends no input. Returns decision, the description with provenance, and evidence.observationId, which is the current screen observation. Descriptions can be wrong; never proof of a saved result.',
   goto: 'Navigate to an HTTP(S) URL. Alias for navigate.',
   navigate: 'Navigate the selected tab to an HTTP(S) URL.',
+  navigate_back: 'Navigate back one entry in the selected tab history. No model call.',
+  navigate_forward: 'Navigate forward one entry in the selected tab history. No model call.',
+  reload: 'Reload the current document in the selected tab. No model call.',
   snapshot: 'Read accessible controls and source text, with short-lived element references. Replaces earlier refs and any pending observe plan; the page is unchanged. No model call.',
   snapshot_diff: 'Capture a fresh snapshot and return only added, removed and changed elements/texts relative to the previous snapshot. Reduces token usage for incremental checks. No model call.',
   find_elements: 'Capture a fresh snapshot and return only elements matching lightweight role, text, tag, fieldName, inputType or disabled filters. Refs are live and ready for click/type. No model call.',
@@ -175,9 +178,16 @@ const descriptions: Partial<Record<CommandName, string>> = {
   resume: 'Resume an opaque continuation in the same browser session. New nested values may be added; existing values cannot change. Unknown commits reconcile read-only before any mutation.',
   assert: 'Deterministically assert a page/element fact with Playwright polling. Failure is an error, never a model opinion.',
   click: 'Click a snapshot ref or caller-authored Playwright selector. element is a human-readable description, not a selector. No model call.',
+  hover: 'Hover over a snapshot ref or caller-authored Playwright selector. No model call.',
+  drag: 'Drag from a start snapshot ref or selector to an end snapshot ref or selector. No model call.',
+  press_key: 'Press a Playwright key or chord on a target element or the currently focused element. No model call.',
+  select_option: 'Select one or more options in a <select> control by value, label, or zero-based index. No model call.',
+  check: 'Set the checked state of a checkbox, radio button, or switch control. No model call.',
   type: 'Fill or type literal text into a snapshot ref or selector. submit presses Enter.',
   fill_form: 'Fill several explicit fields using refs or selectors, without a model call.',
+  wait_for: 'Wait for text visibility/disappearance, a selector state, or a bounded delay in seconds. No model call.',
   tabs: 'List, open, select or close tabs. The session always has a selected Page.',
+  frames: 'List the frames currently attached to the selected tab with index, name, URL, and title. No model call.',
   handle_dialog: 'Accept or dismiss a pending alert/confirm/prompt dialog. A prompt can receive promptText.',
   file_upload: 'Upload paths within configured file roots. Provide a file input target/ref or use a chooser previously opened on the selected tab.',
   downloads: 'List the selected tab\'s downloads (allTabs for every tab), then save one by id within the artifact directory, or cancel it.',
@@ -186,12 +196,17 @@ const descriptions: Partial<Record<CommandName, string>> = {
   take_screenshot: 'Capture viewport/full-page/element PNG or JPEG. Optional filename is inside the artifact directory.',
   screenshot: 'Capture a PNG of the selected viewport.',
   pdf: 'Save a PDF within the artifact directory. Chromium only.',
+  resize: 'Resize the selected tab viewport to the specified width and height in CSS pixels. No model call.',
   evaluate: 'Run a trusted caller-authored JavaScript function in the page. Needs --caps evaluate (or SDK allowEvaluate). Never invokes Jev.',
   init_script: 'Install a trusted page init script. Needs --caps evaluate (or SDK allowEvaluate).',
+  storage: 'Read, write, delete, clear, or list localStorage or sessionStorage entries on the selected page. No model call.',
+  cookies: 'List, add, or clear cookies on the browser context. No model call.',
   storage_state: 'Save cookies and origin state into the artifact directory. Treat the result as a secret.',
+  trace: 'Start or stop Playwright tracing and save the trace archive inside the artifact directory. No model call.',
+  route: 'Install a network route fulfill/abort handler or remove an existing route for a URL pattern. No model call.',
+  mouse: 'Send low-level pointer move, click, down, up, or wheel events at viewport coordinates. No model call.',
   close: 'Close this browser session and its owned resources. Borrowed Page/context are not closed.',
 };
-export const commandDescriptions = Object.fromEntries(Object.keys(commandSchemas).map(name => [name, descriptions[name as CommandName] ?? `Execute native Playwright ${name.replaceAll('_', ' ')} on the selected browser session. No model call.`])) as Record<CommandName, string>;
 export function commandReadOnly(name: CommandName): boolean {
   return ['screen_decide', 'snapshot', 'snapshot_diff', 'find_elements', 'diagnose', 'read', 'gpu_info', 'canvas_inspect', 'design_audit', 'perf_audit', 'observe', 'extract', 'semantic_locate', 'semantic_locate_batch', 'semantic_compare', 'semantic_assert', 'semantic_compare_batch', 'semantic_assert_batch', 'screenshot'].includes(name) || nativeReadOnly.has(name as NativeName);
 }
