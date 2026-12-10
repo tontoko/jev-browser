@@ -10,7 +10,6 @@ import { nativeReadOnly, parseNative, type NativeCommand } from './native-schema
 import { capture, verifyCapturedTarget, type Captured, type Scope } from './observation.js';
 import { createDecisionEngine } from './openai-decision.js';
 import type { PerfAuditOptions, PerfAuditResult } from './perf-audit.js';
-import { assertPlaywrightCore } from './playwright-core-version.js';
 import type { RedirectGuard } from './redirect-guard.js';
 import type { BlockedPolicyEvent } from './safety-policy.js';
 import type { ScreenController, ScreenRequest, ScreenResult } from './screen.js';
@@ -21,7 +20,8 @@ import type { TrajectoryStore } from './trajectory.js';
 import type { ActionPlan, ActOptions, ActResult, BrowserLaunchOptions, BrowserOptions, DiagnoseResult, ExtractOptions, ExtractResult, FindElementsQuery, FindElementsResult, OperationOptions, ReadPageResult, ResumeOptions, RunOptions, RunResult, SemanticCompareOptions, SemanticComparisonRequest, SemanticComparisonResult, SemanticLocateOptions, SemanticTarget, Snapshot, WebMcpToolInfo } from './types.js';
 import { chooseActionOp, executeActOp, executeCapturedOp, type ActionExecutionHost } from './browser/action-execution.js';
 import { releaseContinuationPages, resumeGoalOp, runGoalOp, storeContinuation, type GoalRunnerHost } from './browser/goal-runner.js';
-import { installNetworkPolicies, launchBrowser, validateNavigationURL } from './browser/launch-and-policy.js';
+import { installNetworkPolicies, validateNavigationURL } from './browser/launch-and-policy.js';
+import { getNodeRuntime, requireNodeRuntime } from './browser/runtime-adapters.js';
 import { buildDiagnoseResult, captureAnnotatedScreenshot, executeWebMcp, extractPageContent, filterSnapshotElements, runPerfAuditOp, type TakeScreenshotRequest } from './browser/page-inspection.js';
 import { ensureScreenController, runScreenOp, screenDecideOp, screenJudgeOp, type ScreenOpsHost } from './browser/screen-ops.js';
 import { compareSemanticBatchOp, locateSemanticBatchOp, type SemanticOpsHost } from './browser/semantic-ops.js';
@@ -66,7 +66,7 @@ export class JevBrowser {
   private ownedStores: { close(): Promise<void> }[] = [];
 
   constructor(options: BrowserOptions) {
-    if (!externalPages.has(options.page)) assertPlaywrightCore();
+    if (!externalPages.has(options.page)) getNodeRuntime()?.assertPlaywrightCore();
     this.currentPage = options.page;
     const { apiKey, vision, judge, ...rest } = options;
     this.options = rest;
@@ -133,7 +133,7 @@ export class JevBrowser {
   }
 
   static async launch(options: BrowserLaunchOptions = {}): Promise<JevBrowser> {
-    return launchBrowser(options, async (coreOptions, cleanup) => {
+    return requireNodeRuntime('JevBrowser.launch()').launchBrowser(options, async (coreOptions, cleanup) => {
       const core = new JevBrowser(coreOptions);
       core.ownedCleanup = cleanup;
       if (core.policyReady) await core.policyReady;
