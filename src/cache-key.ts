@@ -152,6 +152,10 @@ function cachedResultFits(result: DecisionResult, request: DecisionRequest): boo
   return true;
 }
 
+function isSemanticVerificationRequest(request: DecisionRequest): boolean {
+  return Object.keys(request.questions).some(key => key.startsWith('compare_') || key.startsWith('source_'));
+}
+
 /**
  * Wraps any DecisionEngine with normalized-key caching so volatile ports, UUIDs,
  * CSRF tokens, and dates do not cause cache misses across runs.
@@ -171,6 +175,9 @@ export class CachedDecisionEngine implements DecisionEngine {
 
   async decide(request: DecisionRequest, options?: { signal?: AbortSignal; maxRetries?: number }): Promise<DecisionResult> {
     options?.signal?.throwIfAborted();
+    if (isSemanticVerificationRequest(request)) {
+      return this.inner.decide(request, options);
+    }
     const key = normalizedCacheKey(wireDecisionRequest(request), this.normalizeOptions);
     const cached = await this.store.get(key);
     if (cached && cachedResultFits(cached, request)) {

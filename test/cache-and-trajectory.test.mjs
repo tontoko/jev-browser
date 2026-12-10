@@ -15,6 +15,7 @@ import {
   normalizeTextForCache,
   normalizedCacheKey,
 } from '../dist/index.js';
+import { compareSemanticWork } from '../dist/semantic.js';
 import { engine, fixtureBrowser } from './helpers.mjs';
 
 let browser;
@@ -289,4 +290,76 @@ test('SqliteDecisionCache and SqliteTrajectoryStore persist ACID records concurr
   assert.equal(r2.replay?.hit, true);
   assert.equal(typeof r2.timings?.replayMs, 'number');
   assert.equal(calls, callsAfter1);
+});
+
+test('CachedDecisionEngine bypasses cache for semantic compare_* and source_* requests across differing dates, times, UUIDs, and tokens', async () => {
+  let innerCalls = 0;
+  const inner = {
+    async decide(req) {
+      innerCalls++;
+      const answers = {};
+      for (const [id, q] of Object.entries(req.questions)) {
+        if (id.startsWith('compare_')) {
+          const actualLine = q.instructions.split('\n').find(line => line.startsWith('Actual grounded evidence:')) ?? '';
+          const isMatch = actualLine.includes('2026-01-15')
+            || actualLine.includes('09:30')
+            || actualLine.includes('550e8400-e29b-41d4-a716-446655440000')
+            || actualLine.includes('abcdef0123456789abcdef0123456789');
+          answers[id] = { choice: isMatch ? 'equivalent' : 'different', confidence: 0.99 };
+        } else if (id.startsWith('source_')) {
+          const firstCandidate = Object.keys(q.criteria).find(k => k.startsWith('candidate_')) ?? '__none__';
+          answers[id] = { choice: firstCandidate, confidence: 0.99 };
+        }
+      }
+      return { answers, model: 'test-semantic', usage: { input_tokens: 10, output_tokens: 5 } };
+    },
+  };
+  const store = new MemoryDecisionCache();
+  const cached = new CachedDecisionEngine(inner, { store });
+  const signal = new AbortController().signal;
+
+  const pairs = [
+    ['2026-01-15', 'Jan 15, 2026', '1999-12-31'],
+    ['09:30', '9:30 AM', '18:45'],
+    ['550e8400-e29b-41d4-a716-446655440000', 'booking 550e8400-e29b-41d4-a716-446655440000', '6ba7b810-9dad-11d1-80b4-00c04fd430c8'],
+    ['abcdef0123456789abcdef0123456789', 'token abcdef0123456789abcdef0123456789', '11111111111111111111111111111111'],
+  ];
+
+  for (const [matchingActual, expected, contradictingActual] of pairs) {
+    const [passRes] = await compareSemanticWork(
+      undefined,
+      [{ evidence: { sourceId: 't0', frame: 0, role: 'text', text: matchingActual, context: matchingActual }, expected, threshold: 0.8, sourceThreshold: 0.8 }],
+      cached,
+      signal,
+      50,
+    );
+    assert.equal(passRes.status, 'passed');
+
+    const [failRes] = await compareSemanticWork(
+      undefined,
+      [{ evidence: { sourceId: 't0', frame: 0, role: 'text', text: contradictingActual, context: contradictingActual }, expected, threshold: 0.8, sourceThreshold: 0.8 }],
+      cached,
+      signal,
+      50,
+    );
+    assert.equal(failRes.status, 'failed');
+  }
+
+  // source_* binding requests must also bypass cache
+  const snapA = {
+    id: 's1', url: 'http://127.0.0.1:4000/a', title: 'A', elements: [], scroll: { y: 0, maxY: 0, height: 720 },
+    truncated: false, truncatedTexts: false, truncatedElements: false,
+    texts: [{ id: 't0', frame: 0, role: 'text', text: '2026-01-15', context: 'Date 2026-01-15' }],
+  };
+  const snapB = {
+    ...snapA, id: 's2',
+    texts: [{ id: 't0', frame: 0, role: 'text', text: '1999-12-31', context: 'Date 1999-12-31' }],
+  };
+  const [srcPass] = await compareSemanticWork(snapA, [{ description: 'booking date', expected: 'Jan 15, 2026', threshold: 0.8, sourceThreshold: 0.8 }], cached, signal, 50);
+  const [srcFail] = await compareSemanticWork(snapB, [{ description: 'booking date', expected: 'Jan 15, 2026', threshold: 0.8, sourceThreshold: 0.8 }], cached, signal, 50);
+  assert.equal(srcPass.status, 'passed');
+  assert.equal(srcFail.status, 'failed');
+  assert.equal(cached.stats.hits, 0);
+  assert.equal(store.size, 0);
+  assert.equal(innerCalls, pairs.length * 2 + 4);
 });

@@ -60,6 +60,11 @@ const probability = (value: unknown, name: string) => {
   if (typeof value !== 'number' || !Number.isFinite(value) || value < 0 || value > 1) throw new BrowserError('INVALID_ARGUMENT', `${name} must be a number from 0 to 1.`);
   return value;
 };
+const judgedProbability = (value: unknown, id: string): number => {
+  if (typeof value !== 'number' || !Number.isFinite(value)) throw new BrowserError('INVALID_DECISION', `The screen judge returned no probability for item ${id}.`);
+  if (value < 0 || value > 1) throw new BrowserError('INVALID_DECISION', `The screen judge returned an out-of-range probability (${value}) for item ${id}; expected a number between 0 and 1.`);
+  return value;
+};
 export function validateJudgeRequest(request: ScreenJudgeRequest) {
   if (!request || typeof request !== 'object' || !request.items || typeof request.items !== 'object') throw new BrowserError('INVALID_ARGUMENT', 'screenJudge needs items.');
   const ids = Object.keys(request.items);
@@ -118,9 +123,7 @@ export class SystemOneScreenJudge implements ScreenJudge {
     if (!answer || !answers) throw new BrowserError('INVALID_DECISION', 'The screen judge returned no answers.');
     const probabilities: Record<string, number> = {};
     for (const id of Object.keys(input.items)) {
-      const value = answers[id]?.noul;
-      if (typeof value !== 'number' || !Number.isFinite(value)) throw new BrowserError('INVALID_DECISION', `The screen judge returned no probability for item ${id}.`);
-      probabilities[id] = Math.min(1, Math.max(0, value));
+      probabilities[id] = judgedProbability(answers[id]?.noul, id);
     }
     return { probabilities, ...(answer.model ? { model: String(answer.model) } : {}), ...(answer.usage && typeof answer.usage === 'object' ? { usage: answer.usage as Record<string, unknown> } : {}) };
   }
@@ -149,8 +152,7 @@ export async function judgeFromScreen(
   options.signal?.throwIfAborted();
   const result: ScreenJudgeResult['items'] = {};
   for (const id of Object.keys(items)) {
-    const p = out.probabilities?.[id];
-    if (typeof p !== 'number' || !Number.isFinite(p)) throw new BrowserError('INVALID_DECISION', `The screen judge returned no probability for item ${id}.`);
+    const p = judgedProbability(out.probabilities?.[id], id);
     result[id] = { probability: p, threshold: thresholds[id]!, passed: p >= thresholds[id]! };
   }
   const failed = Object.keys(result).filter(id => !result[id]!.passed);
