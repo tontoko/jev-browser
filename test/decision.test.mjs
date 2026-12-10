@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import * as sdk from '../dist/index.js';
 import { publicError } from '../dist/errors.js';
-import { workersAiModel } from '../dist/decision.js';
+import { workersAiFetch, workersAiModel } from '../dist/decision.js';
 import { apiResult } from './helpers.mjs';
 const request = {state:{screen:'synthetic test'},questions:{action:{type:'choice',instructions:'Choose a button',criteria:{a:'Submit',__none__:'No match'}}}};
 
@@ -193,4 +193,90 @@ test('only a Cloudflare v4 run path for an @cf model is read as Workers AI', () 
   assert.equal(workersAiModel(new URL(runUrl)),'clef-flash');
   for (const other of ['https://api.cloudflare.com/client/v4/accounts/acc/ai/models','http://api.cloudflare.com/client/v4/accounts/acc/ai/run/@cf/cloudflare/clef','https://example.com/client/v4/accounts/acc/ai/run/@cf/cloudflare/clef'])
     assert.equal(workersAiModel(new URL(other)),undefined,other);
+});
+
+test('payloads over 1 KiB stay uncompressed JSON across hosted, custom, and Workers AI endpoints', async () => {
+  const largeRequest = {
+    state: {
+      screen: 'large-payload-test',
+      padding: 'x'.repeat(2048),
+    },
+    questions: request.questions,
+  };
+  const cases = [
+    { name: 'hosted', options: { apiKey: 'test-only', model: 'pinned-model' }, workers: false },
+    { name: 'custom', options: { baseURL: 'http://127.0.0.1:8765', model: 'pinned-model' }, workers: false },
+    { name: 'workers-ai', options: { baseURL: runUrl, apiKey: 'cf-token' }, workers: true },
+  ];
+  for (const { name, options, workers } of cases) {
+    let seenBody, seenEncoding;
+    const engine = new sdk.JevDecisionEngine({
+      ...options,
+      fetch: async (_u, init) => {
+        seenBody = init?.body;
+        seenEncoding = new Headers(init?.headers).get('content-encoding');
+        const parsed = JSON.parse(seenBody);
+        const result = apiResult(parsed);
+        return workers
+          ? Response.json({ result: { ...result, model: 'clef-flash' }, success: true, errors: [], messages: [] })
+          : Response.json(result);
+      },
+    });
+    const decision = await engine.decide(largeRequest);
+    assert.equal(typeof seenBody, 'string', `${name}: body must be an uncompressed JSON string`);
+    assert.ok(Buffer.byteLength(seenBody) > 1024, `${name}: test payload must exceed 1 KiB`);
+    assert.equal(seenEncoding, null, `${name}: Content-Encoding header must be absent`);
+    const parsed = JSON.parse(seenBody);
+    assert.deepEqual(parsed.state, largeRequest.state, `${name}: full state must be preserved`);
+    assert.deepEqual(parsed.questions, largeRequest.questions, `${name}: full questions must be preserved`);
+    assert.equal(decision.answers.action.choice, 'a', name);
+  }
+});
+
+test('nullable wire token counts normalize to 0 and stay numeric through TieredDecisionEngine', async () => {
+  for (const [wireUsage, expected] of [
+    [{ input_tokens: null, output_tokens: null }, { input_tokens: 0, output_tokens: 0 }],
+    [{ input_tokens: 42, output_tokens: null }, { input_tokens: 42, output_tokens: 0 }],
+    [{ input_tokens: null, output_tokens: 7 }, { input_tokens: 0, output_tokens: 7 }],
+  ]) {
+    const engine = new sdk.JevDecisionEngine({
+      apiKey: 'test-only',
+      fetch: async (_u, init) => {
+        const res = apiResult(JSON.parse(init.body));
+        res.usage = wireUsage;
+        return Response.json(res);
+      },
+    });
+    const result = await engine.decide(request);
+    assert.deepEqual(result.usage, expected);
+  }
+  const primary = new sdk.JevDecisionEngine({
+    apiKey: 'test-only',
+    fetch: async (_u, init) => {
+      const res = apiResult(JSON.parse(init.body));
+      res.answers.action.confidence = 0.2;
+      res.usage = { input_tokens: null, output_tokens: null };
+      return Response.json(res);
+    },
+  });
+  const escalation = {
+    async decide() {
+      return { answers: { action: { choice: 'a', confidence: 0.99 } }, model: 'esc', usage: { input_tokens: 12, output_tokens: 3 }, elapsedMs: 1 };
+    },
+  };
+  const tiered = new sdk.TieredDecisionEngine({ primary, escalation, escalateBelowConfidence: 0.85 });
+  const merged = await tiered.decide(request);
+  assert.deepEqual(merged.usage, { input_tokens: 12, output_tokens: 3 });
+});
+
+test('workersAiFetch rejects non-string init.body instead of sending an empty object', async () => {
+  let called = 0;
+  const wrapped = workersAiFetch(runUrl, 'clef-flash', async () => {
+    called++;
+    return Response.json({ success: true, result: apiResult(request) });
+  });
+  for (const init of [undefined, {}, { body: undefined }, { body: new Uint8Array([1, 2, 3]) }, { body: new Blob(['{}']) }]) {
+    await assert.rejects(wrapped(runUrl, init), { code: 'PROVIDER_ERROR' });
+  }
+  assert.equal(called, 0);
 });
