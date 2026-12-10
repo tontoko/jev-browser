@@ -4,6 +4,8 @@ import { formatCompactSnapshot } from '../dist/compact.js';
 import { redactSecrets, redactString } from '../dist/redact.js';
 import { policyDenies } from '../dist/redirect-guard.js';
 import { evaluateSafetyPolicy, globToRegExp, matchesAllowedDomain } from '../dist/safety-policy.js';
+import { BrowserError } from '../dist/errors.js';
+import { parseTrace } from '../dist/trace.js';
 import { pageFingerprint } from '../dist/trajectory.js';
 import { OpenAIDecisionEngine } from '../dist/openai-decision.js';
 import { SystemOneScreenJudge, judgeFromScreen } from '../dist/screen-judge.js';
@@ -323,6 +325,81 @@ describe('Polku-style deterministic property-based rails (PBT)', () => {
       const publicCdn = `https://cdn-${randomAlphaNum(rng, 3, 6).toLowerCase()}.example.net/${randomAlphaNum(rng, 3, 8)}.js`;
       assert.equal(policyDenies(policy, { url: publicCdn, method: 'GET', isNavigation: false }), undefined);
       assert.ok(policyDenies(strictPolicy, { url: publicCdn, method: 'GET', isNavigation: false }));
+    }
+  });
+
+  test('PBT: parseTrace fails closed with INVALID_ARGUMENT across 150 randomized invalid shapes, unknown kinds, and excessive step counts', () => {
+    const rng = createRng(0x54524143);
+    const badKinds = ['system', 'click', 'ACT', 'env', 'fault', '', 'unknown', 42, null, true];
+    const invalidRoots = [null, undefined, 123, true, [], '', '{bad-json', '[]', '42', () => ({}), new Date()];
+
+    for (const root of invalidRoots) {
+      assert.throws(
+        () => parseTrace(root),
+        err => err instanceof BrowserError && err.code === 'INVALID_ARGUMENT',
+      );
+    }
+
+    for (let i = 0; i < 150; i += 1) {
+      const badKind = pick(rng, badKinds);
+      const action = randomAlphaNum(rng, 2, 10);
+      const badStepPayload = {
+        init: { count: i },
+        steps: [{ action, kind: badKind }],
+      };
+      assert.throws(
+        () => parseTrace(badStepPayload),
+        err => err instanceof BrowserError && err.code === 'INVALID_ARGUMENT',
+        `iteration ${i}: unknown kind ${String(badKind)} must be rejected`,
+      );
+
+      const unknownFieldPayload = {
+        init: { ok: true },
+        steps: [{ action, kind: 'action', extraField: randomAlphaNum(rng, 2, 6) }],
+      };
+      assert.throws(
+        () => parseTrace(unknownFieldPayload),
+        err => err instanceof BrowserError && err.code === 'INVALID_ARGUMENT',
+        `iteration ${i}: unknown step field must be rejected`,
+      );
+
+      const nonFinitePayload = {
+        init: { n: i % 2 === 0 ? Number.NaN : Number.POSITIVE_INFINITY },
+        steps: [],
+      };
+      assert.throws(
+        () => parseTrace(nonFinitePayload),
+        err => err instanceof BrowserError && err.code === 'INVALID_ARGUMENT',
+        `iteration ${i}: non-finite number must be rejected`,
+      );
+
+      const maxSteps = 1 + Math.floor(rng() * 8);
+      const tooMany = {
+        init: { idx: i },
+        steps: Array.from({ length: maxSteps + 1 }, (_, s) => ({ action: `act_${s}`, kind: s % 2 === 0 ? 'action' : 'environment' })),
+      };
+      assert.throws(
+        () => parseTrace(tooMany, { maxSteps }),
+        err => err instanceof BrowserError && err.code === 'INVALID_ARGUMENT',
+        `iteration ${i}: step count exceeding maxSteps (${maxSteps}) must be rejected`,
+      );
+
+      // Valid trace round-trips deterministically
+      const valid = {
+        init: { step: 0, tag: randomAlphaNum(rng, 3, 8) },
+        steps: Array.from({ length: maxSteps }, (_, s) => ({
+          action: `op_${s}`,
+          kind: s % 2 === 0 ? 'action' : 'environment',
+          param: { v: s, token: randomAlphaNum(rng, 2, 6) },
+          state: { step: s + 1 },
+          actor: `actor_${s % 2}`,
+        })),
+        ...(i % 3 === 0 ? { fault: { name: `fault_${i}`, delayMs: 10 } } : {}),
+      };
+      const parsedFromObj = parseTrace(valid, { maxSteps });
+      const parsedFromJson = parseTrace(JSON.stringify(valid), { maxSteps });
+      assert.deepEqual(parsedFromObj, parsedFromJson, `iteration ${i}: JSON string and object parse must match`);
+      assert.equal(parsedFromObj.steps.length, maxSteps);
     }
   });
 });

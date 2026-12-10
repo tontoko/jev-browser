@@ -54,6 +54,15 @@ import {
 import { createMcpServer, type ToolProfile } from '@tontoko/jev-browser/mcp';
 import { semanticMatchers, type SemanticMatcherOptions } from '@tontoko/jev-browser/playwright';
 import {
+  ActorSessionPool,
+  createFaultScope,
+  parseTrace,
+  replayTrace,
+  type FaultScope,
+  type Trace,
+  type TraceReplayResult,
+} from '@tontoko/jev-browser/trace';
+import {
   attachBrowserRunPage,
   launchBrowserRun,
   type BrowserRunOptions,
@@ -115,6 +124,12 @@ export function exerciseEntrypoints(page: Page, locator: Locator, binding: unkno
   const workerOpts: BrowserRunOptions = { keepAlive: 60_000, engine: engineB };
   const workerSession = launchBrowserRun(binding, workerOpts);
   const workerBrowser = attachBrowserRunPage(page, { engine: engineC });
+  const pool = new ActorSessionPool({ mode: 'single', browser });
+  const faultScope: FaultScope = createFaultScope();
+  const parsedTrace: Trace = parseTrace({ init: { ok: true }, steps: [] });
+  const traceReplay: Promise<TraceReplayResult> = replayTrace(parsedTrace, { actorPool: pool, actions: {} });
+  void faultScope;
+  void traceReplay;
   return { engineA, engineB, engineC, mcpProfile, matcherOpts, workerOpts, workerSession, workerBrowser, request, result };
 }
 `;

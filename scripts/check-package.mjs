@@ -91,6 +91,41 @@ try {
       await core.close(); assert.equal(page.isClosed(), false);
     } finally { await core.close(); await browser.close(); }
   `], { cwd: directory, env });
+  await run(['--input-type=module', '-e', `
+    import assert from 'node:assert/strict';
+    import { chromium } from 'playwright-core';
+    import { JevBrowser } from '@tontoko/jev-browser';
+    import { formatTraceFailure, parseTrace, replayTrace } from '@tontoko/jev-browser/trace';
+    const browser = await chromium.launch({ headless: true });
+    const page = await browser.newPage();
+    const core = new JevBrowser({ page });
+    try {
+      await page.setContent('<h1 data-state="idle">0</h1><button id="inc">+1</button>');
+      await page.locator('#inc').evaluate(btn => {
+        let count = 0;
+        btn.onclick = () => {
+          count += 1;
+          const h1 = document.querySelector('h1');
+          h1.dataset.state = 'updated';
+          h1.textContent = String(count);
+        };
+      });
+      const trace = parseTrace({
+        init: { count: 0, status: 'idle' },
+        steps: [{ action: 'increment', kind: 'action', state: { count: 1, status: 'updated' } }],
+      });
+      const replay = await replayTrace(trace, {
+        browser: core,
+        actions: { increment: async ({ page: p }) => { await p.locator('#inc').click(); } },
+        observe: async ({ page: p }) => ({
+          count: Number(await p.locator('h1').textContent()),
+          status: await p.locator('h1').getAttribute('data-state'),
+        }),
+      });
+      assert.equal(replay.ok, true, replay.ok ? '' : formatTraceFailure(replay.failure));
+      assert.equal(replay.completedSteps.length, 1);
+    } finally { await core.close(); await browser.close(); }
+  `], { cwd: directory, env });
   site = createServer((req, res) => { res.setHeader('content-type', 'text/html'); res.end(`<h1>Pending</h1><button onclick="document.querySelector('h1').textContent='Saved'">Save</button>`); });
   await new Promise(resolve => site.listen(0, '127.0.0.1', resolve));
   const url = `http://127.0.0.1:${site.address().port}`;

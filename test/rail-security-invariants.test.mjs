@@ -15,6 +15,7 @@ import {
   matchesAllowedDomain,
 } from '../dist/safety-policy.js';
 import { SystemOneScreenJudge } from '../dist/screen-judge.js';
+import { formatTraceFailure, replayTrace, sanitizeFailure } from '../dist/trace.js';
 
 describe('Polku-style security & fail-closed invariant rails', () => {
   test('SafetyPolicy fails closed on disallowed origins, uppercase schemes, userinfo tricks, and dangerous schemes', () => {
@@ -305,5 +306,81 @@ describe('Polku-style security & fail-closed invariant rails', () => {
       ['judge', 'error'],
       ['image', 'error'],
     ]);
+  });
+
+  test('trace failure diagnostics redact all secret token classes and strip URL credentials/queries/fragments', async () => {
+    const secrets = [
+      'Bearer eyJhbGciOiJIUzI1NiJ9.abcdef123456.sig789012345',
+      'sk-proj-abc123DEF456ghi789JKL012',
+      'ghp_1234567890abcdefghij1234567890',
+      'github_pat_11ABCDEFG0123456789_xyz987654321',
+      'AKIAIOSFODNN7EXAMPLE',
+      'xoxb-123456789012-123456789012-abcdefghij',
+    ];
+
+    const rawFailure = {
+      phase: 'oracle',
+      stepIndex: 1,
+      action: 'submit',
+      kind: 'action',
+      actor: 'alice',
+      param: { auth: secrets[0], apiKey: secrets[1] },
+      message: `Mismatch with ${secrets[2]} and ${secrets[3]}`,
+      expectedState: { aws: secrets[4], ok: true },
+      observedState: { slack: secrets[5], ok: false },
+      diffs: [{ path: 'aws', expected: secrets[4], observed: secrets[5], reason: 'mismatch' }],
+      completedSteps: [
+        {
+          index: 0,
+          action: 'login',
+          kind: 'action',
+          actor: 'alice',
+          param: { token: secrets[1] },
+          url: `https://user:pass@example.test/app?token=${secrets[1]}#sec`,
+          durationMs: 5,
+        },
+      ],
+      url: `https://admin:secret@example.test/checkout?key=${secrets[0]}#hash`,
+      urls: { alice: `https://alice:pw@example.test/a?q=${secrets[2]}#top` },
+    };
+
+    const sanitized = sanitizeFailure(rawFailure);
+    const formatted = formatTraceFailure(rawFailure);
+    const serialized = JSON.stringify(sanitized);
+
+    for (const secret of secrets) {
+      assert.equal(serialized.includes(secret), false, `secret leaked in sanitizeFailure: ${secret}`);
+      assert.equal(formatted.includes(secret), false, `secret leaked in formatTraceFailure: ${secret}`);
+    }
+    assert.equal(sanitized.url, 'https://example.test/checkout');
+    assert.equal(sanitized.urls.alice, 'https://example.test/a');
+    assert.equal(sanitized.completedSteps[0].url, 'https://example.test/app');
+    assert.equal(formatted.includes('admin:secret'), false);
+    assert.equal(formatted.includes('#hash'), false);
+
+    // Also verify live replayTrace oracle failure redaction path
+    const result = await replayTrace(
+      {
+        init: { ok: true },
+        steps: [
+          {
+            action: 'trigger',
+            kind: 'environment',
+            param: { key: secrets[1] },
+            state: { token: secrets[4] },
+          },
+        ],
+      },
+      {
+        actions: {},
+        environment: { trigger: () => {} },
+        observe: ({ phase }) => (phase === 'init' ? { ok: true } : { token: secrets[5] }),
+      },
+    );
+    assert.equal(result.ok, false);
+    for (const secret of secrets) {
+      assert.equal(JSON.stringify(result).includes(secret), false, `secret leaked in replayTrace result: ${secret}`);
+      assert.equal(result.formattedFailure.includes(secret), false, `secret leaked in replayTrace formattedFailure: ${secret}`);
+    }
   });
 });

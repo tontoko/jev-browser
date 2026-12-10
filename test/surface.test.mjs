@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url';
 import * as sdk from '../dist/index.js';
 import '../dist/mcp.js';
 import '../dist/playwright.js';
+import '../dist/trace.js';
 test('SDK exposes the shared browser core and Jev decision engine', () => {
   assert.equal(typeof sdk.JevBrowser, 'function');
   assert.equal(typeof sdk.JevDecisionEngine, 'function');
