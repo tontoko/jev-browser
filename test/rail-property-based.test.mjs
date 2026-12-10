@@ -3,6 +3,7 @@ import test, { describe } from 'node:test';
 import { formatCompactSnapshot } from '../dist/compact.js';
 import { redactSecrets, redactString } from '../dist/redact.js';
 import { evaluateSafetyPolicy, globToRegExp } from '../dist/safety-policy.js';
+import { createFaultScope } from '../dist/trace.js';
 import { pageFingerprint } from '../dist/trajectory.js';
 
 function createRng(seed) {
@@ -137,6 +138,31 @@ describe('Polku-style deterministic property-based rails (PBT)', () => {
       const fpB = pageFingerprint(snapshot);
       assert.equal(fpA, fpB, `iteration ${i}: pageFingerprint must be deterministic`);
       assert.ok(typeof fpA === 'string' && fpA.length > 0);
+    }
+  });
+
+  test('PBT: TraceFaultScope always tears down in strict LIFO order despite randomized disposer failures (100 cases)', async () => {
+    const rng = createRng(0x54524143);
+    for (let i = 0; i < 100; i += 1) {
+      const scope = createFaultScope();
+      const count = 1 + Math.floor(rng() * 12);
+      const executed = [];
+      let expectedErrors = 0;
+      for (let j = 0; j < count; j += 1) {
+        const shouldFail = rng() < 0.35;
+        if (shouldFail) expectedErrors += 1;
+        scope.addDisposer(() => {
+          executed.push(j);
+          if (shouldFail) throw new Error(`disposer-${j}-failed`);
+        }, `d-${j}`);
+      }
+      const result = await scope.dispose();
+      const expectedOrder = Array.from({ length: count }, (_, idx) => count - 1 - idx);
+      assert.deepEqual(executed, expectedOrder, `iteration ${i}: LIFO order violated`);
+      assert.equal(result.total, count);
+      assert.equal(result.errors.length, expectedErrors);
+      assert.equal(result.cleaned, count - expectedErrors);
+      assert.equal(result.status, expectedErrors === 0 ? 'clean' : 'partial-error');
     }
   });
 });

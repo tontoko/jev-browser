@@ -10,6 +10,7 @@ import {
   loadSafetyPolicyFile,
   matchesAllowedDomain,
 } from '../dist/safety-policy.js';
+import { createFaultScope, validateOracleCheck } from '../dist/trace.js';
 
 describe('Polku-style security & fail-closed invariant rails', () => {
   test('SafetyPolicy fails closed on disallowed origins, uppercase schemes, userinfo tricks, and dangerous schemes', () => {
@@ -118,5 +119,32 @@ describe('Polku-style security & fail-closed invariant rails', () => {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  test('trace replay oracles reject non-deterministic configs and FaultScope redacts secrets in cleanup errors', async () => {
+    const forbiddenConfigs = [
+      { kind: 'confidence', minConfidence: 0.9 },
+      { kind: 'semantic', expected: 'ok' },
+      { kind: 'llm', prompt: 'looks good?' },
+      { kind: 'model-complete' },
+      { kind: 'self-reported' },
+      { kind: 'until', check: () => true, confidence: 0.8 },
+      { kind: 'until', check: () => true, allowModelComplete: true },
+      { kind: 'playwright-assert', assert: () => undefined, trustModelCompletion: true },
+    ];
+    for (const cfg of forbiddenConfigs) {
+      assert.throws(() => validateOracleCheck(cfg), /Non-deterministic/);
+    }
+
+    const scope = createFaultScope();
+    const secret = 'Bearer eyJhbGciOiJIUzI1NiJ9.abcdef123456.sig789012345';
+    scope.addDisposer(() => {
+      throw new Error(`teardown failed with ${secret}`);
+    }, `cleanup-${secret}`);
+    const cleanup = await scope.dispose();
+    assert.equal(cleanup.status, 'partial-error');
+    assert.equal(cleanup.errors.length, 1);
+    assert.equal(cleanup.errors[0].message.includes(secret), false);
+    assert.equal(cleanup.errors[0].label.includes(secret), false);
   });
 });

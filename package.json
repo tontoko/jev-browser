@@ -20,6 +20,10 @@
       "types": "./dist/playwright.d.ts",
       "import": "./dist/playwright.js"
     },
+    "./trace": {
+      "types": "./dist/trace.d.ts",
+      "import": "./dist/trace.js"
+    },
     "./workers": {
       "types": "./dist/workers.d.ts",
       "import": "./dist/workers.js"

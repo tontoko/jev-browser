@@ -69,8 +69,12 @@ try {
     import assert from 'node:assert/strict';
     import { chromium } from 'playwright-core';
     import { JevBrowser } from '@tontoko/jev-browser';
+    import { replayTrace, validateTrace, validateOracleCheck } from '@tontoko/jev-browser/trace';
     import { z } from 'zod';
     assert.throws(() => import.meta.resolve('@tontoko/jev-browser/pi'), { code: 'ERR_PACKAGE_PATH_NOT_EXPORTED' });
+    assert.equal(typeof replayTrace, 'function');
+    assert.equal(typeof validateTrace, 'function');
+    assert.equal(typeof validateOracleCheck, 'function');
     const browser = await chromium.launch({ headless: true });
     const page = await browser.newPage();
     const engine = { async decide(request) {

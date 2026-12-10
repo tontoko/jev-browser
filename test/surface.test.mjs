@@ -6,9 +6,14 @@ import { fileURLToPath } from 'node:url';
 import * as sdk from '../dist/index.js';
 import '../dist/mcp.js';
 import '../dist/playwright.js';
+import * as trace from '../dist/trace.js';
 test('SDK exposes the shared browser core and Jev decision engine', () => {
   assert.equal(typeof sdk.JevBrowser, 'function');
   assert.equal(typeof sdk.JevDecisionEngine, 'function');
+  assert.equal(typeof trace.replayTrace, 'function');
+  assert.equal(typeof trace.validateTrace, 'function');
+  assert.equal(typeof trace.validateOracleCheck, 'function');
+  assert.equal(typeof trace.createFaultScope, 'function');
 });
 test('public entry points never load Playwright Test into the caller process', async () => {
   assert.equal(process.__pw_initiator__, undefined);
