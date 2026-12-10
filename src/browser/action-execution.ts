@@ -328,7 +328,7 @@ export async function executeActOp(
         traj.normalize,
         traj.repairEngine ? { engine: traj.repairEngine, minConfidence: traj.minRepairConfidence } : undefined,
       );
-      if (attempt.completed && attempt.steps[0]) {
+      if ((attempt.status === 'verified' || attempt.status === 'unverified') && attempt.steps[0]) {
         if (attempt.repairedSteps > 0 && traj.record) {
           await traj.store.set(actKey, extractTrajectory(actKey, instructionOrPlan, startURL, attempt.steps, traj.normalize));
         }
