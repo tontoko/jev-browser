@@ -92,11 +92,11 @@
   },
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/tontoko/jev-browser.git"
+    "url": "git+https://github.com/polku-learning/jev-browser.git"
   },
-  "homepage": "https://github.com/tontoko/jev-browser#readme",
+  "homepage": "https://github.com/polku-learning/jev-browser#readme",
   "bugs": {
-    "url": "https://github.com/tontoko/jev-browser/issues"
+    "url": "https://github.com/polku-learning/jev-browser/issues"
   },
   "keywords": [
     "jev",
