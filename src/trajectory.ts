@@ -7,7 +7,7 @@ import { flattenInputs, inputAction } from './bindings.js';
 import { normalizeTextForCache, normalizeURLForCache, normalizedCacheKey, type CacheNormalizeOptions } from './cache-key.js';
 import type { Captured } from './observation.js';
 import type { DecisionEngine, DecisionRequest } from './decision.js';
-import type { ActionKind, ActionPlan, ActResult, ElementInfo, GroundedAction, RunHostLike, RunOptions, RunResult, Snapshot } from './types.js';
+import type { ActionKind, ActionPlan, ActResult, ElementInfo, GroundedAction, RunHostLike, RunOptions, RunResult, RunVerification, Snapshot } from './types.js';
 
 export interface SemanticLocatorSpec {
   frame: number;
@@ -363,15 +363,18 @@ function formatLocatorPatch(spec: { role?: string; name?: string; tag?: string; 
   return `page.locator(${q(spec.tag || "*")})`;
 }
 
-export interface ReplayAttemptResult {
-  completed: boolean;
+interface ReplayAttemptBase {
   steps: ActResult[];
   appliedInputPaths: string[];
   repairedSteps: number;
   heals: HealEvent[];
   repairUsage: { requests: number; inputTokens: number; outputTokens: number; providerMs: number };
-  failedStepIndex?: number;
 }
+
+export type ReplayAttemptResult =
+  | (ReplayAttemptBase & { status: 'verified'; verification: RunVerification })
+  | (ReplayAttemptBase & { status: 'unverified' })
+  | (ReplayAttemptBase & { status: 'failed'; failedStepIndex: number });
 
 /**
  * Replays a recorded semantic trajectory with zero LLM calls.
@@ -395,7 +398,7 @@ export async function attemptTrajectoryReplay(
   let repairedSteps = 0;
   const heals: HealEvent[] = [];
   const repairUsage = { requests: 0, inputTokens: 0, outputTokens: 0, providerMs: 0 };
-  const fail = (failedStepIndex: number): ReplayAttemptResult => ({ completed: false, steps: replayedSteps, appliedInputPaths: [...appliedInputPaths], repairedSteps, heals, repairUsage, failedStepIndex });
+  const fail = (failedStepIndex: number): ReplayAttemptResult => ({ status: 'failed', steps: replayedSteps, appliedInputPaths: [...appliedInputPaths], repairedSteps, heals, repairUsage, failedStepIndex });
   const captures = new Set<Captured>();
 
   let reusableCapture: Captured | undefined;
@@ -498,7 +501,14 @@ export async function attemptTrajectoryReplay(
       }
     }
 
-    // Verify completion conditions if provided.
+    // Require a deterministic caller oracle (until or expect) and all supplied inputs applied to verify completion.
+    const hasOracle = Boolean(options.until || options.expect);
+    if (!hasOracle) {
+      return { status: 'unverified', steps: replayedSteps, appliedInputPaths: [...appliedInputPaths], repairedSteps, heals, repairUsage };
+    }
+    if (inputs.some(input => !appliedInputPaths.has(input.path))) {
+      return fail(record.steps.length);
+    }
     const verifyDeadline = performance.now() + settleMs;
     if (options.until) {
       for (;;) {
@@ -518,7 +528,13 @@ export async function attemptTrajectoryReplay(
       }
     }
 
-    return { completed: true, steps: replayedSteps, appliedInputPaths: [...appliedInputPaths], repairedSteps, heals, repairUsage };
+    const verification: RunVerification = {
+      source: 'caller',
+      basis: options.until ? 'condition' : 'assertion',
+      readback: [],
+      unobserved: inputs.map(i => i.path),
+    };
+    return { status: 'verified', verification, steps: replayedSteps, appliedInputPaths: [...appliedInputPaths], repairedSteps, heals, repairUsage };
   } finally {
     await Promise.allSettled([...captures].map(c => c.dispose()));
   }
@@ -528,18 +544,23 @@ export function buildReplayedRunResult(
   key: string,
   steps: ActResult[],
   options: RunOptions,
+  verification: RunVerification,
+  appliedInputPaths: string[],
   replayMs = 0,
   repairedSteps = 0,
   repairUsage = { requests: 0, inputTokens: 0, outputTokens: 0, providerMs: 0 },
   heals: HealEvent[] = [],
 ): RunResult {
   const inputs = options.values ? flattenInputs(options.values) : [];
+  const applied = new Set(appliedInputPaths);
+  const readback = new Set(verification.readback);
   const wasHealed = repairedSteps > 0 || heals.length > 0;
+  const verifiedReason = verification.basis === 'ui-readback' ? 'ui-readback' : 'verified';
   return {
     status: wasHealed && options.strictHeal ? 'healed' : 'complete',
-    reason: wasHealed && options.strictHeal ? 'self-healed' : (options.until || options.expect ? 'verified' : 'ui-readback'),
+    reason: wasHealed && options.strictHeal ? 'self-healed' : verifiedReason,
     steps,
-    inputs: inputs.map(i => ({ path: i.path, applied: true, readback: false })),
+    inputs: inputs.map(i => ({ path: i.path, applied: applied.has(i.path), readback: readback.has(i.path) })),
     effects: steps.map(s => ({ id: s.plan.id, kind: s.plan.action.kind === 'fill' ? 'input' : 'advance', status: 'observed' })),
     usage: {
       requests: repairUsage.requests,
@@ -551,8 +572,6 @@ export function buildReplayedRunResult(
     },
     replay: { hit: true, replayedSteps: steps.length - repairedSteps, repairedSteps, fallbackSteps: 0, key, verdict: wasHealed ? 'healed' : 'pass', ...(heals.length ? { heals } : {}) },
     timings: { totalMs: Math.round(replayMs), observationMs: 0, providerMs: Math.round(repairUsage.providerMs), actionMs: Math.round(Math.max(0, replayMs - repairUsage.providerMs)), waitMs: 0, replayMs: Math.round(replayMs) },
-    ...(options.until || options.expect
-      ? { verification: { source: 'caller', basis: options.until ? 'condition' : 'assertion', readback: [], unobserved: inputs.map(i => i.path) } }
-      : {}),
+    verification,
   };
 }
