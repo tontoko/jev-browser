@@ -1,11 +1,9 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { appendFile } from 'node:fs/promises';
 import { setTimeout as delay } from 'node:timers/promises';
 import type { Frame, Page, Request } from 'playwright-core';
 import { z } from 'zod';
+import { getNodeRuntime, type FileAccessLike } from './browser/runtime-adapters.js';
 import { BrowserError } from './errors.js';
-import { FileAccess } from './paths.js';
-import { playwrightCoreVersion } from './playwright-core-version.js';
 import type { BrowserLaunchOptions, OperationContext } from './types.js';
 import { version } from './version.js';
 
@@ -166,7 +164,7 @@ export function invalidScreenRequest(input: unknown, issues: readonly { path: re
 export class ScreenController {
   private observation?: Observation;
   private tracking?: Tracking;
-  private readonly files?: FileAccess;
+  private readonly files?: FileAccessLike;
   private journal?: Promise<string>;
   /** Followed tabs and the page that opened each, so a closed tab returns observation to its opener. */
   private readonly openers = new WeakMap<Page, Page>();
@@ -177,7 +175,7 @@ export class ScreenController {
    * With follow (screenFollowPopups), a popup tab instead becomes the observed page through that callback. */
   constructor(private readonly page: () => Page, outputDir?: string, private readonly dialogPending?: () => boolean, private readonly launch?: Partial<BrowserLaunchOptions>,
     private readonly startedAt: string = new Date().toISOString(), private readonly dismissDialogs?: () => Promise<boolean>, private readonly follow?: (page: Page) => Promise<void>) {
-    if (outputDir) this.files = new FileAccess([], outputDir);
+    if (outputDir) this.files = getNodeRuntime()?.createFileAccess([], outputDir);
   }
   /** Throws a capability-limit error for a popup tab, file chooser or (when recovering) held dialog. Recovery reports each once.
    * A dialog that opens while a capture runs is left for the failure path, which reports it once as SCREEN_FAILED reason dialog, then dismisses it. */
@@ -318,8 +316,10 @@ export class ScreenController {
   }
   private async record(action: EvidenceAction, input: object, frames: ScreenFrame[], observationId?: string, evidence: FrameEvidence[] = []): Promise<void> {
     if (!this.files) return;
+    const runtime = getNodeRuntime();
+    if (!runtime) return;
     this.journal ??= this.files.write(this.header(), 'screen-'+randomUUID()+'.jsonl', 'jsonl');
-    await appendFile(await this.journal, JSON.stringify({
+    await runtime.appendFile(await this.journal, JSON.stringify({
       action, input, ...(observationId ? { observationId } : {}),
       frames: frames.map(({ data, ...frame }, i) => ({ ...frame, ...evidence[i] })),
     })+'\n', { encoding: 'utf8', mode: 0o600 });
@@ -329,7 +329,7 @@ export class ScreenController {
     const page = this.page(), browser = page.context().browser(), launch = launchEvidence(this.launch);
     return JSON.stringify({
       action: { id: randomUUID(), kind: 'header', startedAt: this.startedAt, durationMs: 0, outcome: 'observed' }, input: {}, frames: [],
-      header: { jevBrowser: version, playwright: playwrightCoreVersion() ?? 'unresolved', ...(browser ? { browser: { name: browser.browserType().name(), version: browser.version() } } : {}),
+      header: { jevBrowser: version, playwright: getNodeRuntime()?.playwrightCoreVersion() ?? 'unresolved', ...(browser ? { browser: { name: browser.browserType().name(), version: browser.version() } } : {}),
         viewport: page.viewportSize(), ...(launch ? { launch } : {}) },
     })+'\n';
   }

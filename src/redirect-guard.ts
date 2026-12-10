@@ -1,7 +1,7 @@
 import type { BrowserContext, CDPSession, Page } from 'playwright-core';
 import { BrowserError } from './errors.js';
 import { publicURL } from './observation.js';
-import { evaluateSafetyPolicy, matchesAllowedDomain, type BlockedPolicyEvent, type SafetyPolicy } from './safety-policy.js';
+import { evaluateSafetyPolicy, matchesAllowedDomain, type BlockedPolicyEvent, type SafetyPolicy } from './safety-policy-core.js';
 
 /** The two policies a redirect hop can bypass: a hostname allowlist and the URL and request rules of a SafetyPolicy. */
 export interface RedirectPolicy {

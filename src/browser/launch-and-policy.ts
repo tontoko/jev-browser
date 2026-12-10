@@ -1,13 +1,10 @@
 import type { BrowserContext, Page, Route } from 'playwright-core';
-import { BrowserError, launchError } from '../errors.js';
-import { GPU_INSPECT_INIT_SCRIPT, gpuLaunchArgs } from '../gpu-lab.js';
+import { BrowserError } from '../errors.js';
+import { GPU_INSPECT_INIT_SCRIPT } from '../gpu-lab.js';
 import { publicURL } from '../observation.js';
-import { assertPlaywrightCore } from '../playwright-core-version.js';
 import { RedirectGuard, hasRedirectPolicy, policyDenies, type RedirectPolicy } from '../redirect-guard.js';
-import { checkStorageStateFreshness, evaluateSafetyPolicy, matchesAllowedDomain, type BlockedPolicyEvent } from '../safety-policy.js';
+import { evaluateSafetyPolicy, matchesAllowedDomain, type BlockedPolicyEvent } from '../safety-policy-core.js';
 import type { BrowserLaunchOptions, BrowserOptions } from '../types.js';
-
-const playwrightCoreModule: string = 'playwright-core';
 
 export interface InstalledNetworkPolicies {
   redirectGuard?: RedirectGuard;
@@ -62,7 +59,6 @@ export function installContextNetworkPolicies(
     },
   };
 }
-
 export async function installNetworkPolicies(
   page: Page,
   options: BrowserOptions,
@@ -178,89 +174,4 @@ export function validateNavigationURL(
     }
   }
   return parsed.href;
-}
-
-export async function launchBrowser<T>(
-  options: BrowserLaunchOptions,
-  createCore: (coreOptions: BrowserOptions, cleanup: () => Promise<void>) => Promise<T>,
-): Promise<T> {
-  assertPlaywrightCore();
-  if ([options.userDataDir, options.cdpEndpoint, options.wsEndpoint].filter(Boolean).length > 1) {
-    throw new BrowserError('CONFIG', 'Choose only one persistent profile, CDP endpoint, or WebSocket endpoint.');
-  }
-  const name = options.browser ?? process.env.JEV_BROWSER ?? 'chromium';
-  if (!['chromium', 'firefox', 'webkit'].includes(name)) {
-    throw new BrowserError('CONFIG', 'Browser must be chromium, firefox or webkit.');
-  }
-  const { chromium, firefox, webkit } = (await import(playwrightCoreModule)) as typeof import('playwright-core');
-  const type = { chromium, firefox, webkit }[name as 'chromium' | 'firefox' | 'webkit'];
-  const start = <R>(open: () => Promise<R>): Promise<R> =>
-    open().catch(error => {
-      throw launchError(error, name);
-    });
-  if (typeof options.storageState === 'string' && options.storageStateTtlMs !== undefined) {
-    const check = checkStorageStateFreshness(options.storageState, options.storageStateTtlMs);
-    if (!check.fresh) {
-      throw new BrowserError(
-        'CONFIG',
-        check.exists
-          ? `Saved storageState expired (age ${check.ageMs} ms > TTL ${check.ttlMs} ms): ${check.path}`
-          : `Saved storageState file not found: ${check.path}`,
-      );
-    }
-  }
-  const contextOptions = {
-    ...options.contextOptions,
-    ...(options.storageState ? { storageState: options.storageState } : {}),
-  };
-  if (options.userDataDir) {
-    const context = await start(() =>
-      type.launchPersistentContext(options.userDataDir!, {
-        ...contextOptions,
-        headless: options.headless ?? true,
-        ...options.launchOptions,
-      }),
-    );
-    try {
-      const page = context.pages()[0] ?? (await context.newPage());
-      return await createCore({ ...options, captureDialogs: options.captureDialogs ?? true, page }, () => context.close());
-    } catch (error) {
-      await context.close();
-      throw error;
-    }
-  }
-  const browser = await start(() => {
-    const headers = options.cdpHeaders;
-    if (options.cdpEndpoint) {
-      return headers
-        ? chromium.connectOverCDP({ endpointURL: options.cdpEndpoint, headers })
-        : chromium.connectOverCDP(options.cdpEndpoint);
-    }
-    if (options.wsEndpoint) {
-      return headers ? type.connect({ wsEndpoint: options.wsEndpoint, headers }) : type.connect(options.wsEndpoint);
-    }
-    const gpuArgs = (options.browser ?? 'chromium') === 'chromium' ? gpuLaunchArgs(options.gpu) : [];
-    const mergedArgs = [...gpuArgs, ...(options.launchOptions?.args ?? [])];
-    return type.launch({
-      headless: options.headless ?? true,
-      ...options.launchOptions,
-      ...(mergedArgs.length ? { args: mergedArgs } : {}),
-    });
-  });
-  try {
-    const attached = !!(options.cdpEndpoint || options.wsEndpoint);
-    const existing = attached ? browser.contexts()[0] : undefined;
-    if (existing && Object.values(contextOptions).some(value => value !== undefined)) {
-      throw new BrowserError(
-        'CONFIG',
-        'contextOptions and storageState cannot be applied to an existing browser context reached through cdpEndpoint or wsEndpoint. Remove them, or launch a new browser.',
-      );
-    }
-    const context = existing ?? (await browser.newContext(contextOptions));
-    const page = (attached && context.pages()[0]) || (await context.newPage());
-    return await createCore({ ...options, captureDialogs: options.captureDialogs ?? true, page }, () => browser.close());
-  } catch (error) {
-    await browser.close();
-    throw error;
-  }
 }
