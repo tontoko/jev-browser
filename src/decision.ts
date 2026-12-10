@@ -1,16 +1,28 @@
-import type { ChoiceQuestion, EntryType, Fetch, Usage } from '@typesafe-ai/sdk';
 import { z } from 'zod';
 import { BrowserError } from './errors.js';
 
+export type DecisionJson = null | boolean | number | string | DecisionJson[] | { [key: string]: DecisionJson };
+export type DecisionState = string | { [key: string]: DecisionJson } | DecisionJson[];
+export interface DecisionChoiceQuestion {
+  type: 'choice';
+  instructions?: DecisionState | null;
+  criteria: Record<string, DecisionState | null>;
+}
+export type DecisionFetch = (input: string, init?: RequestInit) => Promise<Response>;
+export interface DecisionUsage {
+  input_tokens: number;
+  output_tokens: number;
+}
+
 export interface DecisionRequest {
-  state: EntryType;
-  questions: Record<string, ChoiceQuestion>;
+  state: DecisionState;
+  questions: Record<string, DecisionChoiceQuestion>;
 }
 export interface DecisionResult {
   answers: Record<string, { choice: string; confidence: number }>;
   model?: string;
   models?: string[];
-  usage?: Usage;
+  usage?: DecisionUsage;
   elapsedMs?: number;
 }
 /** A small test seam, not a model router. Production uses JevDecisionEngine. */
@@ -25,18 +37,20 @@ export interface JevOptions {
   model?: string;
   timeoutMs?: number;
   headers?: Record<string, string>;
-  fetch?: Fetch;
+  fetch?: DecisionFetch;
 }
 const choiceAnswer = z.object({ choice: z.string(), confidence: z.number().min(0).max(1) });
 const wireResult = z.object({
   answers: z.record(z.string(), choiceAnswer),
   model: z.string(),
-  usage: z.object({ input_tokens: z.number().int().nonnegative(), output_tokens: z.number().int().nonnegative() }),
+  usage: z.object({
+    input_tokens: z.number().int().nonnegative().nullable(),
+    output_tokens: z.number().int().nonnegative().nullable(),
+  }),
 });
 /** The whole-request budget shared by every decision call, measured on the wire form. */
 export const DECISION_REQUEST_BYTES = 128 * 1024;
-type Json = null | boolean | number | string | Json[] | { [key: string]: Json };
-const omitMainFrame = (value: Json): void => {
+const omitMainFrame = (value: DecisionJson): void => {
   if (Array.isArray(value)) { for (const item of value) omitMainFrame(item); return; }
   if (typeof value !== 'object' || value === null) return;
   if (value.frame === 0) delete value.frame;
@@ -47,7 +61,7 @@ const omitMainFrame = (value: Json): void => {
  * Every other field, value and key order stays exactly as built, because the model is sensitive to request shape.
  */
 export function wireDecisionRequest(request: DecisionRequest): DecisionRequest {
-  const copy = JSON.parse(JSON.stringify(request)) as { state: Json; questions: Record<string, { criteria?: Json }> };
+  const copy = JSON.parse(JSON.stringify(request)) as { state: DecisionJson; questions: Record<string, { criteria?: DecisionJson }> };
   omitMainFrame(copy.state);
   for (const question of Object.values(copy.questions)) if (question.criteria !== undefined) omitMainFrame(question.criteria);
   return copy as unknown as DecisionRequest;
@@ -64,9 +78,12 @@ const workersAiRun = /^\/client\/v4\/accounts\/[^/]+\/ai\/run\/@cf\/[^/]+\/([^/]
 export const workersAiModel = (url: URL): string | undefined =>
   url.protocol === 'https:' && url.hostname === 'api.cloudflare.com' ? workersAiRun.exec(url.pathname)?.[1] : undefined;
 /** Sends the SDK's System One request to a Workers AI run URL and hands the SDK the unwrapped `result`. */
-const workersAiFetch = (runUrl: string, model: string, inner: Fetch = globalThis.fetch): Fetch =>
+export const workersAiFetch = (runUrl: string, model: string, inner: DecisionFetch = globalThis.fetch): DecisionFetch =>
   (async (_input: unknown, init?: RequestInit) => {
-    const body = typeof init?.body === 'string' ? (JSON.parse(init.body) as Record<string, unknown>) : {};
+    if (typeof init?.body !== 'string') {
+      throw new BrowserError('PROVIDER_ERROR', 'Workers AI request body must be an uncompressed JSON string.');
+    }
+    const body = JSON.parse(init.body) as Record<string, unknown>;
     const response = await inner(runUrl, { ...init, body: JSON.stringify({ ...body, model }) });
     const text = await response.text();
     let envelope: unknown;
@@ -77,7 +94,7 @@ const workersAiFetch = (runUrl: string, model: string, inner: Fetch = globalThis
     if (!response.ok || !record || record.success === false || record.result === undefined)
       return new Response(text, { status: response.ok ? 502 : response.status, headers });
     return new Response(JSON.stringify(record.result), { status: 200, headers });
-  }) as Fetch;
+  }) as DecisionFetch;
 /** Empty or whitespace-only settings are unset, matching `.env` files that leave a key blank. */
 export const setting = (value: string | undefined) => value?.trim() || undefined;
 export const loopback = (host: string) => host === 'localhost' || host === '[::1]' || /^127\.\d+\.\d+\.\d+$/.test(host);
@@ -100,7 +117,8 @@ export class JevDecisionEngine implements DecisionEngine {
     timeout: number;
     retry: { maxRetries: number };
     logLevel: 'off';
-    fetch?: Fetch;
+    compression: false;
+    fetch?: DecisionFetch;
   };
   private clientPromise?: Promise<TypeSafeClientLike>;
   constructor(options: JevOptions = {}) {
@@ -123,6 +141,7 @@ export class JevDecisionEngine implements DecisionEngine {
       timeout: options.timeoutMs ?? 15_000,
       retry: { maxRetries: 0 },
       logLevel: 'off',
+      compression: false,
       fetch: workersModel ? workersAiFetch(url.href, workersModel, options.fetch) : options.fetch,
     };
   }
@@ -152,6 +171,14 @@ export class JevDecisionEngine implements DecisionEngine {
       if (!answer || !Object.hasOwn(question.criteria, answer.choice))
         throw new BrowserError('INVALID_DECISION', 'Jev selected an unknown candidate or omitted an answer.');
     }
-    return { ...parsed.data, elapsedMs: performance.now() - start };
+    return {
+      answers: parsed.data.answers,
+      model: parsed.data.model,
+      usage: {
+        input_tokens: parsed.data.usage.input_tokens ?? 0,
+        output_tokens: parsed.data.usage.output_tokens ?? 0,
+      },
+      elapsedMs: performance.now() - start,
+    };
   }
 }
