@@ -64,7 +64,7 @@
     "test:live:observed": "node --test --test-concurrency=1 --test-timeout=90000 test/live-observed-selection.mjs",
     "prebuild": "node --input-type=module -e \"import { rmSync } from 'node:fs'; rmSync('dist', { recursive: true, force: true });\"",
     "check:arch": "node scripts/check-architecture.mjs",
-    "check:rails": "node --test test/rail-security-invariants.test.mjs test/rail-property-based.test.mjs"
+    "check:rails": "node --test test/rail-security-invariants.test.mjs test/rail-secret-encapsulation.test.mjs test/rail-property-based.test.mjs"
   },
   "dependencies": {
     "@modelcontextprotocol/server": "2.4.0"
@@ -83,7 +83,7 @@
     }
   },
   "devDependencies": {
-    "@biomejs/biome": "2.5.14",
+    "@biomejs/biome": "2.6.10",
     "@cloudflare/playwright": "1.3.6",
     "@modelcontextprotocol/client": "2.4.0",
     "@playwright/test": "1.63.0",
