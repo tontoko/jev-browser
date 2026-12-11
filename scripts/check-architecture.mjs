@@ -50,6 +50,7 @@ const ORCHESTRATION_LAYERS = new Set([
 
 const WORKERS_FORBIDDEN_MODULES = [
   'playwright-core',
+  'src/secure-fs.ts',
   'src/sqlite-store.ts',
   'node:sqlite',
   'sqlite',
@@ -126,6 +127,33 @@ function checkLayerBoundaries(importGraph, leafModules = PURE_LEAF_AND_LAB_MODUL
     for (const dep of closure) {
       if (ORCHESTRATION_LAYERS.has(dep)) violations.push(`${mod} ->* ${dep}`);
     }
+  }
+  return violations;
+}
+
+const REDACTION_REQUIRED_CALLERS = [
+  'src/cli.ts',
+  'src/report.ts',
+  'src/trajectory.ts',
+  'src/mcp.ts',
+  'src/node-stores.ts',
+  'src/sqlite-store.ts',
+  'src/cache-key.ts',
+];
+
+function checkRedactionWiring(importGraph, requiredCallers = REDACTION_REQUIRED_CALLERS) {
+  const violations = [];
+  for (const caller of requiredCallers) {
+    const deps = importGraph.runtime.get(caller);
+    if (!deps || !deps.includes('src/redact.ts')) {
+      violations.push(`${caller} must import src/redact.ts for output/persistence redaction`);
+    }
+  }
+  const redactDeps = transitiveClosure(importGraph.runtime, 'src/redact.ts');
+  redactDeps.delete('src/redact.ts');
+  for (const dep of redactDeps) {
+    if (isNodeBuiltin(dep)) violations.push(`src/redact.ts must remain pure leaf without Node builtin ${dep}`);
+    if (ORCHESTRATION_LAYERS.has(dep)) violations.push(`src/redact.ts must not import orchestration module ${dep}`);
   }
   return violations;
 }
@@ -349,6 +377,28 @@ await check('trace-isolation', () => {
       assert.equal(/^(?:@playwright\/test|playwright\/test)(?:\/|$)/.test(dep), false, `${file} must never import ${dep}`);
     }
   }
+});
+
+await check('redaction-wiring', () => {
+  assert.deepEqual(checkRedactionWiring(graph), []);
+
+  const missingImport = buildImportGraph(['src/cli.ts', 'src/redact.ts'], file =>
+    file === 'src/cli.ts' ? 'export const run = () => 1;' : 'export const redactString = (s: string) => s;',
+  );
+  assert.ok(
+    checkRedactionWiring(missingImport, ['src/cli.ts']).length > 0,
+    'mutation check: redaction-wiring must fail when a required caller omits src/redact.ts',
+  );
+
+  const impureLeaf = buildImportGraph(['src/cli.ts', 'src/redact.ts'], file =>
+    file === 'src/cli.ts'
+      ? "import { redactString } from './redact.js'; export const r = redactString;"
+      : "import { readFileSync } from 'node:fs'; export const redactString = (s: string) => String(readFileSync) + s;",
+  );
+  assert.ok(
+    checkRedactionWiring(impureLeaf, ['src/cli.ts']).length > 0,
+    'mutation check: redaction-wiring must fail when src/redact.ts imports a Node builtin',
+  );
 });
 
 await check('secret-encapsulation', () => {

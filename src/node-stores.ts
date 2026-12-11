@@ -1,8 +1,8 @@
-import { randomUUID } from 'node:crypto';
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
-import { dirname } from 'node:path';
+import { readFileSync } from 'node:fs';
 import type { DecisionCacheStore } from './cache-key.js';
 import type { DecisionResult } from './decision.js';
+import { redactSecrets } from './redact.js';
+import { writeSecureFileSync } from './secure-fs.js';
 import type { TrajectoryRecord, TrajectoryStore } from './trajectory.js';
 
 export class JsonFileDecisionCache implements DecisionCacheStore {
@@ -19,12 +19,9 @@ export class JsonFileDecisionCache implements DecisionCacheStore {
     let merged: Record<string, DecisionResult>;
     try { merged = { ...(JSON.parse(readFileSync(this.filePath, 'utf8')) as Record<string, DecisionResult>), ...this.data }; }
     catch { merged = { ...this.data }; }
-    merged[key] = structuredClone(result);
+    merged[key] = redactSecrets(result);
     this.data = merged;
-    mkdirSync(dirname(this.filePath), { recursive: true });
-    const tmp = `${this.filePath}.tmp.${process.pid}.${randomUUID()}`;
-    writeFileSync(tmp, JSON.stringify(this.data, null, 2), 'utf8');
-    renameSync(tmp, this.filePath);
+    writeSecureFileSync(this.filePath, JSON.stringify(this.data, null, 2));
   }
 }
 
@@ -39,15 +36,12 @@ export class JsonFileTrajectoryStore implements TrajectoryStore {
     return rec ? structuredClone(rec) : undefined;
   }
   private persist(): void {
-    mkdirSync(dirname(this.filePath), { recursive: true });
-    const tmp = `${this.filePath}.tmp.${process.pid}.${randomUUID()}`;
-    writeFileSync(tmp, JSON.stringify(this.records, null, 2), 'utf8');
-    renameSync(tmp, this.filePath);
+    writeSecureFileSync(this.filePath, JSON.stringify(this.records, null, 2));
   }
   set(key: string, record: TrajectoryRecord): void {
     try { this.records = { ...(JSON.parse(readFileSync(this.filePath, 'utf8')) as Record<string, TrajectoryRecord>), ...this.records }; }
     catch { /* fresh file */ }
-    this.records[key] = structuredClone(record);
+    this.records[key] = redactSecrets(record);
     this.persist();
   }
   delete(key: string): void {

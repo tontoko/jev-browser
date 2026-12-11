@@ -16,6 +16,7 @@ import { installBrowser } from './install.js';
 import { requireCapability } from './capabilities.js';
 import { version } from './version.js';
 import { exportPlaywrightCode } from './codegen.js';
+import { redactSecrets, redactString } from './redact.js';
 import { SqliteTrajectoryStore, isSqlitePath } from './sqlite-store.js';
 import type { TrajectoryRecord } from './trajectory.js';
 const help = `jev-browser — grounded Jev decisions and native Playwright, one SDK / CLI / MCP core
@@ -89,7 +90,7 @@ Exit codes: 0 succeeded, 1 error, 2 stopped/unverified/audit-failed/pending dial
 Mutation failures are never automatically retried. Input values may appear on the page.
 `;
 async function write(value: unknown): Promise<void> {
-  if (!process.stdout.write(`${JSON.stringify(value)}\n`)) await once(process.stdout, 'drain');
+  if (!process.stdout.write(`${JSON.stringify(redactSecrets(value))}\n`)) await once(process.stdout, 'drain');
 }
 async function main(): Promise<void> {
   const { values, positionals, options, capabilities } = parseCLI();
@@ -116,7 +117,7 @@ async function main(): Promise<void> {
       records = wantedKey ? (raw[wantedKey] ? [raw[wantedKey]] : []) : Object.values(raw);
     }
     if (!records.length) throw new BrowserError('NO_MATCH', 'No matching trajectory records found.');
-    process.stdout.write(records.map(r => exportPlaywrightCode(r)).join('\n'));
+    process.stdout.write(redactString(records.map(r => exportPlaywrightCode(r)).join('\n')));
     return;
   }
   if (name === 'mcp') { startMcpStdio(options, values.url, capabilities, values['tool-profile'] as 'full' | 'compact' | 'minimal' | undefined); return; }
