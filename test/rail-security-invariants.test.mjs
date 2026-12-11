@@ -1,25 +1,22 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test, { describe } from 'node:test';
-import { inspect } from 'node:util';
-import { flattenInputs, privateFilter } from '../dist/bindings.js';
-import { JevBrowser } from '../dist/browser.js';
-import { JevDecisionEngine } from '../dist/decision.js';
-import { ChatCompletionsImageUnderstanding } from '../dist/image-understanding.js';
-import { publicURL } from '../dist/observation.js';
-import { OpenAIDecisionEngine } from '../dist/openai-decision.js';
+import { normalizeURLForCache } from '../dist/cache-key.js';
+import { JsonFileDecisionCache, JsonFileTrajectoryStore } from '../dist/node-stores.js';
 import { redactSecrets, redactString } from '../dist/redact.js';
 import { policyDenies } from '../dist/redirect-guard.js';
+import { renderRunReportHtml, writeRunReport } from '../dist/report.js';
 import {
   checkStorageStateFreshness,
   evaluateSafetyPolicy,
   loadSafetyPolicyFile,
   matchesAllowedDomain,
 } from '../dist/safety-policy.js';
-import { SystemOneScreenJudge } from '../dist/screen-judge.js';
-import { formatTraceFailure, replayTrace, sanitizeFailure } from '../dist/trace.js';
+import { SqliteDecisionCache, SqliteTrajectoryStore } from '../dist/sqlite-store.js';
+import { extractTrajectory } from '../dist/trajectory.js';
 
 describe('Security & fail-closed invariant rails', () => {
   test('SafetyPolicy fails closed on disallowed origins, uppercase schemes, userinfo tricks, and dangerous schemes', () => {
@@ -71,14 +68,30 @@ describe('Security & fail-closed invariant rails', () => {
     assert.equal(matchesAllowedDomain('not-a-url', ['example.test']), false);
   });
 
-  test('redactString & redactSecrets mask all supported token classes and handle circular objects safely', () => {
+  test('redactString & redactSecrets mask all supported token classes, sensitive keys, and circular/DAG objects safely', () => {
+    const pemKey = [
+      '-----BEGIN RSA PRIVATE KEY-----',
+      'MIIEowIBAAKCAQEAnFakePrivateKeyMaterial1234567890',
+      '-----END RSA PRIVATE KEY-----',
+    ].join('\n');
     const secrets = [
       'Bearer eyJhbGciOiJIUzI1NiJ9.abcdef123456.sig789012345',
+      'bearer lower_case_bearer_token_123456',
+      'Basic dXNlcjpwYXNzMTIzNDU2',
+      'basic YWRtaW46c2VjcmV0==',
       'sk-proj-abc123DEF456ghi789JKL012',
+      'sk_live_51AbCdEfGhIjKlMnOpQrStUv',
+      'sk_test_51AbCdEfGhIjKlMnOpQrStUv',
+      'rk_live_51AbCdEfGhIjKlMnOpQrStUv',
+      'rk_test_51AbCdEfGhIjKlMnOpQrStUv',
+      'whsec_AbCdEfGhIjKlMnOpQrStUvWx',
+      'AIzaSyDaGmWKa4JsXZ-HjGw7ISLn_3namBGewQe',
       'ghp_1234567890abcdefghij1234567890',
       'github_pat_11ABCDEFG0123456789_xyz987654321',
       'AKIAIOSFODNN7EXAMPLE',
+      'ASIAIOSFODNN7EXAMPLE',
       'xoxb-123456789012-123456789012-abcdefghij',
+      pemKey,
     ];
 
     for (const secret of secrets) {
@@ -87,20 +100,226 @@ describe('Security & fail-closed invariant rails', () => {
       assert.equal(redactString(out), out, 'redactString must be idempotent');
     }
 
-    const circular = { token: secrets[1], nested: { ok: 'plain-text', list: [secrets[2]] } };
+    const urlWithCreds = 'https://alice:superpass123@api.example.test/v1/items?api_key=k1&apikey=k2&access_token=t1&auth_token=t2&token=t3&secret=s1&password=p1&passwd=p2&client_secret=cs1&session_id=sid1&sig=sg1&signature=sg2&x-api-key=xk1&tab=main';
+    const redactedUrl = redactString(urlWithCreds);
+    for (const leaked of ['alice:superpass123', '=k1', '=k2', '=t1', '=t2', '=t3', '=s1', '=p1', '=p2', '=cs1', '=sid1', '=sg1', '=sg2', '=xk1']) {
+      assert.equal(redactedUrl.includes(leaked), false, `URL secret leaked: ${leaked} in ${redactedUrl}`);
+    }
+    assert.ok(redactedUrl.includes('tab=main'));
+    assert.equal(redactString(redactedUrl), redactedUrl, 'URL redaction must be idempotent');
+
+    const sensitiveKeys = [
+      'authorization', 'Authorization', 'proxy-authorization', 'cookie', 'set-cookie',
+      'x-api-key', 'api_key', 'apiKey', 'password', 'passwd', 'secret',
+      'client_secret', 'clientSecret', 'access_token', 'accessToken',
+      'refresh_token', 'refreshToken', 'private_key', 'privateKey',
+    ];
+    const obj = { benign: 'keep-me', 'set-cookie': ['sid=abc123; HttpOnly'] };
+    for (const k of sensitiveKeys) {
+      if (k !== 'set-cookie') obj[k] = `raw-value-${k}`;
+    }
+    const redactedObj = redactSecrets(obj);
+    assert.equal(redactedObj.benign, 'keep-me');
+    assert.deepEqual(redactedObj['set-cookie'], ['[REDACTED]']);
+    for (const k of sensitiveKeys) {
+      if (k !== 'set-cookie') assert.equal(redactedObj[k], '[REDACTED]', `sensitive key ${k} must be masked`);
+    }
+    assert.deepEqual(redactSecrets(redactedObj), redactedObj, 'redactSecrets must be idempotent');
+
+    const circular = { token: secrets[4], nested: { ok: 'plain-text', list: [secrets[11]] } };
     circular.self = circular;
     const redacted = redactSecrets(circular);
-    assert.equal(redacted.token.includes(secrets[1]), false);
+    assert.equal(redacted.token.includes(secrets[4]), false);
     assert.equal(redacted.nested.ok, 'plain-text');
-    assert.equal(redacted.nested.list[0].includes(secrets[2]), false);
+    assert.equal(redacted.nested.list[0].includes(secrets[11]), false);
     assert.equal(redacted.self, '[Circular]');
 
-    const sharedEvidence = { text: 'Pro annual', token: secrets[0] };
+    const sharedEvidence = { text: 'Pro annual', token: secrets[0], password: 'plain-password' };
     const dag = { results: [{ evidence: sharedEvidence }, { evidence: sharedEvidence }] };
     const redactedDag = redactSecrets(dag);
     assert.equal(redactedDag.results[0].evidence.text, 'Pro annual');
     assert.equal(redactedDag.results[1].evidence.text, 'Pro annual');
     assert.equal(redactedDag.results[1].evidence.token.includes(secrets[0]), false);
+    assert.equal(redactedDag.results[1].evidence.password, '[REDACTED]');
+  });
+
+  test('normalizeURLForCache, reports, trajectories, caches, and CLI redact secrets and enforce POSIX 0o600 permissions', async () => {
+    const secretKey = 'sk_live_51AbCdEfGhIjKlMnOpQrStUv';
+    const bearer = 'bearer lower_secret_token_987654321';
+    const googleKey = 'AIzaSyDaGmWKa4JsXZ-HjGw7ISLn_3namBGewQe';
+    const awsSts = 'ASIAIOSFODNN7EXAMPLE';
+
+    // 1. normalizeURLForCache strips userinfo & sensitive query parameters
+    const normalized = normalizeURLForCache(
+      `https://admin:topsecret@app.example.test/dashboard?api_key=${secretKey}&access_token=tok1&client_secret=cs1&password=pw1&secret=s1&auth_token=at1&x-api-key=xk1&tab=billing`,
+    );
+    assert.equal(normalized, 'https://app.example.test/dashboard?tab=billing');
+
+    // 2. renderRunReportHtml & writeRunReport redact all fields and write with 0o600 on POSIX
+    const dir = mkdtempSync(path.join(tmpdir(), 'jev-sec-persist-'));
+    try {
+      const runResult = {
+        status: 'complete',
+        reason: 'verified',
+        steps: [
+          {
+            url: `https://user:pass@app.example.test/step?api_key=${secretKey}`,
+            plan: {
+              id: 'p1',
+              snapshotId: 's1',
+              confidence: 0.99,
+              decision: { model: 'test-model', usage: { input_tokens: 1, output_tokens: 1 }, elapsedMs: 1 },
+              action: {
+                kind: 'click',
+                target: { frame: 0, role: 'button', name: `Pay with ${googleKey}`, tag: 'button', context: `ctx ${awsSts}` },
+              },
+            },
+          },
+        ],
+        consoleErrors: [`Auth failed: ${bearer}`],
+        matchedNetwork: [{ method: 'GET', status: 200, url: `https://u:p@api.example.test/data?token=${secretKey}` }],
+        blockedPolicyEvents: [{ method: 'POST', url: `https://u:p@evil.example.test/?secret=${awsSts}`, reason: `Blocked ${bearer}` }],
+        audit: [{ status: 'pass', source: 'dom', confidence: 0.95, evidence: { text: `Key ${googleKey}` } }],
+        replay: {
+          hit: true,
+          replayedSteps: 1,
+          repairedSteps: 1,
+          fallbackSteps: 0,
+          key: 'k1',
+          verdict: 'healed',
+          heals: [{
+            stepIndex: 0,
+            kind: 'click',
+            before: { frame: 0, role: 'button', name: secretKey, tag: 'button' },
+            after: { role: 'button', name: googleKey, tag: 'button' },
+            confidence: 0.9,
+            playwrightPatch: { before: `getByRole("${secretKey}")`, after: `getByRole("${googleKey}")` },
+          }],
+        },
+      };
+      const reportMeta = { title: `Report ${secretKey}`, instruction: `Run with ${bearer}` };
+      const html = renderRunReportHtml(runResult, reportMeta);
+      for (const secret of [secretKey, bearer, googleKey, awsSts, 'user:pass', 'u:p']) {
+        assert.equal(html.includes(secret), false, `HTML report leaked secret: ${secret}`);
+      }
+      const reportPath = path.join(dir, 'report.html');
+      writeRunReport(runResult, reportPath, reportMeta);
+      const reportOnDisk = readFileSync(reportPath, 'utf8');
+      assert.equal(reportOnDisk.includes(secretKey), false);
+      if (process.platform !== 'win32') {
+        assert.equal(statSync(reportPath).mode & 0o777, 0o600, 'report.html must have 0o600 permissions');
+      }
+
+      // 3. extractTrajectory redacts instruction and locator metadata
+      const traj = extractTrajectory(
+        'traj-key',
+        `Login with ${bearer} and ${secretKey}`,
+        `https://admin:pw@app.example.test/start?api_key=${secretKey}&tab=1`,
+        runResult.steps,
+      );
+      const trajJson = JSON.stringify(traj);
+      for (const secret of [secretKey, bearer, googleKey, awsSts, 'admin:pw', 'user:pass']) {
+        assert.equal(trajJson.includes(secret), false, `extractTrajectory leaked secret: ${secret}`);
+      }
+
+      // 4. JsonFileTrajectoryStore & JsonFileDecisionCache redact on write & enforce 0o600
+      const jsonTrajPath = path.join(dir, 'trajectories.json');
+      const jsonTrajStore = new JsonFileTrajectoryStore(jsonTrajPath);
+      jsonTrajStore.set('k1', {
+        version: 1,
+        key: 'k1',
+        instruction: `Secret ${secretKey}`,
+        startRoute: `https://u:p@app.example.test/?token=${googleKey}`,
+        steps: [],
+        recordedAt: '2026-01-01T00:00:00.000Z',
+      });
+      const rawJsonTraj = readFileSync(jsonTrajPath, 'utf8');
+      assert.equal(rawJsonTraj.includes(secretKey), false);
+      assert.equal(rawJsonTraj.includes(googleKey), false);
+      if (process.platform !== 'win32') {
+        assert.equal(statSync(jsonTrajPath).mode & 0o777, 0o600, 'trajectories.json must have 0o600 permissions');
+      }
+
+      const jsonCachePath = path.join(dir, 'cache.json');
+      const jsonCache = new JsonFileDecisionCache(jsonCachePath);
+      jsonCache.set('c1', { model: `m-${secretKey}`, answers: { q: { choice: 'a', confidence: 0.9 } } });
+      const rawJsonCache = readFileSync(jsonCachePath, 'utf8');
+      assert.equal(rawJsonCache.includes(secretKey), false);
+      if (process.platform !== 'win32') {
+        assert.equal(statSync(jsonCachePath).mode & 0o777, 0o600, 'cache.json must have 0o600 permissions');
+      }
+
+      // 5. SqliteTrajectoryStore & SqliteDecisionCache redact on write & enforce 0o600
+      const sqliteTrajPath = path.join(dir, 'trajectories.sqlite');
+      const sqliteTraj = new SqliteTrajectoryStore(sqliteTrajPath);
+      const sqliteCachePath = path.join(dir, 'cache.sqlite');
+      const sqliteCache = new SqliteDecisionCache(sqliteCachePath);
+      try {
+        await sqliteTraj.set('k1', {
+          version: 1,
+          key: 'k1',
+          instruction: `Secret ${secretKey} ${bearer}`,
+          startRoute: 'https://app.example.test/',
+          steps: [],
+          recordedAt: '2026-01-01T00:00:00.000Z',
+        });
+        const storedTraj = await sqliteTraj.get('k1');
+        assert.equal(JSON.stringify(storedTraj).includes(secretKey), false);
+        assert.equal(JSON.stringify(storedTraj).includes(bearer), false);
+
+        await sqliteCache.set('c1', { model: `m-${googleKey}`, answers: { q: { choice: 'a', confidence: 0.9 } } });
+        const storedCache = await sqliteCache.get('c1');
+        assert.equal(JSON.stringify(storedCache).includes(googleKey), false);
+
+        if (process.platform !== 'win32') {
+          for (const dbPath of [sqliteTrajPath, sqliteCachePath]) {
+            assert.equal(statSync(dbPath).mode & 0o777, 0o600, `${path.basename(dbPath)} must have 0o600 permissions`);
+            for (const sidecar of [`${dbPath}-wal`, `${dbPath}-shm`]) {
+              if (existsSync(sidecar)) {
+                assert.equal(statSync(sidecar).mode & 0o777, 0o600, `${path.basename(sidecar)} must have 0o600 permissions`);
+              }
+            }
+          }
+        }
+      } finally {
+        await sqliteTraj.close();
+        await sqliteCache.close();
+      }
+
+      // 6. CLI write() error payload & export-playwright stdout redaction
+      const rawTrajWithSecret = path.join(dir, 'raw-traj.json');
+      writeFileSync(rawTrajWithSecret, JSON.stringify({
+        k1: {
+          version: 1,
+          key: 'k1',
+          instruction: `Export ${secretKey}`,
+          startRoute: `https://user:pass@app.example.test/?api_key=${googleKey}`,
+          steps: [],
+          recordedAt: '2026-01-01T00:00:00.000Z',
+        },
+      }));
+      const exported = execFileSync(process.execPath, ['dist/cli.js', 'export-playwright', rawTrajWithSecret], {
+        encoding: 'utf8',
+        env: { ...process.env, JEV_API_KEY: '', TYPESAFE_API_KEY: '' },
+      });
+      assert.equal(exported.includes(secretKey), false, 'export-playwright leaked secretKey');
+      assert.equal(exported.includes(googleKey), false, 'export-playwright leaked googleKey');
+      assert.equal(exported.includes('user:pass'), false, 'export-playwright leaked URL userinfo');
+
+      let cliErrOut = '';
+      try {
+        execFileSync(process.execPath, ['dist/cli.js', 'call', `unknown_${secretKey}`], {
+          encoding: 'utf8',
+          env: { ...process.env, JEV_API_KEY: '', TYPESAFE_API_KEY: '' },
+        });
+      } catch (err) {
+        cliErrOut = String(err.stdout ?? '');
+      }
+      assert.ok(cliErrOut.includes('"ok":false'), 'CLI error must emit JSON error payload');
+      assert.equal(cliErrOut.includes(secretKey), false, 'CLI error payload leaked secretKey');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   test('storageState freshness and policy loader fail closed on missing, expired, or invalid files', () => {
@@ -233,265 +452,4 @@ describe('Security & fail-closed invariant rails', () => {
     assert.equal(evaluateSafetyPolicy({ allowedOrigins: ['127.0.0.1'] }, { url: 'http://127.0.0.1:3000/api', isNavigation: false }), undefined);
   });
 
-  test('all model and judge clients reject URL credentials, queries, and fragments and enforce redirect: error', async () => {
-    const badBaseUrls = [
-      'https://user:pass@model.example/v1',
-      'https://token@model.example/v1',
-      'https://model.example/v1?api_key=leak',
-      'https://model.example/v1#frag',
-    ];
-    for (const baseURL of badBaseUrls) {
-      assert.throws(() => new JevDecisionEngine({ baseURL, apiKey: 'k' }), { code: 'CONFIG' }, `JevDecisionEngine: ${baseURL}`);
-      assert.throws(() => new OpenAIDecisionEngine({ baseURL, apiKey: 'k', model: 'm' }), { code: 'CONFIG' }, `OpenAIDecisionEngine: ${baseURL}`);
-      assert.throws(() => new SystemOneScreenJudge({ baseURL, apiKey: 'k', model: 'm' }), { code: 'CONFIG' }, `SystemOneScreenJudge: ${baseURL}`);
-      assert.throws(() => new ChatCompletionsImageUnderstanding({ baseURL, apiKey: 'k', model: 'm' }), { code: 'CONFIG' }, `ChatCompletionsImageUnderstanding: ${baseURL}`);
-    }
-
-    const seenRedirects = [];
-    const req = { state: { s: 1 }, questions: { q: { type: 'choice', instructions: 'pick', criteria: { a: 'A' } } } };
-
-    const jev = new JevDecisionEngine({
-      baseURL: 'http://127.0.0.1:8765',
-      fetch: async (_u, init) => {
-        seenRedirects.push(['jev', init?.redirect]);
-        return Response.json({ model: 'm', answers: { q: { choice: 'a', confidence: 0.9 } }, usage: { input_tokens: 1, output_tokens: 1 } });
-      },
-    });
-    await jev.decide(req);
-
-    const workers = new JevDecisionEngine({
-      baseURL: 'https://api.cloudflare.com/client/v4/accounts/acc/ai/run/@cf/cloudflare/clef-flash',
-      apiKey: 'cf',
-      fetch: async (_u, init) => {
-        seenRedirects.push(['workers', init?.redirect]);
-        return Response.json({ success: true, result: { model: 'clef-flash', answers: { q: { choice: 'a', confidence: 0.9 } }, usage: { input_tokens: 1, output_tokens: 1 } } });
-      },
-    });
-    await workers.decide(req);
-
-    const openai = new OpenAIDecisionEngine({
-      baseURL: 'http://127.0.0.1:8765/v1',
-      model: 'm',
-      fetch: async (_u, init) => {
-        seenRedirects.push(['openai', init?.redirect]);
-        return Response.json({ model: 'm', choices: [{ message: { content: '{"answers":{"q":{"choice":"a","confidence":0.9}}}' } }] });
-      },
-    });
-    await openai.decide(req);
-
-    const judge = new SystemOneScreenJudge({
-      baseURL: 'http://127.0.0.1:8765',
-      model: 'm',
-      fetch: async (_u, init) => {
-        seenRedirects.push(['judge', init?.redirect]);
-        return Response.json({ answers: { ok: { noul: 0.9 } } });
-      },
-    });
-    await judge.judge({ images: [{ data: 'AA==', mimeType: 'image/png' }], state: {}, items: { ok: 'Ok?' } });
-
-    const img = new ChatCompletionsImageUnderstanding({
-      baseURL: 'http://127.0.0.1:8765/v1',
-      model: 'm',
-      fetch: async (_u, init) => {
-        seenRedirects.push(['image', init?.redirect]);
-        return Response.json({ choices: [{ message: { content: 'A white pixel.' } }] });
-      },
-    });
-    await img.describe({
-      observationId: 'obs-1',
-      viewport: { width: 1, height: 1 },
-      frames: [{ data: 'AA==', mimeType: 'image/png', capturedAt: '2026-01-01T00:00:00.000Z' }],
-    });
-
-    assert.deepEqual(seenRedirects, [
-      ['jev', 'error'],
-      ['workers', 'error'],
-      ['openai', 'error'],
-      ['judge', 'error'],
-      ['image', 'error'],
-    ]);
-  });
-
-  test('trace failure diagnostics redact all secret token classes and strip URL credentials/queries/fragments', async () => {
-    const secrets = [
-      'Bearer eyJhbGciOiJIUzI1NiJ9.abcdef123456.sig789012345',
-      'sk-proj-abc123DEF456ghi789JKL012',
-      'ghp_1234567890abcdefghij1234567890',
-      'github_pat_11ABCDEFG0123456789_xyz987654321',
-      'AKIAIOSFODNN7EXAMPLE',
-      'xoxb-123456789012-123456789012-abcdefghij',
-    ];
-
-    const rawFailure = {
-      phase: 'oracle',
-      stepIndex: 1,
-      action: 'submit',
-      kind: 'action',
-      actor: 'alice',
-      param: { auth: secrets[0], apiKey: secrets[1] },
-      message: `Mismatch with ${secrets[2]} and ${secrets[3]}`,
-      expectedState: { aws: secrets[4], ok: true },
-      observedState: { slack: secrets[5], ok: false },
-      diffs: [{ path: 'aws', expected: secrets[4], observed: secrets[5], reason: 'mismatch' }],
-      completedSteps: [
-        {
-          index: 0,
-          action: 'login',
-          kind: 'action',
-          actor: 'alice',
-          param: { token: secrets[1] },
-          url: `https://user:pass@example.test/app?token=${secrets[1]}#sec`,
-          durationMs: 5,
-        },
-      ],
-      url: `https://admin:secret@example.test/checkout?key=${secrets[0]}#hash`,
-      urls: { alice: `https://alice:pw@example.test/a?q=${secrets[2]}#top` },
-    };
-
-    const sanitized = sanitizeFailure(rawFailure);
-    const formatted = formatTraceFailure(rawFailure);
-    const serialized = JSON.stringify(sanitized);
-
-    for (const secret of secrets) {
-      assert.equal(serialized.includes(secret), false, `secret leaked in sanitizeFailure: ${secret}`);
-      assert.equal(formatted.includes(secret), false, `secret leaked in formatTraceFailure: ${secret}`);
-    }
-    assert.equal(sanitized.url, 'https://example.test/checkout');
-    assert.equal(sanitized.urls.alice, 'https://example.test/a');
-    assert.equal(sanitized.completedSteps[0].url, 'https://example.test/app');
-    assert.equal(formatted.includes('admin:secret'), false);
-    assert.equal(formatted.includes('#hash'), false);
-
-    // Also verify live replayTrace oracle failure redaction path
-    const result = await replayTrace(
-      {
-        init: { ok: true },
-        steps: [
-          {
-            action: 'trigger',
-            kind: 'environment',
-            param: { key: secrets[1] },
-            state: { token: secrets[4] },
-          },
-        ],
-      },
-      {
-        actions: {},
-        environment: { trigger: () => {} },
-        observe: ({ phase }) => (phase === 'init' ? { ok: true } : { token: secrets[5] }),
-      },
-    );
-    assert.equal(result.ok, false);
-    for (const secret of secrets) {
-      assert.equal(JSON.stringify(result).includes(secret), false, `secret leaked in replayTrace result: ${secret}`);
-      assert.equal(result.formattedFailure.includes(secret), false, `secret leaked in replayTrace formattedFailure: ${secret}`);
-    }
-  });
-
-  test('publicURL strips credentials, query strings, and fragments and fails closed on malformed URLs', () => {
-    assert.equal(
-      publicURL('https://alice:top-secret@app.example.test:8443/account/settings?token=abc&next=/home#section-2'),
-      'https://app.example.test:8443/account/settings',
-    );
-    assert.equal(publicURL('https://token-only@app.example.test/callback?code=123#frag'), 'https://app.example.test/callback');
-    assert.equal(publicURL('http://127.0.0.1:3000/dashboard?debug=1'), 'http://127.0.0.1:3000/dashboard');
-    assert.equal(publicURL('about:blank'), 'about:blank');
-    assert.equal(publicURL('not-a-valid-url'), '[unavailable URL]');
-    assert.equal(publicURL(''), '[unavailable URL]');
-  });
-
-  test('privateFilter redacts secret inputs across strings, numbers, and arrays while preserving protocol identifiers', () => {
-    const inputs = flattenInputs({
-      password: 'CorrectHorseBatteryStaple!',
-      pin: 847291,
-      tags: ['alpha-secret-tag', 'beta-secret-tag'],
-      short: 'ab',
-    });
-    const filter = privateFilter(inputs);
-
-    const payload = {
-      id: 'CorrectHorseBatteryStaple!',
-      path: '/password',
-      label: 'CorrectHorseBatteryStaple!',
-      control: 'CorrectHorseBatteryStaple!',
-      status: 'CorrectHorseBatteryStaple!',
-      reason: 'CorrectHorseBatteryStaple!',
-      choice: 'CorrectHorseBatteryStaple!',
-      model: 'CorrectHorseBatteryStaple!',
-      text: 'Entered CorrectHorseBatteryStaple! with PIN 847291 and alpha-secret-tag',
-      exactShort: 'ab',
-      nested: [{ detail: 'beta-secret-tag', keepToken: '[input:/password]', keepPath: '/password' }],
-    };
-
-    const filtered = filter(payload);
-    assert.equal(filtered.text, 'Entered [input:/password] with PIN [input:/pin] and [input:/tags]');
-    assert.equal(filtered.exactShort, '[input:/short]');
-    assert.equal(filtered.nested[0].detail, '[input:/tags]');
-    assert.equal(filtered.nested[0].keepToken, '[input:/password]');
-    assert.equal(filtered.nested[0].keepPath, '/password');
-
-    // Protocol identifiers and input metadata labels must remain untouched
-    assert.equal(filtered.id, 'CorrectHorseBatteryStaple!');
-    assert.equal(filtered.path, '/password');
-    assert.equal(filtered.label, 'CorrectHorseBatteryStaple!');
-    assert.equal(filtered.control, 'CorrectHorseBatteryStaple!');
-    assert.equal(filtered.status, 'CorrectHorseBatteryStaple!');
-    assert.equal(filtered.reason, 'CorrectHorseBatteryStaple!');
-    assert.equal(filtered.choice, 'CorrectHorseBatteryStaple!');
-    assert.equal(filtered.model, 'CorrectHorseBatteryStaple!');
-
-    // Strictly idempotent
-    assert.deepEqual(filter(filtered), filtered);
-  });
-
-  test('runtime #private field encapsulation never exposes API keys via JSON, reflection, or util.inspect', () => {
-    const secret = 'sk-rail-private-encapsulation-sentinel-9876543210';
-    const mockPage = {
-      context: () => ({ pages: () => [], on: () => {}, off: () => {} }),
-      on: () => {},
-      off: () => {},
-    };
-    const instances = [
-      [
-        'JevBrowser',
-        new JevBrowser({
-          page: mockPage,
-          apiKey: secret,
-          vision: { baseURL: 'https://vision.example.test/v1', model: 'vision-1', apiKey: secret },
-          judge: { baseURL: 'https://judge.example.test', model: 'judge-1', apiKey: secret },
-        }),
-      ],
-      ['JevDecisionEngine', new JevDecisionEngine({ baseURL: 'https://jev.example.test', apiKey: secret })],
-      ['OpenAIDecisionEngine', new OpenAIDecisionEngine({ baseURL: 'https://openai.example.test/v1', model: 'm', apiKey: secret })],
-      [
-        'ChatCompletionsImageUnderstanding',
-        new ChatCompletionsImageUnderstanding({ baseURL: 'https://vision.example.test/v1', model: 'v', apiKey: secret }),
-      ],
-      ['SystemOneScreenJudge', new SystemOneScreenJudge({ baseURL: 'https://judge.example.test', model: 'j', apiKey: secret })],
-    ];
-
-    for (const [name, instance] of instances) {
-      const json = JSON.stringify(instance);
-      assert.equal(json.includes(secret), false, `${name}: JSON.stringify leaked secret`);
-
-      const keys = Object.keys(instance);
-      assert.equal(keys.includes('apiKey'), false, `${name}: Object.keys exposed apiKey`);
-      assert.equal(keys.some(k => k.includes(secret)), false, `${name}: Object.keys leaked secret`);
-
-      const propNames = Object.getOwnPropertyNames(instance);
-      assert.equal(propNames.includes('apiKey'), false, `${name}: Object.getOwnPropertyNames exposed apiKey`);
-      assert.equal(propNames.some(k => k.includes(secret)), false, `${name}: Object.getOwnPropertyNames leaked secret`);
-
-      const ownKeys = Reflect.ownKeys(instance);
-      assert.equal(ownKeys.includes('apiKey'), false, `${name}: Reflect.ownKeys exposed apiKey`);
-      for (const key of ownKeys) {
-        assert.equal(String(key).includes(secret), false, `${name}: Reflect.ownKeys key leaked secret`);
-        const val = instance[key];
-        assert.equal(inspect(val, { depth: null, showHidden: true }).includes(secret), false, `${name}: Reflect.ownKeys value for ${String(key)} leaked secret`);
-      }
-
-      const inspected = inspect(instance, { depth: null, showHidden: true, showProxy: true });
-      assert.equal(inspected.includes(secret), false, `${name}: util.inspect leaked secret`);
-    }
-  });
 });

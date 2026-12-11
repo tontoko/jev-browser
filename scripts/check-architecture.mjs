@@ -7,8 +7,20 @@
  */
 import assert from 'node:assert/strict';
 import { existsSync, readFileSync } from 'node:fs';
-import { builtinModules } from 'node:module';
 import path from 'node:path';
+import {
+  checkCommandContracts,
+  checkDomBundlePurity,
+  checkLayerBoundaries,
+  checkPackageFilesPolicy,
+  checkRedactionWiring,
+  checkWorkersBoundary,
+} from './rails/architecture-checks.mjs';
+import {
+  checkDocsAndCliParity,
+  loadRepoDocsCliSnapshot,
+  runDocsCliParitySelfChecks,
+} from './rails/docs-cli-parity.mjs';
 import {
   FORBIDDEN_BRAND_TOKEN,
   checkOssPurityEntries,
@@ -19,151 +31,13 @@ import {
   buildRepoImportGraph,
   findCycles,
   findLintSuppressions,
-  hasPrivateClassField,
   parseModuleImports,
   trackedFiles,
   transitiveClosure,
 } from './rails/source-scanner.mjs';
+import { checkSecretEncapsulation, runSecretEncapsulationSelfChecks } from './rails/secret-encapsulation.mjs';
 
 const REPO_ROOT = path.resolve(import.meta.dirname, '..');
-
-const PURE_LEAF_AND_LAB_MODULES = [
-  'src/types.ts',
-  'src/errors.ts',
-  'src/url-policy.ts',
-  'src/safety-policy.ts',
-  'src/safety-policy-core.ts',
-  'src/redact.ts',
-  'src/compact.ts',
-  'src/cache-key.ts',
-  'src/gpu-lab.ts',
-  'src/design-audit.ts',
-  'src/perf-audit.ts',
-];
-
-const ORCHESTRATION_LAYERS = new Set([
-  'src/browser.ts',
-  'src/mcp.ts',
-  'src/commands.ts',
-  'src/cli.ts',
-  'src/mcp-stdio.ts',
-  'src/runner.ts',
-]);
-
-const WORKERS_FORBIDDEN_MODULES = [
-  'playwright-core',
-  'src/sqlite-store.ts',
-  'node:sqlite',
-  'sqlite',
-  'node:child_process',
-  'child_process',
-  'node:module',
-  'module',
-  'node:fs',
-  'fs',
-  'node:fs/promises',
-  'fs/promises',
-  'src/cli.ts',
-  'src/mcp-stdio.ts',
-];
-
-const NODE_BUILTIN_SET = new Set(
-  builtinModules.flatMap(name => (name.startsWith('node:') ? [name, name.slice(5)] : [name, `node:${name}`])),
-);
-
-const FALLBACK_DESCRIPTION_RE = /^Execute native Playwright .+ on the selected browser session\. No model call\.$/;
-
-function isNodeBuiltin(spec) {
-  return spec.startsWith('node:') || NODE_BUILTIN_SET.has(spec);
-}
-
-function unresolvedInClosure(importGraph, closure, allowlist = new Set()) {
-  const hits = [];
-  for (const mod of closure) {
-    if (allowlist.has(mod)) continue;
-    for (const entry of importGraph.unresolvedDynamic.get(mod) ?? []) {
-      hits.push(`${entry.file}:${entry.line} ${entry.kind}(${entry.expression})`);
-    }
-  }
-  return hits;
-}
-
-function checkWorkersBoundary(importGraph, allowlist = new Set()) {
-  const closure = transitiveClosure(importGraph.runtime, 'src/workers.ts');
-  const violations = [];
-  for (const forbidden of WORKERS_FORBIDDEN_MODULES) {
-    if (closure.has(forbidden)) {
-      violations.push(`src/workers.ts transitively reaches forbidden module ${forbidden}`);
-    }
-  }
-  for (const dep of closure) {
-    if (dep.startsWith('playwright-core/')) {
-      violations.push(`src/workers.ts transitively reaches forbidden subpath ${dep}`);
-    }
-  }
-  for (const unresolved of unresolvedInClosure(importGraph, closure, allowlist)) {
-    violations.push(`src/workers.ts transitively reaches unresolved dynamic import: ${unresolved}`);
-  }
-  return violations;
-}
-
-function checkDomBundlePurity(importGraph, allowlist = new Set()) {
-  const closure = transitiveClosure(importGraph.runtime, 'src/dom.ts');
-  const violations = [];
-  for (const dep of closure) {
-    if (isNodeBuiltin(dep)) violations.push(`src/dom.ts transitively reaches Node builtin ${dep}`);
-    if (ORCHESTRATION_LAYERS.has(dep)) violations.push(`src/dom.ts transitively reaches ${dep}`);
-  }
-  for (const unresolved of unresolvedInClosure(importGraph, closure, allowlist)) {
-    violations.push(`src/dom.ts transitively reaches unresolved dynamic import: ${unresolved}`);
-  }
-  return violations;
-}
-
-function checkLayerBoundaries(importGraph, leafModules = PURE_LEAF_AND_LAB_MODULES) {
-  const violations = [];
-  for (const mod of leafModules) {
-    const closure = transitiveClosure(importGraph.runtime, mod);
-    closure.delete(mod);
-    for (const dep of closure) {
-      if (ORCHESTRATION_LAYERS.has(dep)) violations.push(`${mod} ->* ${dep}`);
-    }
-  }
-  return violations;
-}
-
-function checkSecretEncapsulation(entries) {
-  const violations = [];
-  for (const [file, source, fieldName] of entries) {
-    if (!hasPrivateClassField(file, source, fieldName)) {
-      violations.push(`${file} must keep credentials in JS #${fieldName} private class field`);
-    }
-  }
-  return violations;
-}
-
-function checkCommandContracts(schemas, descriptions) {
-  const violations = [];
-  const schemaNames = Object.keys(schemas).sort();
-  const descNames = Object.keys(descriptions).sort();
-  if (JSON.stringify(descNames) !== JSON.stringify(schemaNames)) {
-    const missing = schemaNames.filter(n => !Object.hasOwn(descriptions, n));
-    const extra = descNames.filter(n => !Object.hasOwn(schemas, n));
-    violations.push(`commandDescriptions mismatch (missing: [${missing.join(', ')}], extra: [${extra.join(', ')}])`);
-  }
-  for (const name of schemaNames) {
-    const desc = descriptions[name];
-    if (typeof desc !== 'string' || desc.trim().length === 0) {
-      violations.push(`empty description for ${name}`);
-    } else if (FALLBACK_DESCRIPTION_RE.test(desc)) {
-      violations.push(`fallback description detected for ${name}`);
-    }
-    if (typeof schemas[name]?.safeParse !== 'function') {
-      violations.push(`invalid zod schema for ${name}`);
-    }
-  }
-  return violations;
-}
 
 const failures = [];
 const check = async (name, fn) => {
@@ -353,24 +227,32 @@ await check('trace-isolation', () => {
   }
 });
 
-await check('secret-encapsulation', () => {
-  const realEntries = [
-    ['src/browser.ts', readFileSync(path.join(REPO_ROOT, 'src/browser.ts'), 'utf8'), 'apiKey'],
-    ['src/openai-decision.ts', readFileSync(path.join(REPO_ROOT, 'src/openai-decision.ts'), 'utf8'), 'apiKey'],
-    ['src/decision.ts', readFileSync(path.join(REPO_ROOT, 'src/decision.ts'), 'utf8'), 'clientConfig'],
-    ['src/image-understanding.ts', readFileSync(path.join(REPO_ROOT, 'src/image-understanding.ts'), 'utf8'), 'apiKey'],
-    ['src/screen-judge.ts', readFileSync(path.join(REPO_ROOT, 'src/screen-judge.ts'), 'utf8'), 'apiKey'],
-  ];
-  assert.deepEqual(checkSecretEncapsulation(realEntries), []);
+await check('redaction-wiring', () => {
+  assert.deepEqual(checkRedactionWiring(graph), []);
 
-  const missingPrivate = checkSecretEncapsulation([
-    ['src/browser.ts', 'export class JevBrowser { /* #apiKey */ apiKey?: string; }', 'apiKey'],
-  ]);
-  assert.equal(
-    missingPrivate.length,
-    1,
-    'mutation check: secret-encapsulation must fail when #private class field is missing or only in a comment',
+  const missingImport = buildImportGraph(['src/cli.ts', 'src/redact.ts'], file =>
+    file === 'src/cli.ts' ? 'export const run = () => 1;' : 'export const redactString = (s: string) => s;',
   );
+  assert.ok(
+    checkRedactionWiring(missingImport, ['src/cli.ts']).length > 0,
+    'mutation check: redaction-wiring must fail when a required caller omits src/redact.ts',
+  );
+
+  const impureLeaf = buildImportGraph(['src/cli.ts', 'src/redact.ts'], file =>
+    file === 'src/cli.ts'
+      ? "import { redactString } from './redact.js'; export const r = redactString;"
+      : "import { readFileSync } from 'node:fs'; export const redactString = (s: string) => String(readFileSync) + s;",
+  );
+  assert.ok(
+    checkRedactionWiring(impureLeaf, ['src/cli.ts']).length > 0,
+    'mutation check: redaction-wiring must fail when src/redact.ts imports a Node builtin',
+  );
+});
+
+await check('secret-encapsulation', () => {
+  const filesWithSources = srcFiles.map(file => [file, readFileSync(path.join(REPO_ROOT, file), 'utf8')]);
+  assert.deepEqual(checkSecretEncapsulation(filesWithSources), []);
+  runSecretEncapsulationSelfChecks();
 });
 
 await check('oss-purity', () => {
@@ -444,6 +326,37 @@ await check('contract-wiring', async () => {
     ).length > 0,
     'mutation check: contract-wiring must fail on fallback descriptions',
   );
+});
+
+await check('package-files-policy', () => {
+  const pkg = JSON.parse(readFileSync(path.join(REPO_ROOT, 'package.json'), 'utf8'));
+  assert.deepEqual(checkPackageFilesPolicy(pkg.files), []);
+
+  const invalidCases = [
+    ['wholesale docs', ['dist', 'docs']],
+    ['wholesale docs slash', ['dist', 'docs/']],
+    ['recursive docs glob', ['dist', 'docs/**']],
+    ['internal plans dir', ['dist', 'docs/*.md', 'docs/plans/']],
+    ['internal superpowers file', ['dist', 'docs/*.md', 'docs/superpowers/specs/design.md']],
+    ['internal releases dir', ['dist', 'docs/*.md', 'docs/releases/0.18.3.md']],
+    ['missing public docs', ['dist', 'README.md']],
+  ];
+  for (const [label, mutatedFiles] of invalidCases) {
+    assert.ok(
+      checkPackageFilesPolicy(mutatedFiles).length > 0,
+      `mutation check (${label}): package-files-policy must reject mutated package.json#files`,
+    );
+  }
+});
+
+await check('docs-cli-parity', async () => {
+  const { capabilityNames } = await import('../dist/capabilities.js');
+  const snapshot = loadRepoDocsCliSnapshot(REPO_ROOT, capabilityNames);
+  assert.ok(snapshot.browserMethods.length >= 25, `expected >= 25 public JevBrowser methods, got ${snapshot.browserMethods.length}`);
+  assert.ok(snapshot.cliSubcommands.includes('skills get'), 'CLI subcommand extractor must detect skills get');
+  assert.ok(snapshot.cliSubcommands.includes('export-playwright'), 'CLI subcommand extractor must detect export-playwright');
+  assert.deepEqual(checkDocsAndCliParity(snapshot), []);
+  runDocsCliParitySelfChecks(snapshot);
 });
 
 if (failures.length > 0) {

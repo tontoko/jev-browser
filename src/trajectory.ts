@@ -3,65 +3,27 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { inputBindings } from './actions.js';
 import { flattenInputs, inputAction } from './bindings.js';
 import { normalizeTextForCache, normalizeURLForCache, normalizedCacheKey, type CacheNormalizeOptions } from './cache-key.js';
+import { redactString } from './redact.js';
 import type { Captured } from './observation.js';
-import type { DecisionEngine, DecisionRequest } from './decision.js';
 import type { ActionKind, ActionPlan, ActResult, ElementInfo, GroundedAction, RunHostLike, RunOptions, RunResult, RunVerification, Snapshot } from './types.js';
+import { formatLocatorPatch, repairStepTarget, type HealEvent, type TrajectoryRepairOptions } from './trajectory/repair.js';
+import {
+  MemoryTrajectoryStore,
+  type SemanticLocatorSpec,
+  type TrajectoryRecord,
+  type TrajectoryStep,
+  type TrajectoryStore,
+} from './trajectory/store.js';
 
-export interface SemanticLocatorSpec {
-  frame: number;
-  role: string;
-  name: string;
-  tag: string;
-  inputType?: string;
-  fieldName?: string;
-  formName?: string;
-  /** Normalized surrounding context (dynamic dates/UUIDs/tokens stripped). */
-  context?: string;
-}
-
-export interface TrajectoryStep {
-  route: string;
-  /** Passive normalized structural fingerprint (route + headings + form field names) to prevent wrong-page clicks. */
-  fingerprint?: string;
-  kind: ActionKind;
-  locator?: SemanticLocatorSpec;
-  /** Input path from options.values (e.g. '/customer/email') or quoted_N key. Never stores private literals. */
-  valueKey?: string;
-  option?: { label: string; value: string };
-  options?: { label: string; value: string }[];
-  key?: 'Enter';
-  direction?: 'up' | 'down';
-}
-
-export interface TrajectoryRecord {
-  version: 1;
-  key: string;
-  instruction: string;
-  startRoute: string;
-  steps: TrajectoryStep[];
-  recordedAt: string;
-}
-
-export interface TrajectoryStore {
-  get(key: string): Promise<TrajectoryRecord | undefined> | TrajectoryRecord | undefined;
-  set(key: string, record: TrajectoryRecord): Promise<void> | void;
-  delete?(key: string): Promise<void> | void;
-}
-
-export class MemoryTrajectoryStore implements TrajectoryStore {
-  private readonly records = new Map<string, TrajectoryRecord>();
-  get(key: string): TrajectoryRecord | undefined {
-    const rec = this.records.get(key);
-    return rec ? structuredClone(rec) : undefined;
-  }
-  set(key: string, record: TrajectoryRecord): void {
-    this.records.set(key, structuredClone(record));
-  }
-  delete(key: string): void {
-    this.records.delete(key);
-  }
-  get size(): number { return this.records.size; }
-}
+export {
+  MemoryTrajectoryStore,
+  type HealEvent,
+  type SemanticLocatorSpec,
+  type TrajectoryRecord,
+  type TrajectoryRepairOptions,
+  type TrajectoryStep,
+  type TrajectoryStore,
+};
 
 export function pageFingerprint(snapshot: Snapshot, normalizeOptions?: CacheNormalizeOptions): string {
   const route = normalizeURLForCache(snapshot.url, normalizeOptions);
@@ -126,18 +88,18 @@ export function extractTrajectory(
             locator: {
               frame: target.frame,
               role: target.role,
-              name: normalizeTextForCache(target.name, normalizeOptions),
+              name: redactString(normalizeTextForCache(target.name, normalizeOptions)),
               tag: target.tag,
               ...(target.inputType ? { inputType: target.inputType } : {}),
-              ...(target.fieldName ? { fieldName: target.fieldName } : {}),
-              ...(target.formName ? { formName: normalizeTextForCache(target.formName, normalizeOptions) } : {}),
-              ...(target.context ? { context: normalizeTextForCache(target.context, normalizeOptions) } : {}),
+              ...(target.fieldName ? { fieldName: redactString(target.fieldName) } : {}),
+              ...(target.formName ? { formName: redactString(normalizeTextForCache(target.formName, normalizeOptions)) } : {}),
+              ...(target.context ? { context: redactString(normalizeTextForCache(target.context, normalizeOptions)) } : {}),
             },
           }
         : {}),
       ...(action.valueKey !== undefined ? { valueKey: action.valueKey } : {}),
-      ...(action.option ? { option: { label: action.option.label, value: action.option.value } } : {}),
-      ...(action.optionIndices?.length && target?.options ? { options: action.optionIndices.map(idx => target.options!.find(o => o.index === idx)).filter((o): o is NonNullable<typeof o> => Boolean(o)).map(o => ({ label: o.label, value: o.value })) } : {}),
+      ...(action.option ? { option: { label: redactString(action.option.label), value: redactString(action.option.value) } } : {}),
+      ...(action.optionIndices?.length && target?.options ? { options: action.optionIndices.map(idx => target.options!.find(o => o.index === idx)).filter((o): o is NonNullable<typeof o> => Boolean(o)).map(o => ({ label: redactString(o.label), value: redactString(o.value) })) } : {}),
       ...(action.key ? { key: action.key } : {}),
       ...(action.direction ? { direction: action.direction } : {}),
     });
@@ -145,7 +107,7 @@ export function extractTrajectory(
   return {
     version: 1,
     key,
-    instruction,
+    instruction: redactString(instruction),
     startRoute: normalizeURLForCache(startURL, normalizeOptions),
     steps: recorded,
     recordedAt: new Date().toISOString(),
@@ -237,100 +199,6 @@ function buildReplayAction(
     return { action: { kind: step.kind, target }, values: {} };
   }
   return undefined;
-}
-
-export interface TrajectoryRepairOptions {
-  /** Decision engine used for single-step lightweight self-healing when one locator drifts (defaults to the browser engine). */
-  engine?: DecisionEngine;
-  /** Minimum calibrated confidence required to accept a single-step repair (default 0.85). */
-  minConfidence?: number;
-}
-
-function compatibleForStep(el: ElementInfo, step: TrajectoryStep): boolean {
-  if (el.disabled) return false;
-  if (step.kind === 'fill') return el.fillable && !el.readOnly;
-  if (step.kind === 'select' || step.kind === 'deselect') return el.tag === 'select';
-  if (step.kind === 'check' || step.kind === 'uncheck') return ['checkbox', 'radio', 'switch'].includes(el.role);
-  return true;
-}
-
-/**
- * Lightweight 1-question self-healing for a drifted semantic locator during trajectory replay.
- * Uses a fast Decision model to pick the renamed/moved equivalent among compatible live elements
- * (~200ms) so the remaining trajectory steps continue replaying with zero LLM calls.
- */
-async function repairStepTarget(
-  snapshot: Snapshot,
-  step: TrajectoryStep,
-  instruction: string,
-  repairEngine: DecisionEngine,
-  minConfidence: number,
-  signal: AbortSignal,
-): Promise<{ element: ElementInfo; confidence: number; usage?: { input_tokens: number; output_tokens: number }; elapsedMs?: number } | undefined> {
-  if (!step.locator) return undefined;
-  const candidates = snapshot.elements.filter(el => el.frame === step.locator!.frame && compatibleForStep(el, step));
-  if (!candidates.length || candidates.length > 64) return undefined;
-
-  const criteria: DecisionRequest['questions'][string]['criteria'] = {
-    __none__: 'No observed control on this page corresponds to the original step target.',
-    __ambiguous__: 'Multiple controls are indistinguishable.',
-  };
-  const byId = new Map<string, ElementInfo>();
-  for (const [idx, el] of candidates.entries()) {
-    const cid = `c${idx}`;
-    byId.set(cid, el);
-    criteria[cid] = {
-      role: el.role,
-      name: el.name,
-      tag: el.tag,
-      ...(el.inputType ? { inputType: el.inputType } : {}),
-      ...(el.fieldName ? { fieldName: el.fieldName } : {}),
-      ...(el.formName ? { formName: el.formName } : {}),
-      ...(el.context ? { context: el.context.slice(0, 200) } : {}),
-    };
-  }
-  const request: DecisionRequest = {
-    state: JSON.parse(JSON.stringify({
-      task: instruction,
-      originalStep: { kind: step.kind, route: step.route, locator: step.locator },
-      page: { url: snapshot.url, title: snapshot.title },
-    })) as DecisionRequest['state'],
-    questions: {
-      repair_target: {
-        type: 'choice',
-        instructions: 'A recorded UI step no longer matched verbatim due to a label or layout change. Select the single current control that is the equivalent of originalStep.locator for this task. Choose __none__ if absent or __ambiguous__ if uncertain.',
-        criteria,
-      },
-    },
-  };
-  try {
-    const res = await repairEngine.decide(request, { signal, maxRetries: 0 });
-    const ans = res.answers.repair_target;
-    if (!ans || ans.choice === '__none__' || ans.choice === '__ambiguous__' || ans.confidence < minConfidence) return undefined;
-    const matched = byId.get(ans.choice);
-    if (!matched) return undefined;
-    return { element: matched, confidence: ans.confidence, usage: res.usage, elapsedMs: res.elapsedMs };
-  } catch {
-    signal.throwIfAborted();
-    return undefined;
-  }
-}
-
-export interface HealEvent {
-  stepIndex: number;
-  kind: ActionKind;
-  before: SemanticLocatorSpec;
-  after: { role: string; name: string; tag: string; fieldName?: string; formName?: string };
-  confidence: number;
-  playwrightPatch: { before: string; after: string };
-}
-
-function formatLocatorPatch(spec: { role?: string; name?: string; tag?: string; fieldName?: string }): string {
-  const q = (s: string) => JSON.stringify(s);
-  if (spec.role && spec.name) return `page.getByRole(${q(spec.role)}, { name: ${q(spec.name)}, exact: true })`;
-  if (spec.fieldName) return `page.locator(${q(`[name=${JSON.stringify(spec.fieldName)}]`)})`;
-  if (spec.role) return `page.getByRole(${q(spec.role)})`;
-  return `page.locator(${q(spec.tag || "*")})`;
 }
 
 interface ReplayAttemptBase {

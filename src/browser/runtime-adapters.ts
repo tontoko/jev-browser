@@ -9,12 +9,17 @@ export interface FileAccessLike {
   write(data: string | Buffer, filename: string | undefined, extension: string): Promise<string>;
 }
 
+export interface LaunchCoreMeta {
+  browserEngine?: 'chromium' | 'firefox' | 'webkit';
+  launchEvidence?: Record<string, unknown>;
+}
+
 export interface NodeRuntimeAdapter {
   assertPlaywrightCore(): void;
   playwrightCoreVersion(): string | undefined;
   launchBrowser<T>(
     options: BrowserLaunchOptions,
-    createCore: (coreOptions: BrowserOptions, cleanup: () => Promise<void>) => Promise<T>,
+    createCore: (coreOptions: BrowserOptions, cleanup: () => Promise<void>, meta?: LaunchCoreMeta) => Promise<T>,
   ): Promise<T>;
   createDecisionCacheStore(filePath: string): DecisionCacheStore & { close?(): Promise<void> };
   createTrajectoryStore(filePath: string): TrajectoryStore & { close?(): Promise<void> };

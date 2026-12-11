@@ -195,6 +195,8 @@ test('cdpHeaders are required to pass an Authorization gate in front of CDP', as
   const core = await JevBrowser.launch({ cdpEndpoint, cdpHeaders: { Authorization: token } });
   t.after(() => core.close());
   assert.ok(authorizedHits >= 1, `gate saw Authorization (hits=${authorizedHits})`);
+  assert.equal(JSON.stringify(core).includes(token), false, 'launched JevBrowser must not serialize cdpHeaders token');
+  assert.equal(JSON.stringify(core).includes(cdpEndpoint), false, 'launched JevBrowser must not serialize cdpEndpoint');
   await core.goto(site.url);
   const snap = await core.snapshot();
   assert.equal(snap.url.replace(/\/$/, ''), site.url.replace(/\/$/, ''));

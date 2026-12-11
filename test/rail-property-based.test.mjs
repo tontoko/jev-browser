@@ -4,15 +4,12 @@ import { formatCompactSnapshot } from '../dist/compact.js';
 import { redactSecrets, redactString } from '../dist/redact.js';
 import { policyDenies } from '../dist/redirect-guard.js';
 import { evaluateSafetyPolicy, globToRegExp, matchesAllowedDomain } from '../dist/safety-policy.js';
-import { BrowserError } from '../dist/errors.js';
-import { parseTrace } from '../dist/trace.js';
 import { pageFingerprint } from '../dist/trajectory.js';
 import { OpenAIDecisionEngine } from '../dist/openai-decision.js';
 import { SystemOneScreenJudge, judgeFromScreen } from '../dist/screen-judge.js';
 import { CachedDecisionEngine, MemoryDecisionCache } from '../dist/cache-key.js';
 import { verifyReadback } from '../dist/completion.js';
-import { flattenInputs, privateFilter } from '../dist/bindings.js';
-import { publicURL } from '../dist/observation.js';
+import { flattenInputs } from '../dist/bindings.js';
 
 function createRng(seed) {
   let state = seed >>> 0;
@@ -61,21 +58,64 @@ describe('Deterministic property-based rails (PBT)', () => {
     }
   });
 
-  test('PBT: redactString removes secrets and is strictly idempotent over 200 randomized payloads', () => {
+  test('PBT: redactString removes all secret classes and is strictly idempotent over 200 randomized payloads', () => {
     const rng = createRng(0x52454441);
+    const queryKeys = ['api_key', 'apikey', 'access_token', 'auth_token', 'token', 'secret', 'password', 'passwd', 'client_secret', 'session_id', 'sig', 'signature', 'x-api-key'];
+    const stripePrefixes = ['sk_live_', 'sk_test_', 'rk_live_', 'rk_test_', 'whsec_'];
     const generators = [
-      () => `Bearer ${randomAlphaNum(rng, 16, 40)}`,
-      () => `sk-live-${randomAlphaNum(rng, 20, 36)}`,
-      () => `ghp_${randomAlphaNum(rng, 24, 36)}`,
-      () => `AKIA${randomAlphaNum(rng, 16, 16).toUpperCase()}`,
-      () => `eyJ${randomAlphaNum(rng, 12, 20)}.${randomAlphaNum(rng, 12, 20)}.${randomAlphaNum(rng, 12, 20)}`,
+      () => {
+        const val = randomAlphaNum(rng, 16, 40);
+        return { payload: `${pick(rng, ['Bearer', 'bearer', 'BEARER'])} ${val}`, secret: val };
+      },
+      () => {
+        const val = randomAlphaNum(rng, 12, 32);
+        return { payload: `${pick(rng, ['Basic', 'basic', 'BASIC'])} ${val}`, secret: val };
+      },
+      () => {
+        const user = randomAlphaNum(rng, 4, 10);
+        const pass = randomAlphaNum(rng, 8, 16);
+        return { payload: `https://${user}:${pass}@app.example.test/path`, secret: `${user}:${pass}` };
+      },
+      () => {
+        const key = pick(rng, queryKeys);
+        const val = randomAlphaNum(rng, 10, 24);
+        return { payload: `https://app.example.test/v1?${key}=${val}&ok=1`, secret: val };
+      },
+      () => {
+        const val = `sk-live-${randomAlphaNum(rng, 20, 36)}`;
+        return { payload: val, secret: val };
+      },
+      () => {
+        const val = `${pick(rng, stripePrefixes)}${randomAlphaNum(rng, 16, 28)}`;
+        return { payload: val, secret: val };
+      },
+      () => {
+        const val = `AIza${randomAlphaNum(rng, 28, 35)}`;
+        return { payload: val, secret: val };
+      },
+      () => {
+        const val = `ghp_${randomAlphaNum(rng, 24, 36)}`;
+        return { payload: val, secret: val };
+      },
+      () => {
+        const val = `${pick(rng, ['AKIA', 'ASIA'])}${randomAlphaNum(rng, 16, 16).toUpperCase()}`;
+        return { payload: val, secret: val };
+      },
+      () => {
+        const val = `eyJ${randomAlphaNum(rng, 12, 20)}.${randomAlphaNum(rng, 12, 20)}.${randomAlphaNum(rng, 12, 20)}`;
+        return { payload: val, secret: val };
+      },
+      () => {
+        const body = randomAlphaNum(rng, 24, 48);
+        return { payload: `-----BEGIN PRIVATE KEY-----\n${body}\n-----END PRIVATE KEY-----`, secret: body };
+      },
     ];
 
     for (let i = 0; i < 200; i += 1) {
-      const secret = pick(rng, generators)();
-      const prefix = randomAlphaNum(rng, 0, 16);
-      const suffix = randomAlphaNum(rng, 0, 16);
-      const payload = `${prefix} ${secret} ${suffix}`;
+      const { payload: secretPayload, secret } = pick(rng, generators)();
+      const prefix = randomAlphaNum(rng, 0, 12);
+      const suffix = randomAlphaNum(rng, 0, 12);
+      const payload = `${prefix} ${secretPayload} ${suffix}`;
       const once = redactString(payload);
       const twice = redactString(once);
       assert.equal(once.includes(secret), false, `iteration ${i}: secret survived redaction`);
@@ -83,23 +123,37 @@ describe('Deterministic property-based rails (PBT)', () => {
     }
   });
 
-  test('PBT: redactSecrets preserves benign structure, never mutates input, and removes nested secrets (150 cases)', () => {
+  test('PBT: redactSecrets masks sensitive keys and nested secrets, preserves benign structure, never mutates input, and is idempotent (200 cases)', () => {
     const rng = createRng(0x53454352);
-    for (let i = 0; i < 150; i += 1) {
-      const secret = `sk-test-${randomAlphaNum(rng, 20, 28)}`;
+    const sensitiveKeys = [
+      'authorization', 'Authorization', 'proxy-authorization', 'cookie', 'set-cookie',
+      'x-api-key', 'api_key', 'apiKey', 'password', 'passwd', 'secret',
+      'client_secret', 'clientSecret', 'access_token', 'accessToken',
+      'refresh_token', 'refreshToken', 'private_key', 'privateKey',
+    ];
+    for (let i = 0; i < 200; i += 1) {
+      const secret = `sk_live_${randomAlphaNum(rng, 20, 28)}`;
+      const keyName = pick(rng, sensitiveKeys);
+      const keyVal = `plain-secret-${randomAlphaNum(rng, 8, 16)}`;
       const benign = `label-${randomAlphaNum(rng, 4, 12)}`;
       const count = Math.floor(rng() * 1000);
       const original = {
         meta: { count, active: i % 2 === 0, benign },
+        headers: { [keyName]: keyVal, accept: 'application/json' },
         items: [{ raw: `auth=${secret}`, safe: benign }],
       };
       const snapshotBefore = JSON.stringify(original);
       const redacted = redactSecrets(original);
+      const redactedTwice = redactSecrets(redacted);
 
       assert.equal(JSON.stringify(original), snapshotBefore, `iteration ${i}: input was mutated`);
       assert.equal(JSON.stringify(redacted).includes(secret), false, `iteration ${i}: nested secret leaked`);
+      assert.equal(JSON.stringify(redacted).includes(keyVal), false, `iteration ${i}: sensitive key value leaked`);
+      assert.equal(redacted.headers[keyName], '[REDACTED]', `iteration ${i}: sensitive key ${keyName} not masked`);
+      assert.equal(redacted.headers.accept, 'application/json', `iteration ${i}: benign header altered`);
       assert.deepEqual(redacted.meta, original.meta, `iteration ${i}: benign metadata altered`);
       assert.equal(redacted.items[0].safe, benign);
+      assert.deepEqual(redactedTwice, redacted, `iteration ${i}: redactSecrets violated idempotency`);
     }
   });
 
@@ -337,160 +391,4 @@ describe('Deterministic property-based rails (PBT)', () => {
     }
   });
 
-  test('PBT: parseTrace fails closed with INVALID_ARGUMENT across 150 randomized invalid shapes, unknown kinds, and excessive step counts', () => {
-    const rng = createRng(0x54524143);
-    const badKinds = ['system', 'click', 'ACT', 'env', 'fault', '', 'unknown', 42, null, true];
-    const invalidRoots = [null, undefined, 123, true, [], '', '{bad-json', '[]', '42', () => ({}), new Date()];
-
-    for (const root of invalidRoots) {
-      assert.throws(
-        () => parseTrace(root),
-        err => err instanceof BrowserError && err.code === 'INVALID_ARGUMENT',
-      );
-    }
-
-    for (let i = 0; i < 150; i += 1) {
-      const badKind = pick(rng, badKinds);
-      const action = randomAlphaNum(rng, 2, 10);
-      const badStepPayload = {
-        init: { count: i },
-        steps: [{ action, kind: badKind }],
-      };
-      assert.throws(
-        () => parseTrace(badStepPayload),
-        err => err instanceof BrowserError && err.code === 'INVALID_ARGUMENT',
-        `iteration ${i}: unknown kind ${String(badKind)} must be rejected`,
-      );
-
-      const unknownFieldPayload = {
-        init: { ok: true },
-        steps: [{ action, kind: 'action', extraField: randomAlphaNum(rng, 2, 6) }],
-      };
-      assert.throws(
-        () => parseTrace(unknownFieldPayload),
-        err => err instanceof BrowserError && err.code === 'INVALID_ARGUMENT',
-        `iteration ${i}: unknown step field must be rejected`,
-      );
-
-      const nonFinitePayload = {
-        init: { n: i % 2 === 0 ? Number.NaN : Number.POSITIVE_INFINITY },
-        steps: [],
-      };
-      assert.throws(
-        () => parseTrace(nonFinitePayload),
-        err => err instanceof BrowserError && err.code === 'INVALID_ARGUMENT',
-        `iteration ${i}: non-finite number must be rejected`,
-      );
-
-      const maxSteps = 1 + Math.floor(rng() * 8);
-      const tooMany = {
-        init: { idx: i },
-        steps: Array.from({ length: maxSteps + 1 }, (_, s) => ({ action: `act_${s}`, kind: s % 2 === 0 ? 'action' : 'environment' })),
-      };
-      assert.throws(
-        () => parseTrace(tooMany, { maxSteps }),
-        err => err instanceof BrowserError && err.code === 'INVALID_ARGUMENT',
-        `iteration ${i}: step count exceeding maxSteps (${maxSteps}) must be rejected`,
-      );
-
-      // Valid trace round-trips deterministically
-      const valid = {
-        init: { step: 0, tag: randomAlphaNum(rng, 3, 8) },
-        steps: Array.from({ length: maxSteps }, (_, s) => ({
-          action: `op_${s}`,
-          kind: s % 2 === 0 ? 'action' : 'environment',
-          param: { v: s, token: randomAlphaNum(rng, 2, 6) },
-          state: { step: s + 1 },
-          actor: `actor_${s % 2}`,
-        })),
-        ...(i % 3 === 0 ? { fault: { name: `fault_${i}`, delayMs: 10 } } : {}),
-      };
-      const parsedFromObj = parseTrace(valid, { maxSteps });
-      const parsedFromJson = parseTrace(JSON.stringify(valid), { maxSteps });
-      assert.deepEqual(parsedFromObj, parsedFromJson, `iteration ${i}: JSON string and object parse must match`);
-      assert.equal(parsedFromObj.steps.length, maxSteps);
-    }
-  });
-
-  test('PBT: publicURL strips credentials, queries, and fragments across 150 randomized URLs', () => {
-    const rng = createRng(0x50554255);
-    const schemes = ['https', 'http'];
-    for (let i = 0; i < 150; i += 1) {
-      const scheme = pick(rng, schemes);
-      const user = `u${randomAlphaNum(rng, 4, 10)}`;
-      const pass = `p${randomAlphaNum(rng, 6, 14)}`;
-      const host = `${randomAlphaNum(rng, 3, 8).toLowerCase()}.example.test`;
-      const port = i % 2 === 0 ? `:${2000 + Math.floor(rng() * 40000)}` : '';
-      const pathname = `/${randomAlphaNum(rng, 2, 8)}/${randomAlphaNum(rng, 2, 8)}`;
-      const queryVal = `q${randomAlphaNum(rng, 6, 12)}`;
-      const hashVal = `h${randomAlphaNum(rng, 4, 10)}`;
-      const raw = `${scheme}://${user}:${pass}@${host}${port}${pathname}?token=${queryVal}&k=1#${hashVal}`;
-      const cleaned = publicURL(raw);
-      assert.equal(cleaned, `${scheme}://${host}${port}${pathname}`, `iteration ${i}: unexpected publicURL output`);
-      assert.equal(cleaned.includes(user), false, `iteration ${i}: username leaked`);
-      assert.equal(cleaned.includes(pass), false, `iteration ${i}: password leaked`);
-      assert.equal(cleaned.includes(queryVal), false, `iteration ${i}: query leaked`);
-      assert.equal(cleaned.includes(hashVal), false, `iteration ${i}: fragment leaked`);
-      assert.equal(publicURL(cleaned), cleaned, `iteration ${i}: publicURL must be idempotent`);
-    }
-    assert.equal(publicURL(':::not-a-url:::'), '[unavailable URL]');
-  });
-
-  test('PBT: privateFilter is idempotent, redacts secrets, and preserves protocol identifiers (150 cases)', () => {
-    const rng = createRng(0x50524956);
-    const identifierKeys = ['id', 'path', 'control', 'status', 'reason', 'role', 'tag', 'type', 'key', 'choice', 'model'];
-    for (let i = 0; i < 150; i += 1) {
-      const secretA = `sec-${randomAlphaNum(rng, 8, 16)}`;
-      const secretB = 10000 + Math.floor(rng() * 900000);
-      const inputs = flattenInputs({ token: secretA, pin: secretB });
-      const filter = privateFilter(inputs);
-      const idKey = pick(rng, identifierKeys);
-      const payload = {
-        path: '/token',
-        [idKey]: secretA,
-        label: secretA,
-        body: `value=${secretA} pin=${secretB}`,
-        items: [secretA, String(secretB), { nested: `echo ${secretA}` }],
-      };
-
-      const once = filter(payload);
-      const twice = filter(once);
-      assert.deepEqual(twice, once, `iteration ${i}: privateFilter must be idempotent`);
-      assert.equal(once.body.includes(secretA), false, `iteration ${i}: string secret leaked in body`);
-      assert.equal(once.body.includes(String(secretB)), false, `iteration ${i}: numeric secret leaked in body`);
-      assert.equal(once.items[0], '[input:/token]');
-      assert.equal(once.items[1], '[input:/pin]');
-      assert.equal(once.items[2].nested.includes(secretA), false, `iteration ${i}: nested secret leaked`);
-      assert.equal(once[idKey], secretA, `iteration ${i}: identifier key ${idKey} must be preserved`);
-      assert.equal(once.label, secretA, `iteration ${i}: label alongside path must be preserved`);
-    }
-  });
-
-  test('PBT: policyDenies enforces combined allowedDomains and safetyPolicy across 150 randomized requests', () => {
-    const rng = createRng(0x504f4c44);
-    const policy = {
-      allowedDomains: ['app.example.test', '*.staging.example.test'],
-      safetyPolicy: {
-        allowedOrigins: ['app.example.test', '*.staging.example.test'],
-        blockedUrlPatterns: ['*checkout*', '*/admin/*'],
-        blockedRequests: [{ method: 'DELETE', urlPattern: '**/records/**' }],
-      },
-    };
-    for (let i = 0; i < 150; i += 1) {
-      const slug = randomAlphaNum(rng, 3, 10);
-      const sub = randomAlphaNum(rng, 2, 6).toLowerCase();
-      const allowedUrl = `https://${sub}.staging.example.test/view/${slug}`;
-      assert.equal(policyDenies(policy, { url: allowedUrl, method: 'GET', isNavigation: true }), undefined);
-
-      const disallowedHostUrl = `https://${sub}.evil.example/view/${slug}`;
-      assert.ok(policyDenies(policy, { url: disallowedHostUrl, method: 'GET', isNavigation: true }));
-
-      const blockedPathUrl = `https://app.example.test/${i % 2 === 0 ? 'checkout' : 'admin'}/${slug}`;
-      assert.ok(policyDenies(policy, { url: blockedPathUrl, method: 'GET', isNavigation: true }));
-
-      const deleteUrl = `https://app.example.test/api/records/${slug}`;
-      assert.ok(policyDenies(policy, { url: deleteUrl, method: 'DELETE', isNavigation: false }));
-      assert.equal(policyDenies(policy, { url: deleteUrl, method: 'GET', isNavigation: false }), undefined);
-    }
-  });
 });

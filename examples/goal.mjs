@@ -2,6 +2,7 @@
 import assert from 'node:assert/strict';
 import {createServer} from 'node:http';
 import {JevBrowser} from '@tontoko/jev-browser';
+/** @type {Array<Record<string, unknown>>} */
 const records=[];
 const site=createServer(async(req,res)=>{
   if(req.url==='/save'&&req.method==='POST'){
@@ -24,11 +25,13 @@ const site=createServer(async(req,res)=>{
       };
     };</script>`);
 });
-await new Promise(resolve=>site.listen(0,'127.0.0.1',resolve));
+await new Promise(resolve=>site.listen(0,'127.0.0.1',()=>resolve(undefined)));
+const address=site.address();
+if(!address||typeof address==='string')throw new Error('Expected TCP server address.');
 let browser;
 try{
   browser=await JevBrowser.launch();
-  await browser.goto(`http://127.0.0.1:${site.address().port}`);
+  await browser.goto(`http://127.0.0.1:${address.port}`);
   const values={name:'Example Contact',email:'example-contact@example.invalid'};
   const result=await browser.run('Open the new contact form, enter all supplied details, Save once, and verify the new contact.',{values});
   assert.equal(result.status,'complete');

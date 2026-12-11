@@ -2,6 +2,8 @@ import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import type { DecisionCacheStore } from './cache-key.js';
 import type { DecisionResult } from './decision.js';
+import { redactSecrets } from './redact.js';
+import { hardenFilePermissionsSync } from './secure-fs.js';
 import type { TrajectoryRecord, TrajectoryStore } from './trajectory.js';
 
 interface SqliteStatement {
@@ -27,7 +29,10 @@ async function openWalDatabase(filePath: string): Promise<SqliteDatabase> {
   if (filePath !== ':memory:') mkdirSync(dirname(filePath), { recursive: true });
   const sqlite = await import('node:sqlite') as unknown as NodeSqliteModule;
   const db = new sqlite.DatabaseSync(filePath);
-  if (filePath !== ':memory:') db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;');
+  if (filePath !== ':memory:') {
+    db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;');
+    hardenFilePermissionsSync(filePath);
+  }
   db.exec('PRAGMA busy_timeout = 5000;');
   return db;
 }
@@ -62,7 +67,8 @@ export class SqliteDecisionCache implements DecisionCacheStore {
 
   async set(key: string, result: DecisionResult): Promise<void> {
     const db = await this.db();
-    db.prepare('INSERT OR REPLACE INTO decision_cache (cache_key, payload, updated_at) VALUES (?, ?, ?)').run(key, JSON.stringify(result), Date.now());
+    db.prepare('INSERT OR REPLACE INTO decision_cache (cache_key, payload, updated_at) VALUES (?, ?, ?)').run(key, JSON.stringify(redactSecrets(result)), Date.now());
+    hardenFilePermissionsSync(this.filePath);
   }
 
   async count(): Promise<number> {
@@ -117,7 +123,8 @@ export class SqliteTrajectoryStore implements TrajectoryStore {
 
   async set(key: string, record: TrajectoryRecord): Promise<void> {
     const db = await this.db();
-    db.prepare('INSERT OR REPLACE INTO trajectories (traj_key, payload, updated_at) VALUES (?, ?, ?)').run(key, JSON.stringify(record), Date.now());
+    db.prepare('INSERT OR REPLACE INTO trajectories (traj_key, payload, updated_at) VALUES (?, ?, ?)').run(key, JSON.stringify(redactSecrets(record)), Date.now());
+    hardenFilePermissionsSync(this.filePath);
   }
 
   async list(): Promise<TrajectoryRecord[]> {

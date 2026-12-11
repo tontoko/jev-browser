@@ -30,6 +30,20 @@ export class BrowserError extends Error {
   }
 }
 
+/** Strip credentials, query, and fragment from a URL string. */
+export function sanitizePublicUrl(value: string, fallback = '[unavailable URL]'): string {
+  try {
+    const url = new URL(value);
+    url.username = '';
+    url.password = '';
+    url.search = '';
+    url.hash = '';
+    return url.href;
+  } catch {
+    return fallback;
+  }
+}
+
 const urls = /\b[a-z][a-z0-9+.-]*:\/\/[^\s"'<>]+/gi;
 const evaluation = /^\w+\.(?:evaluate|evaluateHandle|\$eval|\$\$eval|waitForFunction):/;
 /** First line of a local failure, without URL credentials, query or fragment. Page-thrown evaluation messages are withheld. */
@@ -37,7 +51,7 @@ export function diagnostic(error: unknown): string | undefined {
   if (!(error instanceof Error) || !error.message) return;
   let line = error.message.split('\n', 1)[0]!.trim();
   if (evaluation.test(line) && !/Execution context was destroyed|Target page, context or browser has been closed|Target closed|Timeout \d+ms exceeded|operation was aborted/.test(line)) line = line.slice(0, line.indexOf(':') + 1) + ' page evaluation failed';
-  line = line.replace(urls, value => { try { const url = new URL(value); url.username = ''; url.password = ''; url.search = ''; url.hash = ''; return url.href; } catch { return '[URL]'; } });
+  line = line.replace(urls, value => sanitizePublicUrl(value, '[URL]'));
   return line.length > 200 ? `${line.slice(0, 199)}…` : line;
 }
 const detail = (error: unknown): string => { const line = diagnostic(error); return line ? ` Cause: ${line}` : ''; };
