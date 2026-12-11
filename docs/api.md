@@ -30,13 +30,27 @@ Cloudflare Workers / Agents: `import { launchBrowserRun, attachBrowserRunPage } 
 | --- | --- |
 | `goto(url, options?)` | `{url}`; HTTP(S) navigation through the native dispatch |
 | `snapshot(options?)` | URL/title, elements, source texts, records, scroll and truncation metadata; no Jev call |
+| `snapshotDiff(options?)` | `SnapshotDiff`; added, removed and changed elements/texts since the previous snapshot; no Jev call |
+| `findElements(query?, options?)` | `FindElementsResult`; live snapshot refs filtered by role, text, tag, fieldName, inputType or disabled; no Jev call |
+| `takeScreenshot(request?, options?)` | Viewport/full-page/element PNG or JPEG capture with optional Set-of-Marks (`annotate`), JPEG `quality`, and conditional `ifChanged` |
+| `readPage(options?)` | `ReadPageResult`; clean main article/page text and headings without nav/footer/script noise |
+| `diagnose(options?)` | `DiagnoseResult`; single-call DOM, form, iframe, dialog, modal, heading, console-error and failed-request summary |
+| `webmcp(request, options?)` | `{supported, untrusted: true, tools?, result?}`; list or call page-registered `navigator.modelContext` tools (untrusted input) |
+| `gpuInfo(options?)` | `GpuInfoResult`; WebGPU/WebGL2 capabilities, adapter limits, software vs hardware renderer and storage quota |
+| `canvasInspect(options?)` | `CanvasInspectResult`; Three.js/WebGL/WebGPU blank-frame detection, rAF FPS/motion, shader errors, 0.5x bottleneck check and orbit sweep |
+| `designAudit(options?)` | `DesignAuditResult`; deterministic layout and accessibility audit across viewports, color schemes and presets (`mobile-one-hand`) |
+| `previewCss(request, options?)` | `{status, id, activeCount}`; apply or clear temporary live CSS patches without rebuilding or reloading |
+| `perfAudit(options?)` | `PerfAuditResult`; Core Web Vitals, rAF FPS/jank, Server-Timing, asset breakdown, optional 4x CPU throttling, budgets and baseline diff |
+| `getBlockedPolicyEvents()` | `BlockedPolicyEvent[]`; copy of navigation/redirect/request events blocked by `allowedDomains` or `safetyPolicy` |
 | `observe(instruction, {values?, ...options}?)` | One `ActionPlan` or `null`; no mutation |
 | `act(instructionOrPlan, options?)` | `executed` or pending `dialog`, plan and URL |
 | `extract(instruction, zodSchema, options?)` | `{data, evidence, snapshotId, decision?, decisions?}` |
 | `locateSemantic(description, options?)` | `SemanticTarget`; grounded current ref + evidence + confidence, no generated selector |
+| `locateSemanticBatch(descriptions, options?)` | `SemanticTarget[]`; locate independent targets in one retained observation and decision frontier |
 | `compareSemantic(request, options?)` | `SemanticComparisonResult`; deterministic short-circuit or confidence-aware semantic comparison |
 | `compareSemanticBatch(requests, options?)` | `SemanticComparisonResult[]`; independent source/comparison questions share decision frontiers |
 | `assertSemantic(request, options?)` | same result on pass; throws distinct failed/inconclusive semantic assertion errors |
+| `assertSemanticBatch(requests, options?)` | `SemanticComparisonResult[]`; live re-read batch semantic assertion; throws on failed/changed/inconclusive evidence |
 | `run(instruction, {values?, expect?, until?, ...options}?)` | `{status, reason, steps, inputs, effects, usage, verification?, checkpoints?, continuation?}`; verified multi-stage goal |
 | `resume(continuationId, {values?, timeoutMs?, signal?}?)` | Same-session continuation; unknown saves reconcile read-only before authorized later work |
 | `agent(defaults?).execute(instructionOrOptions)` | Same run result, same core loop |
@@ -44,6 +58,7 @@ Cloudflare Workers / Agents: `import { launchBrowserRun, attachBrowserRunPage } 
 | `screenshot(options?)` | Viewport PNG Buffer |
 | `screen(request, options?)` | Viewport images, physical inputs, observation IDs and actual timestamps; no DOM/URL metadata. See [screen review](screen-review.md). |
 | `screenDecide({questions, state?, capture?}, options?)` | `{decision, evidence}`; opt-in, needs `vision`. One `look` capture, one image description, one decision from that text. Sends no input; `evidence.observationId` is the current screen observation. See [image understanding](image-understanding.md). |
+| `screenJudge(request, options?)` | `ScreenJudgeResult`; opt-in, needs `judge`. Evaluates multiple screen-review items in one image-capable decision request. See [screen judging](screen-judge.md). |
 | `close()` | Disposes references/listeners, closes owned resources; waits at most about one second for an in-flight operation |
 
 `observe` plans are local and single-use. `act(plan)` and `act({id: plan.id})` use the internally retained action, not fields supplied by the caller. A new AI observation, snapshot or navigation can invalidate a plan. Native snapshot refs may survive several operations as long as the original node and its meaning still match; a new snapshot replaces the reference set. Right before the effect (after `allowAction`/`allowCommand`), a plan or ref is re-checked against the Page, document, frame and `scope` it was observed in; a target that moved outside them fails with `STALE_TARGET`. Use a fresh snapshot after `STALE_TARGET`.
@@ -96,10 +111,12 @@ All accept `{command: name, ...args}` in `native()`, `--args JSON` in CLI, and `
 | Synchronization | `wait_for`, `assert` |
 | Browser structure | `tabs`, `frames`, `resize`, `handle_dialog` |
 | Files | `file_upload`, `downloads`, `take_screenshot`, `pdf` |
-| Inspection | `console_messages`, `network_requests`, `evaluate` |
+| Inspection | `snapshot`, `snapshot_diff`, `find_elements`, `diagnose`, `read`, `console_messages`, `network_requests`, `evaluate` |
+| Browser Lab | `gpu_info`, `canvas_inspect`, `design_audit`, `preview_css`, `perf_audit` |
+| Batch & WebMCP | `batch_execute`, `webmcp` |
 | State/test setup | `storage`, `cookies`, `storage_state`, `trace`, `route`, `init_script` |
 
-In the CLI and MCP server, `cookies`, `storage` and `storage_state` need `--caps storage`, `route` needs `network`, `trace` needs `trace`, and `evaluate` and `init_script` need `evaluate`; otherwise the MCP tool is not listed and the CLI returns `CAPABILITY_DISABLED`. `createMcpServer(core, { capabilities })` applies the same filter; without `capabilities` it registers every tool. SDK `native()` is not gated.
+In the CLI and MCP server, `cookies`, `storage` and `storage_state` need `--caps storage`, `route` needs `network`, `trace` needs `trace`, `evaluate` and `init_script` need `evaluate`, and `webmcp` needs `--caps webmcp`; otherwise the MCP tool is not listed and the CLI returns `CAPABILITY_DISABLED`. `createMcpServer(core, { capabilities })` applies the same filter; without `capabilities` it registers every tool. SDK `native()` is not gated.
 
 Examples:
 
@@ -144,6 +161,18 @@ Some errors add sanitized machine-readable `details`, which CLI/MCP errors inclu
 A native/AI command returning `executed` means the operation ran, not that the business workflow succeeded. Goal execution can also establish UI readback by comparing a fresh result record with actual supplied values. Inspect the verification source and unobserved fields; this does not prove database durability. Never treat confidence or the absence of an exception as a passed E2E assertion.
 
 Downloads are reported after the browser emits a download event. A click returning does not imply a download has started. In SDK workflows, register `page.waitForEvent('download')` before clicking; native clients can inspect the current download list in a later command. Whether a resource is rendered or downloaded depends on browser behavior and the response MIME/Content-Disposition headers.
+
+## Public helper exports
+
+In addition to `JevBrowser` and `BrowserError`, `@tontoko/jev-browser` exports composable helpers for decision engines, caching, trajectory replay, reporting, codegen, and Browser Lab diagnostics:
+
+| Category | Exports |
+| --- | --- |
+| Decision engines | `JevDecisionEngine`, `OpenAIDecisionEngine`, `createDecisionEngine`, `TieredDecisionEngine`, `CachedDecisionEngine` |
+| Trajectory & cache stores | `SqliteTrajectoryStore`, `SqliteDecisionCache`, `JsonFileTrajectoryStore`, `JsonFileDecisionCache`, `MemoryTrajectoryStore`, `MemoryDecisionCache`, `isSqlitePath`, `normalizeURLForCache`, `normalizeTextForCache`, `normalizeValueForCache`, `normalizedCacheKey`, `trajectoryKeyFor`, `actTrajectoryKeyFor`, `extractTrajectory`, `matchSemanticElement`, `pageFingerprint` |
+| Reports, codegen & formatting | `writeRunReport`, `renderRunReportHtml`, `exportPlaywrightCode`, `diffSnapshots`, `formatCompactSnapshot`, `formatCompactDiff`, `formatCompactFindResults`, `redactSecrets`, `redactString` |
+| Browser Lab & screen helpers | `gpuLaunchArgs`, `GPU_INSPECT_INIT_SCRIPT`, `inspectGpuInfo`, `inspectCanvas`, `runDesignAudit`, `applyPreviewCss`, `runPerfAudit`, `SystemOneScreenJudge`, `judgeFromScreen`, `ChatCompletionsImageUnderstanding`, `decideFromScreen`, `screenSchema` |
+| Safety & multi-actor replay | `matchesAllowedDomain`, `loadSafetyPolicyFile`, `checkStorageStateFreshness`, `globToRegExp`, `evaluateSafetyPolicy`, `ActorSessionPool`, `DEFAULT_ACTOR_ID` |
 
 ## Goal continuation
 

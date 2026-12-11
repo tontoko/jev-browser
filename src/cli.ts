@@ -13,7 +13,7 @@ import { startMcpStdio } from './stdio.js';
 import { openSession, sendSession, listSessions, hasSession } from './sessions.js';
 import { parseCLI, commandFromCLI, positive, readJSON } from './cli-options.js';
 import { installBrowser } from './install.js';
-import { requireCapability } from './capabilities.js';
+import { capabilityNames, requireCapability } from './capabilities.js';
 import { version } from './version.js';
 import { exportPlaywrightCode } from './codegen.js';
 import { redactSecrets, redactString } from './redact.js';
@@ -34,6 +34,9 @@ const help = `jev-browser — grounded Jev decisions and native Playwright, one 
   jev-browser session                   JSONL stdin commands, one browser
   jev-browser mcp                       Official MCP stdio server
   jev-browser install [BROWSER]         Install the browser build the resolved playwright-core needs
+  jev-browser skills get                Print the bundled SKILL.md agent guide
+  jev-browser export-playwright FILE [KEY]
+                                        Export a recorded trajectory (.sqlite/.json) to Playwright test code
 
 All native commands accept --args JSON. 'call COMMAND --args JSON' is equivalent.
 Aliases: open, fill, press, select, uncheck, back, forward, upload, screenshot-file.
@@ -57,9 +60,10 @@ Options:
   --storage-state FILE  --storage-state-ttl-ms N  --safety-policy-file FILE  --output-dir DIR
   --file-root DIR            Upload read root (repeatable); uploads are refused without one.
                              --file-root . allows the working directory
-  --caps LIST                Enable opt-in tools, comma-separated: storage (cookies, storage,
-                             storage_state), network (route), trace, evaluate (evaluate,
-                             init_script). Fixed when a session opens
+  --caps LIST                Enable opt-in tools, comma-separated (${capabilityNames.join(', ')}):
+                             storage (cookies, storage, storage_state), network (route),
+                             trace, evaluate (evaluate, init_script), webmcp (webmcp).
+                             Fixed when a session opens
   --viewport WxH  --reduced-motion  --color-scheme light|dark|no-preference  --locale TAG
   --options-file FILE        JSON launch/context options; explicit flags win
   --allow-evaluate           Same as --caps evaluate: trusted page JS, never Node code
