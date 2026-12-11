@@ -25,7 +25,7 @@ async function makeCore(t,reverse=false,abortAfterSource){
         answers[id]={choice,confidence:0.96};
       }else if(id.startsWith('compare_')){
         const index=Number(id.slice('compare_'.length));
-        assert.match(question.instructions,new RegExp(`Actual ${index}`));
+        assert.equal(request.state.page.comparisons[id].text,`Actual ${index}`);
         assert.match(question.instructions,new RegExp(`Expected ${index}`));
         for(let other=0;other<10;other++)if(other!==index)assert.doesNotMatch(question.instructions,new RegExp(`Expected ${other}(?!\\d)`));
         answers[id]={choice:'equivalent',confidence:0.94};

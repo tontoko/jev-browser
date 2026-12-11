@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { wireDecisionRequest, type DecisionEngine, type DecisionRequest, type DecisionResult } from './decision.js';
+import { redactString } from './redact.js';
 
 export interface CacheNormalizer {
   pattern: RegExp;
@@ -21,6 +22,7 @@ export interface CacheNormalizeOptions {
 
 const VOLATILE_QUERY_PARAMS = new Set([
   'csrf', 'csrf_token', '_csrf', 'xsrf', 'nonce', 'token', 'state', 't', 'ts', '_', 'timestamp', 'cb', 'cachebust', 'v',
+  'api_key', 'apikey', 'access_token', 'auth_token', 'client_secret', 'password', 'passwd', 'secret', 'session_id', 'sig', 'signature', 'x-api-key',
 ]);
 
 const JWT_RE = /\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g;
@@ -38,6 +40,8 @@ export function normalizeURLForCache(rawURL: string, options: CacheNormalizeOpti
   const { normalizePorts = true, normalizeUUIDs = true, normalizeTokens = true, normalizeDates = true, extraNormalizers } = options;
   try {
     const parsed = new URL(rawURL);
+    parsed.username = '';
+    parsed.password = '';
     const isLocal = parsed.hostname === 'localhost' || parsed.hostname === '[::1]' || /^127\.\d+\.\d+\.\d+$/.test(parsed.hostname);
     const hostPart = isLocal && normalizePorts && parsed.port ? `${parsed.hostname}:<port>` : parsed.host;
     let pathname = parsed.pathname;
@@ -47,13 +51,13 @@ export function normalizeURLForCache(rawURL: string, options: CacheNormalizeOpti
     const keptParams: string[] = [];
     for (const [key, val] of [...parsed.searchParams.entries()].sort(([a], [b]) => a.localeCompare(b))) {
       if (VOLATILE_QUERY_PARAMS.has(key.toLowerCase())) continue;
-      keptParams.push(`${key}=${normalizeTextForCache(val, options)}`);
+      keptParams.push(`${key}=${redactString(normalizeTextForCache(val, options))}`);
     }
-    let out = `${parsed.protocol}//${hostPart}${pathname}${keptParams.length ? `?${keptParams.join('&')}` : ''}`;
+    let out = `${parsed.protocol}//${hostPart}${redactString(pathname)}${keptParams.length ? `?${keptParams.join('&')}` : ''}`;
     if (extraNormalizers) for (const { pattern, replacement } of extraNormalizers) out = out.replace(pattern, replacement);
     return out;
   } catch {
-    return normalizeTextForCache(rawURL, options);
+    return redactString(normalizeTextForCache(rawURL, options));
   }
 }
 

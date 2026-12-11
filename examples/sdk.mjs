@@ -6,7 +6,10 @@ const browser = await JevBrowser.launch();
 try {
   await browser.page.setContent(`<label>Email<input type="email"></label><button>Save</button><h1>Unsaved</h1>`);
   await browser.page.getByRole('button').evaluate(button => {
-    button.addEventListener('click', () => { document.querySelector('h1').textContent = 'Saved'; });
+    button.addEventListener('click', () => {
+      const heading = document.querySelector('h1');
+      if (heading) heading.textContent = 'Saved';
+    });
   });
   await browser.act('Fill the Email field with email', { values: { email: 'synthetic@example.invalid' } });
   await browser.act('Click Save');

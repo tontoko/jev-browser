@@ -4,7 +4,7 @@ import { GPU_INSPECT_INIT_SCRIPT } from '../gpu-lab.js';
 import { publicURL } from '../observation.js';
 import { RedirectGuard, hasRedirectPolicy, policyDenies, type RedirectPolicy } from '../redirect-guard.js';
 import type { BlockedPolicyEvent } from '../safety-policy-core.js';
-import type { BrowserLaunchOptions, BrowserOptions } from '../types.js';
+import type { BrowserOptions } from '../types.js';
 
 export interface InstalledNetworkPolicies {
   redirectGuard?: RedirectGuard;
@@ -36,6 +36,7 @@ export function installContextNetworkPolicies(
   context: BrowserContext,
   options: Omit<BrowserOptions, 'page'>,
   recordBlocked: (event: BlockedPolicyEvent) => void,
+  browserEngine?: string,
 ): { ready: Promise<InstalledNetworkPolicies>; cleanup: () => Promise<void> } {
   const existing = managedContextPolicies.get(context);
   if (existing) {
@@ -44,7 +45,7 @@ export function installContextNetworkPolicies(
       cleanup: async () => undefined,
     };
   }
-  const ready = installPoliciesForContext(context, options, recordBlocked);
+  const ready = installPoliciesForContext(context, options, recordBlocked, browserEngine);
   void ready.catch(() => undefined);
   const entry: ManagedContextPolicyEntry = { ready };
   managedContextPolicies.set(context, entry);
@@ -64,14 +65,16 @@ export async function installNetworkPolicies(
   page: Page,
   options: BrowserOptions,
   recordBlocked: (event: BlockedPolicyEvent) => void,
+  browserEngine?: string,
 ): Promise<InstalledNetworkPolicies> {
-  return installPoliciesForContext(page.context(), options, recordBlocked);
+  return installPoliciesForContext(page.context(), options, recordBlocked, browserEngine);
 }
 
 async function installPoliciesForContext(
   context: BrowserContext,
   options: Omit<BrowserOptions, 'page'>,
   recordBlocked: (event: BlockedPolicyEvent) => void,
+  browserEngine?: string,
 ): Promise<InstalledNetworkPolicies> {
   const blocked = new Set<string>(options.blockResources ?? []);
   const policy: RedirectPolicy = {
@@ -82,11 +85,11 @@ async function installPoliciesForContext(
     await context.addInitScript({ content: GPU_INSPECT_INIT_SCRIPT }).catch(() => undefined);
   }
   if (!blocked.size && !hasRedirectPolicy(policy)) return {};
-  let engine = (options as Partial<BrowserLaunchOptions>).browser ?? 'this browser';
+  let engine = browserEngine ?? 'this browser';
   try {
     engine = context.browser()?.browserType().name() ?? engine;
   } catch {
-    engine = (options as Partial<BrowserLaunchOptions>).browser ?? 'this browser';
+    engine = browserEngine ?? 'this browser';
   }
   const redirectGuard = await RedirectGuard.install(
     context,

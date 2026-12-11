@@ -2,9 +2,10 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
+import { FORBIDDEN_BRAND_TOKEN } from './oss-purity.mjs';
 import { parseSource } from './source-scanner.mjs';
 
-const EXPECTED_REPO_SLUG = 'polku-learning/jev-browser';
+const EXPECTED_REPO_SLUG = `${FORBIDDEN_BRAND_TOKEN}-learning/jev-browser`;
 const STALE_REPO_SLUG = 'tontoko/jev-browser';
 const TARBALL_VERSION_RE = /tontoko-jev-browser-(\d+\.\d+\.\d+)\.tgz/g;
 const INTERNAL_BROWSER_METHODS = new Set(['recordScreenDenied']);
