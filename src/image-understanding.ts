@@ -68,7 +68,7 @@ Do not claim a save, payment or external effect occurred merely because the imag
 
 /** One explicit OpenAI-compatible Chat Completions request per observation. No automatic routing, retries, redirects or uploads by URL. */
 export class ChatCompletionsImageUnderstanding implements ImageUnderstanding {
-  private readonly endpoint: string;
+  readonly #endpoint: string;
   private readonly model: string;
   // #private: inspecting, logging or serializing the adapter cannot reveal the key.
   readonly #apiKey?: string;
@@ -87,7 +87,7 @@ export class ChatCompletionsImageUnderstanding implements ImageUnderstanding {
     if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 2_147_483_647)
       throw new BrowserError('CONFIG', 'Image timeoutMs must be a positive integer no larger than 2147483647.');
     base.pathname = `${base.pathname.replace(/\/$/, '')}/chat/completions`;
-    this.endpoint = base.href;
+    this.#endpoint = base.href;
     this.model = options.model.trim();
     this.#apiKey = setting(options.apiKey);
     this.timeoutMs = timeoutMs;
@@ -103,7 +103,7 @@ export class ChatCompletionsImageUnderstanding implements ImageUnderstanding {
       ...captured.frames.map(frame => ({ type: 'image_url', image_url: { url: `data:${frame.mimeType};base64,${frame.data}` } })),
     ];
     try {
-      const response = await this.fetcher(this.endpoint, {
+      const response = await this.fetcher(this.#endpoint, {
         method: 'POST', redirect: 'error', signal,
         headers: { 'Content-Type': 'application/json', ...(this.#apiKey ? { Authorization: `Bearer ${this.#apiKey}` } : {}) },
         body: JSON.stringify({ model: this.model, stream: false, messages: [

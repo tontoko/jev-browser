@@ -3,7 +3,14 @@ import type { Response as PwResponse } from 'playwright-core';
 import { BrowserError } from './errors.js';
 import { getNodeRuntime, unavailableFileAccess, type FileAccessLike } from './browser/runtime-adapters.js';
 import { publicURL } from './observation.js';
-import type { BrowserOptions, BrowserDialog } from './types.js';
+import type { BrowserDialog } from './types.js';
+
+export interface NativeBrowserConfig {
+  fileRoots?: string[];
+  outputDir?: string;
+  captureDialogs?: boolean;
+  allowEvaluate?: boolean;
+}
 
 type Target = Locator | ElementHandle<Element>;
 export interface NativeHost {
@@ -36,9 +43,17 @@ export class BrowserEvents {
   private operating = false;
   protected readonly onPage = (page: Page) => this.attach(page);
 
-  constructor(protected readonly host: NativeHost, protected readonly options: BrowserOptions) {
+  protected readonly config: NativeBrowserConfig;
+
+  constructor(protected readonly host: NativeHost, config: NativeBrowserConfig) {
+    this.config = {
+      ...(config.fileRoots !== undefined ? { fileRoots: [...config.fileRoots] } : {}),
+      ...(config.outputDir !== undefined ? { outputDir: config.outputDir } : {}),
+      ...(config.captureDialogs !== undefined ? { captureDialogs: config.captureDialogs } : {}),
+      ...(config.allowEvaluate !== undefined ? { allowEvaluate: config.allowEvaluate } : {}),
+    };
     this.context = host.page().context();
-    this.files = getNodeRuntime()?.createFileAccess(options.fileRoots, options.outputDir) ?? unavailableFileAccess();
+    this.files = getNodeRuntime()?.createFileAccess(this.config.fileRoots, this.config.outputDir) ?? unavailableFileAccess();
     for (const page of this.context.pages()) this.attach(page);
     this.context.on('page', this.onPage);
   }
@@ -82,7 +97,7 @@ export class BrowserEvents {
     tracked.holdDialogs(this.holdsDialogs());
     this.tracked.set(page, tracked);
   }
-  private holdsDialogs(): boolean { return this.options.captureDialogs === true || this.operating; }
+  private holdsDialogs(): boolean { return this.config.captureDialogs === true || this.operating; }
   /** Borrowed Pages keep Playwright's default dialog and file chooser handling outside Jev operations unless captureDialogs is set. */
   operate(active: boolean): void {
     this.operating = active;

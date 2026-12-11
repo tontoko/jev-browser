@@ -14,11 +14,11 @@ import {
   buildRepoImportGraph,
   findCycles,
   findLintSuppressions,
-  hasPrivateClassField,
   parseModuleImports,
   trackedFiles,
   transitiveClosure,
 } from './rails/source-scanner.mjs';
+import { checkSecretEncapsulation, runSecretEncapsulationSelfChecks } from './rails/secret-encapsulation.mjs';
 
 const REPO_ROOT = path.resolve(import.meta.dirname, '..');
 
@@ -122,16 +122,6 @@ function checkLayerBoundaries(importGraph, leafModules = PURE_LEAF_AND_LAB_MODUL
     closure.delete(mod);
     for (const dep of closure) {
       if (ORCHESTRATION_LAYERS.has(dep)) violations.push(`${mod} ->* ${dep}`);
-    }
-  }
-  return violations;
-}
-
-function checkSecretEncapsulation(entries) {
-  const violations = [];
-  for (const [file, source, fieldName] of entries) {
-    if (!hasPrivateClassField(file, source, fieldName)) {
-      violations.push(`${file} must keep credentials in JS #${fieldName} private class field`);
     }
   }
   return violations;
@@ -349,21 +339,9 @@ await check('trace-isolation', () => {
 });
 
 await check('secret-encapsulation', () => {
-  const realEntries = [
-    ['src/browser.ts', readFileSync(path.join(REPO_ROOT, 'src/browser.ts'), 'utf8'), 'apiKey'],
-    ['src/openai-decision.ts', readFileSync(path.join(REPO_ROOT, 'src/openai-decision.ts'), 'utf8'), 'apiKey'],
-    ['src/decision.ts', readFileSync(path.join(REPO_ROOT, 'src/decision.ts'), 'utf8'), 'clientConfig'],
-  ];
-  assert.deepEqual(checkSecretEncapsulation(realEntries), []);
-
-  const missingPrivate = checkSecretEncapsulation([
-    ['src/browser.ts', 'export class JevBrowser { /* #apiKey */ apiKey?: string; }', 'apiKey'],
-  ]);
-  assert.equal(
-    missingPrivate.length,
-    1,
-    'mutation check: secret-encapsulation must fail when #private class field is missing or only in a comment',
-  );
+  const filesWithSources = srcFiles.map(file => [file, readFileSync(path.join(REPO_ROOT, file), 'utf8')]);
+  assert.deepEqual(checkSecretEncapsulation(filesWithSources), []);
+  runSecretEncapsulationSelfChecks();
 });
 
 await check('optional-sdk-isolation', () => {

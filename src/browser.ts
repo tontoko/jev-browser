@@ -21,7 +21,7 @@ import type { ActionPlan, ActOptions, ActResult, BrowserLaunchOptions, BrowserOp
 import { chooseActionOp, executeActOp, executeCapturedOp, type ActionExecutionHost } from './browser/action-execution.js';
 import { releaseContinuationPages, resumeGoalOp, runGoalOp, storeContinuation, type GoalRunnerHost } from './browser/goal-runner.js';
 import { getManagedContextPolicy, hasNetworkOrGpuPolicy, installNetworkPolicies, validateNavigationURL } from './browser/launch-and-policy.js';
-import { getNodeRuntime, requireNodeRuntime } from './browser/runtime-adapters.js';
+import { getNodeRuntime, requireNodeRuntime, type LaunchCoreMeta } from './browser/runtime-adapters.js';
 import { buildDiagnoseResult, captureAnnotatedScreenshot, executeWebMcp, extractPageContent, filterSnapshotElements, runPerfAuditOp, type TakeScreenshotRequest } from './browser/page-inspection.js';
 import { ensureScreenController, runScreenOp, screenDecideOp, screenJudgeOp, type ScreenOpsHost } from './browser/screen-ops.js';
 import { compareSemanticBatchOp, locateSemanticBatchOp, type SemanticOpsHost } from './browser/semantic-ops.js';
@@ -29,6 +29,36 @@ import { SETTLE_GRACE_MS, buildView, classifyFailure, elementRef, isRefScope, ob
 
 const pageLeases = new WeakMap<Page, JevBrowser>();
 const externalPages = new WeakSet<Page>();
+const pendingLaunchMeta = new WeakMap<BrowserOptions, LaunchCoreMeta>();
+
+function sanitizeBrowserOptions(options: BrowserOptions): BrowserOptions {
+  const sanitized: BrowserOptions = { page: options.page };
+  if (options.provider !== undefined) sanitized.provider = options.provider;
+  if (options.model !== undefined) sanitized.model = options.model;
+  if (options.timeoutMs !== undefined) sanitized.timeoutMs = options.timeoutMs;
+  if (options.fetch !== undefined) sanitized.fetch = options.fetch;
+  if (options.fileRoots !== undefined) sanitized.fileRoots = [...options.fileRoots];
+  if (options.outputDir !== undefined) sanitized.outputDir = options.outputDir;
+  if (options.allowEvaluate !== undefined) sanitized.allowEvaluate = options.allowEvaluate;
+  if (options.captureDialogs !== undefined) sanitized.captureDialogs = options.captureDialogs;
+  if (options.screenOnly !== undefined) sanitized.screenOnly = options.screenOnly;
+  if (options.screenFollowPopups !== undefined) sanitized.screenFollowPopups = options.screenFollowPopups;
+  if (options.allowCommand !== undefined) sanitized.allowCommand = options.allowCommand;
+  if (options.decisionCacheFile !== undefined) sanitized.decisionCacheFile = options.decisionCacheFile;
+  if (options.trajectoryFile !== undefined) sanitized.trajectoryFile = options.trajectoryFile;
+  if (options.blockResources !== undefined) sanitized.blockResources = [...options.blockResources];
+  if (options.allowedDomains !== undefined) sanitized.allowedDomains = [...options.allowedDomains];
+  if (options.gpu !== undefined) sanitized.gpu = options.gpu;
+  if (options.gpuInspect !== undefined) sanitized.gpuInspect = options.gpuInspect;
+  if (options.storageStateTtlMs !== undefined) sanitized.storageStateTtlMs = options.storageStateTtlMs;
+  if (options.safetyPolicy !== undefined) sanitized.safetyPolicy = options.safetyPolicy;
+  if (options.allowUnverifiedRedirects !== undefined) sanitized.allowUnverifiedRedirects = options.allowUnverifiedRedirects;
+  if (options.maxElements !== undefined) sanitized.maxElements = options.maxElements;
+  if (options.maxTexts !== undefined) sanitized.maxTexts = options.maxTexts;
+  if (options.maxCandidates !== undefined) sanitized.maxCandidates = options.maxCandidates;
+  if (options.allowAction !== undefined) sanitized.allowAction = options.allowAction;
+  return sanitized;
+}
 
 export class JevBrowser {
   private currentPage: Page;
@@ -40,7 +70,11 @@ export class JevBrowser {
   private readonly nativeBrowser: NativeBrowser;
   private snapshotCapture?: Captured;
   private readonly options: BrowserOptions;
+  private readonly browserEngine?: string;
+  private readonly launchEvidence?: Record<string, unknown>;
   readonly #apiKey?: string;
+  readonly #headers?: Record<string, string>;
+  readonly #baseURL?: string;
   readonly #vision?: ImageUnderstanding;
   readonly #judge?: ScreenJudge & { defaultThreshold?: number };
   private readonly timeoutMs: number;
@@ -68,12 +102,17 @@ export class JevBrowser {
   constructor(options: BrowserOptions) {
     if (!externalPages.has(options.page)) getNodeRuntime()?.assertPlaywrightCore();
     this.currentPage = options.page;
-    const { apiKey, vision, judge, ...rest } = options;
-    this.options = rest;
-    this.#apiKey = apiKey;
-    if (vision !== undefined) this.#vision = imageUnderstanding(vision);
-    if (judge !== undefined) this.#judge = screenJudge(judge);
-    if (options.engine) this.engineInstance = wrapDecisionCache(options.engine, options, this.ownedStores);
+    const launchMeta = pendingLaunchMeta.get(options);
+    if (launchMeta) pendingLaunchMeta.delete(options);
+    this.browserEngine = launchMeta?.browserEngine;
+    this.launchEvidence = launchMeta?.launchEvidence;
+    this.options = sanitizeBrowserOptions(options);
+    this.#apiKey = options.apiKey;
+    if (options.headers !== undefined) this.#headers = { ...options.headers };
+    this.#baseURL = options.baseURL;
+    if (options.vision !== undefined) this.#vision = imageUnderstanding(options.vision);
+    if (options.judge !== undefined) this.#judge = screenJudge(options.judge);
+    if (options.engine) this.engineInstance = wrapDecisionCache(options.engine, this.options, this.ownedStores);
     if (options.screenFollowPopups && !options.screenOnly) {
       throw new BrowserError('CONFIG', 'screenFollowPopups requires screenOnly; without it, the tabs tool selects new tabs.');
     }
@@ -93,7 +132,12 @@ export class JevBrowser {
           return this.validURL(url);
         },
       },
-      this.options,
+      {
+        fileRoots: this.options.fileRoots,
+        outputDir: this.options.outputDir,
+        captureDialogs: this.options.captureDialogs,
+        allowEvaluate: this.options.allowEvaluate,
+      },
     );
     if (hasNetworkOrGpuPolicy(this.options)) {
       this.policyReady = this.setupNetworkPolicies();
@@ -108,7 +152,7 @@ export class JevBrowser {
       this.redirectGuard = installed.redirectGuard;
       return;
     }
-    const installed = await installNetworkPolicies(this.page, this.options, event => this.recordBlocked(event));
+    const installed = await installNetworkPolicies(this.page, this.options, event => this.recordBlocked(event), this.browserEngine);
     this.redirectGuard = installed.redirectGuard;
     this.policyRouteCleanup = installed.cleanup;
   }
@@ -139,7 +183,8 @@ export class JevBrowser {
   }
 
   static async launch(options: BrowserLaunchOptions = {}): Promise<JevBrowser> {
-    return requireNodeRuntime('JevBrowser.launch()').launchBrowser(options, async (coreOptions, cleanup) => {
+    return requireNodeRuntime('JevBrowser.launch()').launchBrowser(options, async (coreOptions, cleanup, meta) => {
+      if (meta) pendingLaunchMeta.set(coreOptions, meta);
       const core = new JevBrowser(coreOptions);
       core.ownedCleanup = cleanup;
       if (core.policyReady) await core.policyReady;
@@ -190,7 +235,7 @@ export class JevBrowser {
 
   private screenHost(): ScreenOpsHost {
     return {
-      page: () => this.page, options: this.options, screenOnly: this.screenOnly, startedAt: this.startedAt,
+      page: () => this.page, options: this.options, launchEvidence: this.launchEvidence, screenOnly: this.screenOnly, startedAt: this.startedAt,
       nativeBrowser: this.nativeBrowser, engine: () => this.engine(), selectPage: page => this.selectPage(page),
       invalidatePlan: () => this.invalidatePlan(), getController: () => this.screenController,
       setController: controller => { this.screenController = controller; },
@@ -220,7 +265,16 @@ export class JevBrowser {
 
   private engine(): DecisionEngine {
     if (!this.engineInstance) {
-      this.engineInstance = wrapDecisionCache(createDecisionEngine({ ...this.options, apiKey: this.#apiKey }), this.options, this.ownedStores);
+      this.engineInstance = wrapDecisionCache(
+        createDecisionEngine({
+          ...this.options,
+          ...(this.#apiKey !== undefined ? { apiKey: this.#apiKey } : {}),
+          ...(this.#headers !== undefined ? { headers: { ...this.#headers } } : {}),
+          ...(this.#baseURL !== undefined ? { baseURL: this.#baseURL } : {}),
+        }),
+        this.options,
+        this.ownedStores,
+      );
     }
     return this.engineInstance;
   }

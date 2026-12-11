@@ -23,6 +23,7 @@ import { remainingTime, viewKeys, type Operation } from './shared.js';
 export interface ScreenOpsHost {
   page: () => Page;
   options: BrowserOptions;
+  launchEvidence?: Record<string, unknown>;
   screenOnly: boolean;
   startedAt: string;
   nativeBrowser: NativeBrowser;
@@ -48,7 +49,7 @@ export function ensureScreenController(host: ScreenOpsHost): ScreenController {
           return true;
         }
       },
-      host.options,
+      host.launchEvidence,
       host.startedAt,
       host.screenOnly ? () => host.nativeBrowser.dismissDialogs() : undefined,
       host.options.screenFollowPopups ? page => host.selectPage(page) : undefined,
