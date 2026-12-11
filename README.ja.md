@@ -11,11 +11,22 @@ Playwright MCP／CLIのブラウザー操作と、Stagehand型の自然言語操
 Node.js 22.15以上。[GitHub Releases](https://github.com/polku-learning/jev-browser/releases)のtarballをプロジェクトへインストールします。
 
 ```sh
-npm install --save-dev ./tontoko-jev-browser-0.16.0.tgz
+npm install --save-dev ./tontoko-jev-browser-0.18.3.tgz
 npx jev-browser install chromium
 npx jev-browser open https://example.com --session work
 npx jev-browser snapshot --session work
 npx jev-browser close --session work
+```
+
+ソースからビルドする場合:
+
+```sh
+git clone https://github.com/polku-learning/jev-browser.git
+cd jev-browser
+npm ci
+npx playwright install chromium
+npm run build
+node dist/cli.js --help
 ```
 
 `playwright-core`（`>=1.62.0 <2`）と`zod`（`^4.2.0`）はpeer dependencyで、プロジェクト側のものを共有します。npm 7以降とpnpmは不足したpeerを自動で導入します。Yarn Berryでは`yarn add -D ./tontoko-jev-browser-<version>.tgz playwright-core zod`のように明示的に追加してください。1.62未満の`playwright-core`は`CONFIG`エラーになります。
@@ -23,6 +34,20 @@ npx jev-browser close --session work
 `open`で作成した名前付きセッションは、別々のCLI呼び出しでもブラウザー状態を維持します。全コマンドは`--args JSON`で呼び出せます。MCPでは同じ操作を`browser_click`、`browser_type`、`browser_assert`などのツールとして公開します。
 
 CLIとMCPサーバーでは、`--viewport 390x844`、`--reduced-motion`、`--color-scheme dark`、`--locale ja-JP`でPlaywrightのcontext設定を指定できます。device設定などは`--options-file FILE`のJSON（`launchOptions`、`contextOptions`、`cdpEndpoint`、`cdpHeaders`など`JevBrowser.launch()`の起動設定）で渡し、明示したフラグが優先されます。`cdpHeaders`はCDP/WebSocket接続時の追加HTTPヘッダ（例: Cloudflare Browser Runの`Authorization`）で、画面証跡では伏せ字になり、セションの起動オプションハッシュには入りません。MCPの並列ツール呼び出しは`BUSY`にせず、到着順に1つずつ実行します。cookie・storage、route、trace、ページ内評価のツールは`--caps storage,network,trace,evaluate`（必要なものだけ）で有効にし、無効なツールはMCPの一覧に出ません。アップロードは`--file-root DIR`で指定したディレクトリからだけ読み込みます（`--file-root .`で作業ディレクトリ）。
+
+tarball をインストールしたら、MCP クライアントを次のように設定します:
+
+```json
+{
+  "mcpServers": {
+    "jev-browser": {
+      "command": "node",
+      "args": ["/absolute/project/node_modules/@tontoko/jev-browser/dist/mcp-stdio.js"],
+      "env": { "JEV_API_KEY": "YOUR_KEY" }
+    }
+  }
+}
+```
 
 ## 既存のPlaywright Locatorをそのまま使う
 
@@ -106,9 +131,9 @@ CLIの`semantic_locate` / `semantic_compare` / `semantic_assert`と、MCPの`bro
 
 画像を理解するモデルで画面を操作する場合は、独立した`--screen-only`セッションを使えます。共有の`screen`コマンドがviewport画像、座標でのマウス操作、focusへの入力、通常のキー操作、スクロール、履歴移動を提供します。各操作は結果の原画像と時刻を返し、短い連続画像で動きも観察できます。この操作モード自体はJevモデルを呼びません。
 
-セッションのコマンド境界は`screen`と`close`だけに制限され、DOM・ARIA・selector・任意URLへの移動は公開しません。呼び出し元が初期URL・認証・viewportを準備し、モデルには画像と目的を渡します。画像の判断、UX基準、機能結果の検証は呼び出し元が担います。
+セッションのコマンド境界は`screen`と`close`だけに制限され、DOM・ARIA・selector・任意URLへの移動は公開しません。呼び出し元が初期URL・認証・viewportを準備し、モデルには画像と目的を渡します。画像の判断、UX基準、機能結果の検証は呼び出し元が担います。ページが開いた新しいタブを閉じずにそのまま観測対象へ切り替えるには`--screen-follow-popups`（SDKでは`screenFollowPopups`）を指定します。
 
-呼び出し元や判定モデルが画像を扱えない場合は、明示的に有効化する`screen_decide`(MCPでは`browser_screen_decide`、SDKでは`screenDecide`)を使えます。viewportを一度だけ撮影し、`--vision-base-url`と`--vision-model`で指定した画像対応のOpenAI互換Chat Completionsエンドポイントに説明させ、その説明文だけを使ってJevが質問に答えます。画面画像が外部に送られるのはこのコマンドを実行したときだけで、送信先は指定したエンドポイントだけです。Jevには画像を送りません。詳細は[画像理解](docs/image-understanding.md)を参照してください。
+呼び出し元や判定モデルが画像を扱えない場合は、明示的に有効化する`screen_decide`(MCPでは`browser_screen_decide`、SDKでは`screenDecide`)を使えます。viewportを一度だけ撮影し、`--vision-base-url`と`--vision-model`で指定した画像対応のOpenAI互換Chat Completionsエンドポイントに説明させ、その説明文だけを使ってJevが質問に答えます。画面画像が外部に送られるのはこのコマンドを実行したときだけで、送信先は指定したエンドポイントだけです。Jevには画像を送りません。詳細は[画像理解](docs/image-understanding.md)を参照してください。画像対応の判定モデルで複数項目（デザイントークンや画面上でユーザーが実行できるべき操作など）を1リクエストで一括判定したい場合は、`judge`オプションとともに`screenJudge`を使用します。詳細は[画面判定](docs/screen-judge.md)を参照してください。
 
 SDK・CLI・MCPで同じ操作を利用できます。エージェントからもこの汎用経路を使い、特定ハーネス専用のadapterは提供しません。[画面操作のAPIと制約](docs/screen-review.md)、[削除された`./pi`経路の移行案内](docs/migration.md#removing-the-pi-adapter-0100)を参照してください。
 
@@ -151,6 +176,19 @@ Jevは観測済みの候補から操作を選び、Playwrightが実行します�
 ページ本文・リンク・表示された入力値などは機密情報を含む可能性があります。認証済みブラウザーの接続やファイルアクセスを無制限に第三者へ公開しないでください。[SECURITY.md](SECURITY.md)に権限とデータ送信範囲を記載しています。
 
 詳しいAPI、MCP設定、CLI操作例、対応範囲と検証方法は[英語README](README.md)、[APIリファレンス](docs/api.md)、[移行ガイド](docs/migration.md)を参照してください。
+
+## 検証とコントリビュート
+
+```sh
+npm run check
+npm run check:examples
+npm run check:package
+# 実プロバイダを使う明示的テスト（合成ページのみ）:
+npm run test:live
+npm run test:live:semantic
+```
+
+既定のテストは実際のブラウザー、決定的な注入選択、ローカル HTTP フィクスチャで実行されます。ライブテストはオプトインであり、本番アカウントに対しては実行しません。詳細は[CONTRIBUTING.md](CONTRIBUTING.md)と[検証記録](docs/verification.md)を参照してください。
 
 ## 入力値と選択肢の表記が異なる場合
 

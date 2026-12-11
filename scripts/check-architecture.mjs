@@ -10,6 +10,11 @@ import { existsSync, readFileSync } from 'node:fs';
 import { builtinModules } from 'node:module';
 import path from 'node:path';
 import {
+  checkDocsAndCliParity,
+  loadRepoDocsCliSnapshot,
+  runDocsCliParitySelfChecks,
+} from './rails/docs-cli-parity.mjs';
+import {
   buildImportGraph,
   buildRepoImportGraph,
   findCycles,
@@ -411,6 +416,16 @@ await check('contract-wiring', async () => {
     ).length > 0,
     'mutation check: contract-wiring must fail on fallback descriptions',
   );
+});
+
+await check('docs-cli-parity', async () => {
+  const { capabilityNames } = await import('../dist/capabilities.js');
+  const snapshot = loadRepoDocsCliSnapshot(REPO_ROOT, capabilityNames);
+  assert.ok(snapshot.browserMethods.length >= 25, `expected >= 25 public JevBrowser methods, got ${snapshot.browserMethods.length}`);
+  assert.ok(snapshot.cliSubcommands.includes('skills get'), 'CLI subcommand extractor must detect skills get');
+  assert.ok(snapshot.cliSubcommands.includes('export-playwright'), 'CLI subcommand extractor must detect export-playwright');
+  assert.deepEqual(checkDocsAndCliParity(snapshot), []);
+  runDocsCliParitySelfChecks(snapshot);
 });
 
 if (failures.length > 0) {
