@@ -13,7 +13,7 @@ Native operations and assertions run **without an AI key**. Natural-language ope
 Node.js **22.15 or newer**. Download the package from [GitHub Releases](https://github.com/polku-learning/jev-browser/releases), then install it into your project:
 
 ```sh
-npm install --save-dev ./tontoko-jev-browser-0.16.0.tgz
+npm install --save-dev ./tontoko-jev-browser-0.18.3.tgz
 npx jev-browser install chromium
 ```
 
@@ -107,7 +107,7 @@ npx jev-browser close --session work
 
 A named session survives separate CLI invocations. Its authenticated loopback endpoint is stored in a private directory, names are scoped to the working directory, and an idle session expires after 30 minutes. `open` defaults to session `default`; commands without `--session` reuse that session when it exists. `--url` without `--session` runs in a fresh browser.
 
-Every command accepts `--args JSON`, and `--args -` reads arguments from stdin. `session` is also available as a JSONL pipe for tools that keep stdin open. All results are JSON. An error is `{"ok":false,"error":{"code":"…","message":"…","retryable":false}}`; see [error codes](docs/api.md#errors-and-automation). Exit status is `0` for command success, `1` for errors/assertion failures, and `2` for a stopped/unverified agent or a pending dialog.
+Every command accepts `--args JSON`, and `--args -` reads arguments from stdin. `session` is also available as a JSONL pipe for tools that keep stdin open. All results are JSON. An error is `{"ok":false,"error":{"code":"…","message":"…","retryable":false}}`; see [error codes](docs/api.md#errors-and-automation). Exit status is `0` for command success, `1` for errors/assertion failures, `2` for a stopped/unverified agent, audit failure, or a pending dialog, and `3` for a self-healed run (`strictHeal`).
 
 ```sh
 npx jev-browser open https://example.com --session mobile \
@@ -316,6 +316,24 @@ export JEV_OPENAI_MODEL=deepseek-chat
 `OpenAIDecisionEngine` automatically collapses fanned-out `effect_*` questions into a single `action_effect` question and strips duplicate `state.actions` on the wire, supports `extraBody` (e.g. `{ thinking: { type: 'disabled' } }`), and falls back cleanly if an endpoint rejects `response_format` with HTTP 400.
 
 ### Semantic Trajectory Replay & Normalized Decision Cache (SQLite WAL / JSON)
+
+```ts
+import { JevBrowser, SqliteTrajectoryStore, SqliteDecisionCache, CachedDecisionEngine, createDecisionEngine } from '@tontoko/jev-browser';
+
+const engine = new CachedDecisionEngine(
+  createDecisionEngine({ provider: 'openai', baseURL: 'https://api.deepseek.com/v1', apiKey: process.env.JEV_OPENAI_API_KEY, model: 'deepseek-chat' }),
+  { store: new SqliteDecisionCache('.jev-cache.sqlite') },
+);
+const browser = new JevBrowser({ page, engine, trajectoryFile: '.jev-trajectories.sqlite' });
+
+// First run: executes with the LLM and records a semantic locator trajectory.
+// Subsequent runs: replays with zero LLM calls even across dynamic ports, UUIDs, CSRF tokens, and dates
+// (automatically falling back to the LLM from the first diverged step on DOM drift).
+const result = await browser.run('Fill the reservation date, time, and student name, then save', {
+  values: { date: '2026/12/5', time: '9:05', student: 'Alice' },
+});
+console.log(result.replay, result.timings);
+```
 
 Pass `trajectoryFile` / `decisionCacheFile` (or CLI `--trajectory-file` / `--decision-cache-file`, env `JEV_TRAJECTORY_FILE` / `JEV_DECISION_CACHE_FILE`) to record semantic locator trajectories (role/name/fieldName/route, never private literal values) and replay them with **zero LLM calls**, automatically falling back to the LLM from the first diverged step on DOM drift.
 

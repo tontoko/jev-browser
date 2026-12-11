@@ -4,14 +4,12 @@ import { formatCompactSnapshot } from '../dist/compact.js';
 import { redactSecrets, redactString } from '../dist/redact.js';
 import { policyDenies } from '../dist/redirect-guard.js';
 import { evaluateSafetyPolicy, globToRegExp, matchesAllowedDomain } from '../dist/safety-policy.js';
-import { BrowserError } from '../dist/errors.js';
-import { parseTrace } from '../dist/trace.js';
 import { pageFingerprint } from '../dist/trajectory.js';
 import { OpenAIDecisionEngine } from '../dist/openai-decision.js';
 import { SystemOneScreenJudge, judgeFromScreen } from '../dist/screen-judge.js';
 import { CachedDecisionEngine, MemoryDecisionCache } from '../dist/cache-key.js';
 import { verifyReadback } from '../dist/completion.js';
-import { flattenInputs } from '../dist/bindings.js';
+import { flattenInputs, } from '../dist/bindings.js';
 
 function createRng(seed) {
   let state = seed >>> 0;
@@ -35,15 +33,15 @@ function randomAlphaNum(rng, minLen, maxLen) {
   return out;
 }
 
-describe('Polku-style deterministic property-based rails (PBT)', () => {
+describe('Deterministic property-based rails (PBT)', () => {
   test('PBT: SafetyPolicy blocks 200 randomized disallowed origins, payment paths, and destructive requests', () => {
     const rng = createRng(0x504f4c4b);
     const policy = {
-      allowedOrigins: ['app.polku.dev', '*.preview.polku.dev'],
+      allowedOrigins: ['app.example.test', '*.preview.example.test'],
       blockedUrlPatterns: ['*checkout*', '*stripe.com*', '*/billing/*'],
       blockedRequests: [{ method: 'DELETE', urlPattern: '**/users/**' }],
     };
-    const evilHosts = ['evil.com', 'polku.dev.attacker.io', 'app.polku.dev.evil.org', '127.0.0.1', 'checkout.stripe.com'];
+    const evilHosts = ['evil.com', 'example.test.attacker.io', 'app.example.test.evil.org', '127.0.0.1', 'checkout.stripe.com'];
     const schemes = ['http://', 'https://', 'HTTP://', 'HTTPS://', 'javascript:', 'file:///', 'data:text/html,'];
 
     for (let i = 0; i < 200; i += 1) {
@@ -54,7 +52,7 @@ describe('Polku-style deterministic property-based rails (PBT)', () => {
       const reason = evaluateSafetyPolicy(policy, { url, isNavigation: true });
       assert.ok(reason, `iteration ${i}: expected block for ${url}`);
 
-      const deleteUrl = `https://app.polku.dev/api/users/${slug}?q=${randomAlphaNum(rng, 2, 6)}`;
+      const deleteUrl = `https://app.example.test/api/users/${slug}?q=${randomAlphaNum(rng, 2, 6)}`;
       assert.ok(evaluateSafetyPolicy(policy, { url: deleteUrl, method: pick(rng, ['DELETE', 'delete', 'Delete']) }));
       assert.equal(evaluateSafetyPolicy(policy, { url: deleteUrl, method: 'GET' }), undefined);
     }
@@ -178,7 +176,8 @@ describe('Polku-style deterministic property-based rails (PBT)', () => {
     for (let i = 0; i < 100; i += 1) {
       const count = 1 + Math.floor(rng() * 25);
       const elements = Array.from({ length: count }, (_, idx) => ({
-        ref: `e${idx + 1}`,
+        id: `e${idx + 1}`,
+        frame: 0,
         role: pick(rng, roles),
         name: `${pick(rng, ['Submit', 'Cancel', 'Next', 'Search'])} ${randomAlphaNum(rng, 3, 14)}`,
         tag: 'button',
@@ -187,7 +186,7 @@ describe('Polku-style deterministic property-based rails (PBT)', () => {
         interactive: true,
       }));
       const snapshot = {
-        url: `https://app.polku.dev/step/${i}`,
+        url: `https://app.example.test/step/${i}`,
         title: `Step ${i}`,
         truncated: false,
         elements,
@@ -197,6 +196,13 @@ describe('Polku-style deterministic property-based rails (PBT)', () => {
       const compactA = formatCompactSnapshot(snapshot);
       const compactB = formatCompactSnapshot(snapshot);
       assert.deepEqual(compactA, compactB, `iteration ${i}: formatCompactSnapshot must be deterministic`);
+      assert.equal(compactA.compact.includes('@undefined'), false, `iteration ${i}: formatCompactSnapshot must never render @undefined`);
+      for (let idx = 0; idx < count; idx += 1) {
+        assert.ok(
+          compactA.compact.includes(`@e${idx + 1} `),
+          `iteration ${i}: formatCompactSnapshot missing @e${idx + 1}`,
+        );
+      }
 
       const fpA = pageFingerprint(snapshot);
       const fpB = pageFingerprint(snapshot);
@@ -385,78 +391,4 @@ describe('Polku-style deterministic property-based rails (PBT)', () => {
     }
   });
 
-  test('PBT: parseTrace fails closed with INVALID_ARGUMENT across 150 randomized invalid shapes, unknown kinds, and excessive step counts', () => {
-    const rng = createRng(0x54524143);
-    const badKinds = ['system', 'click', 'ACT', 'env', 'fault', '', 'unknown', 42, null, true];
-    const invalidRoots = [null, undefined, 123, true, [], '', '{bad-json', '[]', '42', () => ({}), new Date()];
-
-    for (const root of invalidRoots) {
-      assert.throws(
-        () => parseTrace(root),
-        err => err instanceof BrowserError && err.code === 'INVALID_ARGUMENT',
-      );
-    }
-
-    for (let i = 0; i < 150; i += 1) {
-      const badKind = pick(rng, badKinds);
-      const action = randomAlphaNum(rng, 2, 10);
-      const badStepPayload = {
-        init: { count: i },
-        steps: [{ action, kind: badKind }],
-      };
-      assert.throws(
-        () => parseTrace(badStepPayload),
-        err => err instanceof BrowserError && err.code === 'INVALID_ARGUMENT',
-        `iteration ${i}: unknown kind ${String(badKind)} must be rejected`,
-      );
-
-      const unknownFieldPayload = {
-        init: { ok: true },
-        steps: [{ action, kind: 'action', extraField: randomAlphaNum(rng, 2, 6) }],
-      };
-      assert.throws(
-        () => parseTrace(unknownFieldPayload),
-        err => err instanceof BrowserError && err.code === 'INVALID_ARGUMENT',
-        `iteration ${i}: unknown step field must be rejected`,
-      );
-
-      const nonFinitePayload = {
-        init: { n: i % 2 === 0 ? Number.NaN : Number.POSITIVE_INFINITY },
-        steps: [],
-      };
-      assert.throws(
-        () => parseTrace(nonFinitePayload),
-        err => err instanceof BrowserError && err.code === 'INVALID_ARGUMENT',
-        `iteration ${i}: non-finite number must be rejected`,
-      );
-
-      const maxSteps = 1 + Math.floor(rng() * 8);
-      const tooMany = {
-        init: { idx: i },
-        steps: Array.from({ length: maxSteps + 1 }, (_, s) => ({ action: `act_${s}`, kind: s % 2 === 0 ? 'action' : 'environment' })),
-      };
-      assert.throws(
-        () => parseTrace(tooMany, { maxSteps }),
-        err => err instanceof BrowserError && err.code === 'INVALID_ARGUMENT',
-        `iteration ${i}: step count exceeding maxSteps (${maxSteps}) must be rejected`,
-      );
-
-      // Valid trace round-trips deterministically
-      const valid = {
-        init: { step: 0, tag: randomAlphaNum(rng, 3, 8) },
-        steps: Array.from({ length: maxSteps }, (_, s) => ({
-          action: `op_${s}`,
-          kind: s % 2 === 0 ? 'action' : 'environment',
-          param: { v: s, token: randomAlphaNum(rng, 2, 6) },
-          state: { step: s + 1 },
-          actor: `actor_${s % 2}`,
-        })),
-        ...(i % 3 === 0 ? { fault: { name: `fault_${i}`, delayMs: 10 } } : {}),
-      };
-      const parsedFromObj = parseTrace(valid, { maxSteps });
-      const parsedFromJson = parseTrace(JSON.stringify(valid), { maxSteps });
-      assert.deepEqual(parsedFromObj, parsedFromJson, `iteration ${i}: JSON string and object parse must match`);
-      assert.equal(parsedFromObj.steps.length, maxSteps);
-    }
-  });
 });

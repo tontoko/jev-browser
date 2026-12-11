@@ -27,6 +27,6 @@ npm run check:package
 
 ## Design Boundaries
 
-- **Pure standalone OSS**: Keep zero coupling to Polku internals or private domains. Every feature must be verified with real local Playwright/HTTP fixtures without requiring external API keys (`JEV_API_KEY=''`).
+- **Pure standalone OSS**: Keep zero coupling to private product internals or private domains. Every feature must be verified with real local Playwright/HTTP fixtures without requiring external API keys (`JEV_API_KEY=''`).
 - **Deterministic oracles only**: `until`, Playwright assertions, and structured `extract` evidence decide pass/fail. Never treat model confidence or self-reported completion as a verified pass.
 - **`statewalk` integration contract (loose coupling)**: Integrate via plain JSON `Trace` (`{ init, steps: [{ action, kind: "action" | "environment", param? }], fault? }`) with zero hard runtime dependency on `statewalk`. Replay selected traces against real browser pages (including optional multi-page mapping and deterministic post-step state/DOM assertions); never invoke `JevBrowser` inside a state-space BFS loop.

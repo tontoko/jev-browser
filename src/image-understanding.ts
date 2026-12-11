@@ -1,7 +1,6 @@
-import { createHash } from 'node:crypto';
 import { BrowserError } from './errors.js';
 import { setting, type DecisionEngine, type DecisionRequest, type DecisionResult } from './decision.js';
-import type { ScreenResult } from './screen.js';
+import { hashScreenFrames, type ScreenResult } from './screen.js';
 import { createNoRedirectFetch, validateEndpointURL } from './url-policy.js';
 
 /** Only captured pixels and their geometry. No DOM, source, route or expected answer. */
@@ -68,7 +67,7 @@ Do not claim a save, payment or external effect occurred merely because the imag
 
 /** One explicit OpenAI-compatible Chat Completions request per observation. No automatic routing, retries, redirects or uploads by URL. */
 export class ChatCompletionsImageUnderstanding implements ImageUnderstanding {
-  private readonly endpoint: string;
+  readonly #endpoint: string;
   private readonly model: string;
   // #private: inspecting, logging or serializing the adapter cannot reveal the key.
   readonly #apiKey?: string;
@@ -87,7 +86,7 @@ export class ChatCompletionsImageUnderstanding implements ImageUnderstanding {
     if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 2_147_483_647)
       throw new BrowserError('CONFIG', 'Image timeoutMs must be a positive integer no larger than 2147483647.');
     base.pathname = `${base.pathname.replace(/\/$/, '')}/chat/completions`;
-    this.endpoint = base.href;
+    this.#endpoint = base.href;
     this.model = options.model.trim();
     this.#apiKey = setting(options.apiKey);
     this.timeoutMs = timeoutMs;
@@ -103,7 +102,7 @@ export class ChatCompletionsImageUnderstanding implements ImageUnderstanding {
       ...captured.frames.map(frame => ({ type: 'image_url', image_url: { url: `data:${frame.mimeType};base64,${frame.data}` } })),
     ];
     try {
-      const response = await this.fetcher(this.endpoint, {
+      const response = await this.fetcher(this.#endpoint, {
         method: 'POST', redirect: 'error', signal,
         headers: { 'Content-Type': 'application/json', ...(this.#apiKey ? { Authorization: `Bearer ${this.#apiKey}` } : {}) },
         body: JSON.stringify({ model: this.model, stream: false, messages: [
@@ -174,7 +173,7 @@ export async function decideFromScreen(
   const observation = copyObservation(screen);
   const input = structuredClone(request);
   // Bind provenance before invoking caller adapters, which may retain or mutate their input.
-  const frames = observation.frames.map(frame => ({ capturedAt: frame.capturedAt, sha256: createHash('sha256').update(Buffer.from(frame.data, 'base64')).digest('hex') }));
+  const frames = hashScreenFrames(observation.frames);
   const paths = screen.frames.map(frame => typeof frame.path === 'string' ? frame.path : undefined);
   const start = performance.now();
   const description = await options.understand.describe(structuredClone(observation), { signal: options.signal });

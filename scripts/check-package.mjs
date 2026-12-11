@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { mkdtemp, readFile, rm, access, mkdir, writeFile } from 'node:fs/promises';
-import { constants, readFileSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -15,6 +15,7 @@ import { checkInstalledSelection } from './check-installed-selection.mjs';
 import { checkInstalledScreen } from './check-installed-screen.mjs';
 import { checkInstalledVision } from './check-installed-vision.mjs';
 import { checkInstalledRunner, checkInstalledMinimum } from './check-installed-runner.mjs';
+import { checkInstalledExports } from './check-installed-exports.mjs';
 import { checkInstalledTypes } from './check-installed-types.mjs';
 import { StdioClientTransport } from '@modelcontextprotocol/client/stdio';
 
@@ -45,6 +46,9 @@ assert.ok(!packed.files.some(f => f.path === 'dist/dom.js'));
 assert.ok(packed.files.some(f => f.path === 'dist/session-worker.js'));
 assert.ok(!packed.files.some(f => /^dist\/pi\.(?:js|d\.ts)(?:\.map)?$/.test(f.path)));
 assert.ok(!packed.files.some(f => f.path === 'docs/pi.md'));
+assert.ok(packed.files.some(f => f.path === 'docs/api.md'));
+assert.ok(!packed.files.some(f => /^docs\/(?:plans|superpowers|releases)\//.test(f.path)));
+assert.ok(packed.files.filter(f => f.path.startsWith('docs/')).every(f => /^docs\/[^/]+\.md$/.test(f.path)));
 assert.ok(packed.files.some(f => f.path === 'skills/jev-browser/SKILL.md'));
 assert.ok(!packed.files.some(f => /(^|\/)(\.env($|\.)|node_modules|artifacts|test-results|\.git)(\/|$)/.test(f.path)));
 const tarball = resolve(root, packed.filename);
@@ -63,7 +67,7 @@ try {
   await assert.rejects(access(join(directory, 'node_modules', 'playwright')), { code: 'ENOENT' });
   const cli = args => run([join(pkg, 'dist', 'cli.js'), ...args], { cwd: directory, env });
   const version = await cli(['--version']); assert.equal(version.stdout.trim(), packed.version);
-  if (process.platform !== 'win32') await access(join(directory, 'node_modules', '.bin', 'jev-browser'), constants.X_OK);
+  const exportsCheck = await checkInstalledExports(pkg, directory, env);
   // Every installed check below then runs without the bundled DOM dependency.
   await assert.rejects(access(join(directory, 'node_modules', 'dom-accessibility-api')), { code: 'ENOENT' });
   await run(['--input-type=module', '-e', `
@@ -155,7 +159,7 @@ try {
   const runner = await checkInstalledRunner(npm,tarball,env);
   const minimum = await checkInstalledMinimum(npm,tarball,env);
   const types = await checkInstalledTypes(npm,tarball,env);
-  console.log(JSON.stringify({ ...goals, ...semantic, ...resume, ...selections, ...screen, ...vision, ...runner, ...minimum, ...types, package: packed.name, version: packed.version, filename: packed.filename, sha256: createHash('sha256').update(await readFile(tarball)).digest('hex'), installedSDK: true, nativePlaywrightAssertions: true, installedPersistentCLI: true, installedMCP: true, entryCount: packed.entryCount }, null, 2));
+  console.log(JSON.stringify({ ...exportsCheck, ...goals, ...semantic, ...resume, ...selections, ...screen, ...vision, ...runner, ...minimum, ...types, package: packed.name, version: packed.version, filename: packed.filename, sha256: createHash('sha256').update(await readFile(tarball)).digest('hex'), installedSDK: true, nativePlaywrightAssertions: true, installedPersistentCLI: true, installedMCP: true, entryCount: packed.entryCount }, null, 2));
 } finally {
   if (site) { site.closeAllConnections(); await new Promise(resolve => site.close(resolve)); }
   await rm(directory, { recursive: true, force: true, maxRetries: 8, retryDelay: 125 });

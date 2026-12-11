@@ -4,7 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import type { ElementHandle, JSHandle, Page, Frame, Locator } from 'playwright-core';
 import type { Snapshot, ElementInfo, SemanticEvidence, SemanticLocatorProperty } from './types.js';
-import { BrowserError, browserError, type BrowserErrorCode } from './errors.js';
+import { BrowserError, browserError, sanitizePublicUrl, type BrowserErrorCode } from './errors.js';
 import type * as DOM from './dom.js';
 
 let bundle: string | undefined;
@@ -51,8 +51,7 @@ function domCallOrNull<R = unknown>(...parts: string[]): (...args: unknown[]) =>
 }
 
 export function publicURL(value: string): string {
-  try { const url = new URL(value); url.username = ''; url.password = ''; url.search = ''; url.hash = ''; return url.href; }
-  catch { return '[unavailable URL]'; }
+  return sanitizePublicUrl(value);
 }
 export interface ElementRef { frame: Frame; handle: ElementHandle<Element>; signature: string; info: ElementInfo }
 /** One observed frame: its document URL at capture time and, for a scoped capture, the roots that bounded it (owned by the capture). */
@@ -78,7 +77,7 @@ export interface ScopeRoot { frame: Frame; handle: ElementHandle<Element> }
 /** A CSS selector evaluated in every frame, or one current element in its own frame. */
 export type Scope = string | ScopeRoot;
 /** Fresh handles for the scope roots in one frame; the caller disposes them. */
-export async function scopeHandles(frame: Frame, scope: Scope): Promise<ElementHandle<Element>[]> {
+async function scopeHandles(frame: Frame, scope: Scope): Promise<ElementHandle<Element>[]> {
   if (typeof scope === 'string') return await frame.locator(`css=${scope}`).elementHandles() as ElementHandle<Element>[];
   if (scope.frame !== frame) return [];
   return [await scope.handle.evaluateHandle(element => element) as ElementHandle<Element>];
@@ -251,7 +250,7 @@ export async function verifyTarget(ref: ElementRef, signal?: AbortSignal): Promi
 }
 
 /** A captured target still belongs to the observation that authorized it: same Page and document, same frame document, and inside the captured scope roots. */
-export async function withinCapturedScope(page: Page, captured: Captured, ref: { frame: Frame; handle: ElementHandle<Element> }): Promise<boolean> {
+async function withinCapturedScope(page: Page, captured: Captured, ref: { frame: Frame; handle: ElementHandle<Element> }): Promise<boolean> {
   if (page !== captured.page || page.isClosed() || page.url() !== captured.rawURL || ref.frame.isDetached() || !page.frames().includes(ref.frame)) return false;
   if (captured.anchor && !await withinCapturedScope(page, captured.anchor.capture, captured.anchor.ref)) return false;
   const boundary = [...captured.frames.values()].find(entry => entry.frame === ref.frame);

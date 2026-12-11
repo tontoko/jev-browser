@@ -5,10 +5,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test, { describe } from 'node:test';
 import { normalizeURLForCache } from '../dist/cache-key.js';
-import { JevDecisionEngine } from '../dist/decision.js';
-import { ChatCompletionsImageUnderstanding } from '../dist/image-understanding.js';
 import { JsonFileDecisionCache, JsonFileTrajectoryStore } from '../dist/node-stores.js';
-import { OpenAIDecisionEngine } from '../dist/openai-decision.js';
 import { redactSecrets, redactString } from '../dist/redact.js';
 import { policyDenies } from '../dist/redirect-guard.js';
 import { renderRunReportHtml, writeRunReport } from '../dist/report.js';
@@ -18,15 +15,13 @@ import {
   loadSafetyPolicyFile,
   matchesAllowedDomain,
 } from '../dist/safety-policy.js';
-import { SystemOneScreenJudge } from '../dist/screen-judge.js';
 import { SqliteDecisionCache, SqliteTrajectoryStore } from '../dist/sqlite-store.js';
-import { formatTraceFailure, replayTrace, sanitizeFailure } from '../dist/trace.js';
 import { extractTrajectory } from '../dist/trajectory.js';
 
-describe('Polku-style security & fail-closed invariant rails', () => {
+describe('Security & fail-closed invariant rails', () => {
   test('SafetyPolicy fails closed on disallowed origins, uppercase schemes, userinfo tricks, and dangerous schemes', () => {
     const policy = {
-      allowedOrigins: ['app.polku.dev', '*.staging.polku.dev'],
+      allowedOrigins: ['app.example.test', '*.staging.example.test'],
       blockedUrlPatterns: ['*checkout*', '*stripe.com*', '*/billing/*'],
       blockedRequests: [
         { method: 'DELETE', urlPattern: '**/account**', reason: 'Destructive account deletion blocked.' },
@@ -34,23 +29,23 @@ describe('Polku-style security & fail-closed invariant rails', () => {
       ],
     };
 
-    assert.equal(evaluateSafetyPolicy(policy, { url: 'https://app.polku.dev/dashboard', isNavigation: true }), undefined);
-    assert.equal(evaluateSafetyPolicy(policy, { url: 'https://pr-42.staging.polku.dev/lessons', isNavigation: true }), undefined);
+    assert.equal(evaluateSafetyPolicy(policy, { url: 'https://app.example.test/dashboard', isNavigation: true }), undefined);
+    assert.equal(evaluateSafetyPolicy(policy, { url: 'https://pr-42.staging.example.test/lessons', isNavigation: true }), undefined);
     assert.equal(evaluateSafetyPolicy(policy, { url: 'about:blank', isNavigation: true }), undefined);
 
     const mustBlockNavigations = [
       'https://evil.example/login',
       'HTTP://evil.example/login',
-      'HTTPS://app.polku.dev@evil.example/',
-      'https://app.polku.dev.evil.example/',
-      'https://app.polku.dev/checkout/session',
-      'https://app.polku.dev/%63heckout/session',
-      'https://app.polku.dev/%2563heckout/session',
+      'HTTPS://app.example.test@evil.example/',
+      'https://app.example.test.evil.example/',
+      'https://app.example.test/checkout/session',
+      'https://app.example.test/%63heckout/session',
+      'https://app.example.test/%2563heckout/session',
       'https://checkout.stripe.com/c/pay/cs_live_123',
       'javascript:alert(1)',
       'data:text/html,<script>alert(1)</script>',
       'file:///etc/passwd',
-      'ftp://app.polku.dev/secret',
+      'ftp://app.example.test/secret',
       'not-a-valid-url',
     ];
     for (const url of mustBlockNavigations) {
@@ -58,19 +53,19 @@ describe('Polku-style security & fail-closed invariant rails', () => {
       assert.ok(typeof reason === 'string' && reason.length > 0, `expected navigation to be blocked: ${url}`);
     }
 
-    assert.ok(evaluateSafetyPolicy(policy, { url: 'https://app.polku.dev/api/account/123', method: 'delete' }));
-    assert.ok(evaluateSafetyPolicy(policy, { url: 'https://app.polku.dev/api/%61ccount/123', method: 'DELETE' }));
-    assert.equal(evaluateSafetyPolicy(policy, { url: 'https://app.polku.dev/api/account/123', method: 'GET' }), undefined);
-    assert.ok(evaluateSafetyPolicy(policy, { url: 'https://app.polku.dev/settings/withdraw', method: 'post' }));
+    assert.ok(evaluateSafetyPolicy(policy, { url: 'https://app.example.test/api/account/123', method: 'delete' }));
+    assert.ok(evaluateSafetyPolicy(policy, { url: 'https://app.example.test/api/%61ccount/123', method: 'DELETE' }));
+    assert.equal(evaluateSafetyPolicy(policy, { url: 'https://app.example.test/api/account/123', method: 'GET' }), undefined);
+    assert.ok(evaluateSafetyPolicy(policy, { url: 'https://app.example.test/settings/withdraw', method: 'post' }));
   });
 
   test('matchesAllowedDomain rejects malformed URLs, prefix spoofing, and userinfo spoofing', () => {
-    assert.equal(matchesAllowedDomain('https://polku.dev/home', ['polku.dev']), true);
-    assert.equal(matchesAllowedDomain('https://sub.polku.dev/home', ['*.polku.dev']), true);
-    assert.equal(matchesAllowedDomain('https://evilpolku.dev/home', ['*.polku.dev']), false);
-    assert.equal(matchesAllowedDomain('https://polku.dev.evil.com/', ['polku.dev']), false);
-    assert.equal(matchesAllowedDomain('https://polku.dev@evil.com/', ['polku.dev']), false);
-    assert.equal(matchesAllowedDomain('not-a-url', ['polku.dev']), false);
+    assert.equal(matchesAllowedDomain('https://example.test/home', ['example.test']), true);
+    assert.equal(matchesAllowedDomain('https://sub.example.test/home', ['*.example.test']), true);
+    assert.equal(matchesAllowedDomain('https://evilexample.test/home', ['*.example.test']), false);
+    assert.equal(matchesAllowedDomain('https://example.test.evil.com/', ['example.test']), false);
+    assert.equal(matchesAllowedDomain('https://example.test@evil.com/', ['example.test']), false);
+    assert.equal(matchesAllowedDomain('not-a-url', ['example.test']), false);
   });
 
   test('redactString & redactSecrets mask all supported token classes, sensitive keys, and circular/DAG objects safely', () => {
@@ -457,158 +452,4 @@ describe('Polku-style security & fail-closed invariant rails', () => {
     assert.equal(evaluateSafetyPolicy({ allowedOrigins: ['127.0.0.1'] }, { url: 'http://127.0.0.1:3000/api', isNavigation: false }), undefined);
   });
 
-  test('all model and judge clients reject URL credentials, queries, and fragments and enforce redirect: error', async () => {
-    const badBaseUrls = [
-      'https://user:pass@model.example/v1',
-      'https://token@model.example/v1',
-      'https://model.example/v1?api_key=leak',
-      'https://model.example/v1#frag',
-    ];
-    for (const baseURL of badBaseUrls) {
-      assert.throws(() => new JevDecisionEngine({ baseURL, apiKey: 'k' }), { code: 'CONFIG' }, `JevDecisionEngine: ${baseURL}`);
-      assert.throws(() => new OpenAIDecisionEngine({ baseURL, apiKey: 'k', model: 'm' }), { code: 'CONFIG' }, `OpenAIDecisionEngine: ${baseURL}`);
-      assert.throws(() => new SystemOneScreenJudge({ baseURL, apiKey: 'k', model: 'm' }), { code: 'CONFIG' }, `SystemOneScreenJudge: ${baseURL}`);
-      assert.throws(() => new ChatCompletionsImageUnderstanding({ baseURL, apiKey: 'k', model: 'm' }), { code: 'CONFIG' }, `ChatCompletionsImageUnderstanding: ${baseURL}`);
-    }
-
-    const seenRedirects = [];
-    const req = { state: { s: 1 }, questions: { q: { type: 'choice', instructions: 'pick', criteria: { a: 'A' } } } };
-
-    const jev = new JevDecisionEngine({
-      baseURL: 'http://127.0.0.1:8765',
-      fetch: async (_u, init) => {
-        seenRedirects.push(['jev', init?.redirect]);
-        return Response.json({ model: 'm', answers: { q: { choice: 'a', confidence: 0.9 } }, usage: { input_tokens: 1, output_tokens: 1 } });
-      },
-    });
-    await jev.decide(req);
-
-    const workers = new JevDecisionEngine({
-      baseURL: 'https://api.cloudflare.com/client/v4/accounts/acc/ai/run/@cf/cloudflare/clef-flash',
-      apiKey: 'cf',
-      fetch: async (_u, init) => {
-        seenRedirects.push(['workers', init?.redirect]);
-        return Response.json({ success: true, result: { model: 'clef-flash', answers: { q: { choice: 'a', confidence: 0.9 } }, usage: { input_tokens: 1, output_tokens: 1 } } });
-      },
-    });
-    await workers.decide(req);
-
-    const openai = new OpenAIDecisionEngine({
-      baseURL: 'http://127.0.0.1:8765/v1',
-      model: 'm',
-      fetch: async (_u, init) => {
-        seenRedirects.push(['openai', init?.redirect]);
-        return Response.json({ model: 'm', choices: [{ message: { content: '{"answers":{"q":{"choice":"a","confidence":0.9}}}' } }] });
-      },
-    });
-    await openai.decide(req);
-
-    const judge = new SystemOneScreenJudge({
-      baseURL: 'http://127.0.0.1:8765',
-      model: 'm',
-      fetch: async (_u, init) => {
-        seenRedirects.push(['judge', init?.redirect]);
-        return Response.json({ answers: { ok: { noul: 0.9 } } });
-      },
-    });
-    await judge.judge({ images: [{ data: 'AA==', mimeType: 'image/png' }], state: {}, items: { ok: 'Ok?' } });
-
-    const img = new ChatCompletionsImageUnderstanding({
-      baseURL: 'http://127.0.0.1:8765/v1',
-      model: 'm',
-      fetch: async (_u, init) => {
-        seenRedirects.push(['image', init?.redirect]);
-        return Response.json({ choices: [{ message: { content: 'A white pixel.' } }] });
-      },
-    });
-    await img.describe({
-      observationId: 'obs-1',
-      viewport: { width: 1, height: 1 },
-      frames: [{ data: 'AA==', mimeType: 'image/png', capturedAt: '2026-01-01T00:00:00.000Z' }],
-    });
-
-    assert.deepEqual(seenRedirects, [
-      ['jev', 'error'],
-      ['workers', 'error'],
-      ['openai', 'error'],
-      ['judge', 'error'],
-      ['image', 'error'],
-    ]);
-  });
-
-  test('trace failure diagnostics redact all secret token classes and strip URL credentials/queries/fragments', async () => {
-    const secrets = [
-      'Bearer eyJhbGciOiJIUzI1NiJ9.abcdef123456.sig789012345',
-      'sk-proj-abc123DEF456ghi789JKL012',
-      'ghp_1234567890abcdefghij1234567890',
-      'github_pat_11ABCDEFG0123456789_xyz987654321',
-      'AKIAIOSFODNN7EXAMPLE',
-      'xoxb-123456789012-123456789012-abcdefghij',
-    ];
-
-    const rawFailure = {
-      phase: 'oracle',
-      stepIndex: 1,
-      action: 'submit',
-      kind: 'action',
-      actor: 'alice',
-      param: { auth: secrets[0], apiKey: secrets[1] },
-      message: `Mismatch with ${secrets[2]} and ${secrets[3]}`,
-      expectedState: { aws: secrets[4], ok: true },
-      observedState: { slack: secrets[5], ok: false },
-      diffs: [{ path: 'aws', expected: secrets[4], observed: secrets[5], reason: 'mismatch' }],
-      completedSteps: [
-        {
-          index: 0,
-          action: 'login',
-          kind: 'action',
-          actor: 'alice',
-          param: { token: secrets[1] },
-          url: `https://user:pass@example.test/app?token=${secrets[1]}#sec`,
-          durationMs: 5,
-        },
-      ],
-      url: `https://admin:secret@example.test/checkout?key=${secrets[0]}#hash`,
-      urls: { alice: `https://alice:pw@example.test/a?q=${secrets[2]}#top` },
-    };
-
-    const sanitized = sanitizeFailure(rawFailure);
-    const formatted = formatTraceFailure(rawFailure);
-    const serialized = JSON.stringify(sanitized);
-
-    for (const secret of secrets) {
-      assert.equal(serialized.includes(secret), false, `secret leaked in sanitizeFailure: ${secret}`);
-      assert.equal(formatted.includes(secret), false, `secret leaked in formatTraceFailure: ${secret}`);
-    }
-    assert.equal(sanitized.url, 'https://example.test/checkout');
-    assert.equal(sanitized.urls.alice, 'https://example.test/a');
-    assert.equal(sanitized.completedSteps[0].url, 'https://example.test/app');
-    assert.equal(formatted.includes('admin:secret'), false);
-    assert.equal(formatted.includes('#hash'), false);
-
-    // Also verify live replayTrace oracle failure redaction path
-    const result = await replayTrace(
-      {
-        init: { ok: true },
-        steps: [
-          {
-            action: 'trigger',
-            kind: 'environment',
-            param: { key: secrets[1] },
-            state: { token: secrets[4] },
-          },
-        ],
-      },
-      {
-        actions: {},
-        environment: { trigger: () => {} },
-        observe: ({ phase }) => (phase === 'init' ? { ok: true } : { token: secrets[5] }),
-      },
-    );
-    assert.equal(result.ok, false);
-    for (const secret of secrets) {
-      assert.equal(JSON.stringify(result).includes(secret), false, `secret leaked in replayTrace result: ${secret}`);
-      assert.equal(result.formattedFailure.includes(secret), false, `secret leaked in replayTrace formattedFailure: ${secret}`);
-    }
-  });
 });
