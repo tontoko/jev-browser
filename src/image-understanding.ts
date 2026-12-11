@@ -1,7 +1,6 @@
-import { createHash } from 'node:crypto';
 import { BrowserError } from './errors.js';
 import { setting, type DecisionEngine, type DecisionRequest, type DecisionResult } from './decision.js';
-import type { ScreenResult } from './screen.js';
+import { hashScreenFrames, type ScreenResult } from './screen.js';
 import { createNoRedirectFetch, validateEndpointURL } from './url-policy.js';
 
 /** Only captured pixels and their geometry. No DOM, source, route or expected answer. */
@@ -174,7 +173,7 @@ export async function decideFromScreen(
   const observation = copyObservation(screen);
   const input = structuredClone(request);
   // Bind provenance before invoking caller adapters, which may retain or mutate their input.
-  const frames = observation.frames.map(frame => ({ capturedAt: frame.capturedAt, sha256: createHash('sha256').update(Buffer.from(frame.data, 'base64')).digest('hex') }));
+  const frames = hashScreenFrames(observation.frames);
   const paths = screen.frames.map(frame => typeof frame.path === 'string' ? frame.path : undefined);
   const start = performance.now();
   const description = await options.understand.describe(structuredClone(observation), { signal: options.signal });

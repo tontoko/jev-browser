@@ -17,10 +17,10 @@ import {
 import { SystemOneScreenJudge } from '../dist/screen-judge.js';
 import { formatTraceFailure, replayTrace, sanitizeFailure } from '../dist/trace.js';
 
-describe('Polku-style security & fail-closed invariant rails', () => {
+describe('Security & fail-closed invariant rails', () => {
   test('SafetyPolicy fails closed on disallowed origins, uppercase schemes, userinfo tricks, and dangerous schemes', () => {
     const policy = {
-      allowedOrigins: ['app.polku.dev', '*.staging.polku.dev'],
+      allowedOrigins: ['app.example.test', '*.staging.example.test'],
       blockedUrlPatterns: ['*checkout*', '*stripe.com*', '*/billing/*'],
       blockedRequests: [
         { method: 'DELETE', urlPattern: '**/account**', reason: 'Destructive account deletion blocked.' },
@@ -28,23 +28,23 @@ describe('Polku-style security & fail-closed invariant rails', () => {
       ],
     };
 
-    assert.equal(evaluateSafetyPolicy(policy, { url: 'https://app.polku.dev/dashboard', isNavigation: true }), undefined);
-    assert.equal(evaluateSafetyPolicy(policy, { url: 'https://pr-42.staging.polku.dev/lessons', isNavigation: true }), undefined);
+    assert.equal(evaluateSafetyPolicy(policy, { url: 'https://app.example.test/dashboard', isNavigation: true }), undefined);
+    assert.equal(evaluateSafetyPolicy(policy, { url: 'https://pr-42.staging.example.test/lessons', isNavigation: true }), undefined);
     assert.equal(evaluateSafetyPolicy(policy, { url: 'about:blank', isNavigation: true }), undefined);
 
     const mustBlockNavigations = [
       'https://evil.example/login',
       'HTTP://evil.example/login',
-      'HTTPS://app.polku.dev@evil.example/',
-      'https://app.polku.dev.evil.example/',
-      'https://app.polku.dev/checkout/session',
-      'https://app.polku.dev/%63heckout/session',
-      'https://app.polku.dev/%2563heckout/session',
+      'HTTPS://app.example.test@evil.example/',
+      'https://app.example.test.evil.example/',
+      'https://app.example.test/checkout/session',
+      'https://app.example.test/%63heckout/session',
+      'https://app.example.test/%2563heckout/session',
       'https://checkout.stripe.com/c/pay/cs_live_123',
       'javascript:alert(1)',
       'data:text/html,<script>alert(1)</script>',
       'file:///etc/passwd',
-      'ftp://app.polku.dev/secret',
+      'ftp://app.example.test/secret',
       'not-a-valid-url',
     ];
     for (const url of mustBlockNavigations) {
@@ -52,19 +52,19 @@ describe('Polku-style security & fail-closed invariant rails', () => {
       assert.ok(typeof reason === 'string' && reason.length > 0, `expected navigation to be blocked: ${url}`);
     }
 
-    assert.ok(evaluateSafetyPolicy(policy, { url: 'https://app.polku.dev/api/account/123', method: 'delete' }));
-    assert.ok(evaluateSafetyPolicy(policy, { url: 'https://app.polku.dev/api/%61ccount/123', method: 'DELETE' }));
-    assert.equal(evaluateSafetyPolicy(policy, { url: 'https://app.polku.dev/api/account/123', method: 'GET' }), undefined);
-    assert.ok(evaluateSafetyPolicy(policy, { url: 'https://app.polku.dev/settings/withdraw', method: 'post' }));
+    assert.ok(evaluateSafetyPolicy(policy, { url: 'https://app.example.test/api/account/123', method: 'delete' }));
+    assert.ok(evaluateSafetyPolicy(policy, { url: 'https://app.example.test/api/%61ccount/123', method: 'DELETE' }));
+    assert.equal(evaluateSafetyPolicy(policy, { url: 'https://app.example.test/api/account/123', method: 'GET' }), undefined);
+    assert.ok(evaluateSafetyPolicy(policy, { url: 'https://app.example.test/settings/withdraw', method: 'post' }));
   });
 
   test('matchesAllowedDomain rejects malformed URLs, prefix spoofing, and userinfo spoofing', () => {
-    assert.equal(matchesAllowedDomain('https://polku.dev/home', ['polku.dev']), true);
-    assert.equal(matchesAllowedDomain('https://sub.polku.dev/home', ['*.polku.dev']), true);
-    assert.equal(matchesAllowedDomain('https://evilpolku.dev/home', ['*.polku.dev']), false);
-    assert.equal(matchesAllowedDomain('https://polku.dev.evil.com/', ['polku.dev']), false);
-    assert.equal(matchesAllowedDomain('https://polku.dev@evil.com/', ['polku.dev']), false);
-    assert.equal(matchesAllowedDomain('not-a-url', ['polku.dev']), false);
+    assert.equal(matchesAllowedDomain('https://example.test/home', ['example.test']), true);
+    assert.equal(matchesAllowedDomain('https://sub.example.test/home', ['*.example.test']), true);
+    assert.equal(matchesAllowedDomain('https://evilexample.test/home', ['*.example.test']), false);
+    assert.equal(matchesAllowedDomain('https://example.test.evil.com/', ['example.test']), false);
+    assert.equal(matchesAllowedDomain('https://example.test@evil.com/', ['example.test']), false);
+    assert.equal(matchesAllowedDomain('not-a-url', ['example.test']), false);
   });
 
   test('redactString & redactSecrets mask all supported token classes and handle circular objects safely', () => {
