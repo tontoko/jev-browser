@@ -79,7 +79,7 @@ const plainLaunch = new Set(['headless','channel','slowMo','chromiumSandbox','de
 const plainContext = new Set(['viewport','screen','deviceScaleFactor','isMobile','hasTouch','locale','timezoneId','colorScheme','reducedMotion','forcedColors','contrast','javaScriptEnabled','bypassCSP','ignoreHTTPSErrors','offline','acceptDownloads','serviceWorkers','userAgent','permissions']);
 const redact = (options: object | undefined, plain: Set<string>) => options &&
   Object.fromEntries(Object.entries(options).filter(([, value]) => value !== undefined).map(([name, value]) => [name, plain.has(name) ? value : '[redacted]']));
-function launchEvidence(options: Partial<BrowserLaunchOptions> = {}): Record<string, unknown> | undefined {
+export function redactLaunchEvidence(options: Partial<BrowserLaunchOptions> = {}): Record<string, unknown> | undefined {
   const { browser, headless, launchOptions, contextOptions, storageState, userDataDir, cdpEndpoint, wsEndpoint, cdpHeaders } = options;
   const evidence = Object.entries({ browser, headless, launchOptions: redact(launchOptions, plainLaunch), contextOptions: redact(contextOptions, plainContext),
     ...Object.fromEntries(Object.entries({ storageState, userDataDir, cdpEndpoint, wsEndpoint, cdpHeaders }).filter(([, value]) => value !== undefined).map(([name]) => [name, '[redacted]'])) })
@@ -173,7 +173,7 @@ export class ScreenController {
   /** The journal file is created lazily, but its header reports when the session started. */
   /** With dismissDialogs (screen-only sessions, which have no dialog or tab tools), a native dialog or popup tab is reported once, then dismissed or closed.
    * With follow (screenFollowPopups), a popup tab instead becomes the observed page through that callback. */
-  constructor(private readonly page: () => Page, outputDir?: string, private readonly dialogPending?: () => boolean, private readonly launch?: Partial<BrowserLaunchOptions>,
+  constructor(private readonly page: () => Page, outputDir?: string, private readonly dialogPending?: () => boolean, private readonly launch?: Record<string, unknown>,
     private readonly startedAt: string = new Date().toISOString(), private readonly dismissDialogs?: () => Promise<boolean>, private readonly follow?: (page: Page) => Promise<void>) {
     if (outputDir) this.files = getNodeRuntime()?.createFileAccess([], outputDir);
   }
@@ -326,7 +326,7 @@ export class ScreenController {
   }
   /** The first journal row keeps the operation-row shape and adds environment evidence. */
   private header(): string {
-    const page = this.page(), browser = page.context().browser(), launch = launchEvidence(this.launch);
+    const page = this.page(), browser = page.context().browser(), launch = this.launch;
     return JSON.stringify({
       action: { id: randomUUID(), kind: 'header', startedAt: this.startedAt, durationMs: 0, outcome: 'observed' }, input: {}, frames: [],
       header: { jevBrowser: version, playwright: getNodeRuntime()?.playwrightCoreVersion() ?? 'unresolved', ...(browser ? { browser: { name: browser.browserType().name(), version: browser.version() } } : {}),
