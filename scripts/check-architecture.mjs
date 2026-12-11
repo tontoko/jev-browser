@@ -15,6 +15,11 @@ import {
   runDocsCliParitySelfChecks,
 } from './rails/docs-cli-parity.mjs';
 import {
+  FORBIDDEN_BRAND_TOKEN,
+  checkOssPurityEntries,
+  checkRepoOssPurity,
+} from './rails/oss-purity.mjs';
+import {
   buildImportGraph,
   buildRepoImportGraph,
   findCycles,
@@ -448,6 +453,32 @@ await check('secret-encapsulation', () => {
   const filesWithSources = srcFiles.map(file => [file, readFileSync(path.join(REPO_ROOT, file), 'utf8')]);
   assert.deepEqual(checkSecretEncapsulation(filesWithSources), []);
   runSecretEncapsulationSelfChecks();
+});
+
+await check('oss-purity', () => {
+  const result = checkRepoOssPurity(REPO_ROOT);
+  assert.ok(result.fileCount > 0, 'oss-purity must scan tracked repository files');
+  assert.deepEqual(result.violations, []);
+
+  const badFilename = checkOssPurityEntries([
+    { file: `test/${FORBIDDEN_BRAND_TOKEN}-production.test.mjs`, content: 'export const ok = true;\n' },
+  ]);
+  assert.equal(badFilename.length, 1, 'mutation check: oss-purity must catch forbidden filenames');
+
+  const badContent = checkOssPurityEntries([
+    { file: 'test/sample.test.mjs', content: `const url = 'https://app.${FORBIDDEN_BRAND_TOKEN}.dev/login';\n` },
+  ]);
+  assert.equal(badContent.length, 1, 'mutation check: oss-purity must catch forbidden file contents');
+
+  const allowedRepoUrl = checkOssPurityEntries([
+    { file: 'package.json', content: `{"url":"https://github.com/${FORBIDDEN_BRAND_TOKEN}-learning/jev-browser.git"}\n` },
+  ]);
+  assert.deepEqual(allowedRepoUrl, [], 'oss-purity must allow canonical GitHub repository URL in package.json');
+
+  const forbiddenInPackageJson = checkOssPurityEntries([
+    { file: 'package.json', content: `{"homepage":"https://app.${FORBIDDEN_BRAND_TOKEN}.dev"}\n` },
+  ]);
+  assert.equal(forbiddenInPackageJson.length, 1, 'mutation check: oss-purity must still catch forbidden domains in package.json');
 });
 
 await check('optional-sdk-isolation', () => {

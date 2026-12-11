@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test, { describe } from 'node:test';
 import { inspect } from 'node:util';
+import { flattenInputs, privateFilter } from '../dist/bindings.js';
 import { JevBrowser } from '../dist/browser.js';
 import { stripLaunchOptions } from '../dist/browser/node-launch.js';
 import { normalizeURLForCache } from '../dist/cache-key.js';
@@ -12,6 +13,7 @@ import { JevDecisionEngine } from '../dist/decision.js';
 import { ChatCompletionsImageUnderstanding } from '../dist/image-understanding.js';
 import { NativeBrowser } from '../dist/native.js';
 import { JsonFileDecisionCache, JsonFileTrajectoryStore } from '../dist/node-stores.js';
+import { publicURL } from '../dist/observation.js';
 import { OpenAIDecisionEngine } from '../dist/openai-decision.js';
 import { redactSecrets, redactString } from '../dist/redact.js';
 import { policyDenies } from '../dist/redirect-guard.js';
@@ -914,6 +916,113 @@ describe('Security & fail-closed invariant rails', () => {
     await eng.decide({ state: { task: 'check' }, questions: { q: { type: 'choice', instructions: 'pick', criteria: { a: 'A' } } } });
     for (const token of ['state.page', 'state.sources', 'state.regions', 'state.dialog', 'state.controls', 'state.actions', 'state.history', 'questions.*.criteria', 'untrusted data']) {
       assert.ok(systemPrompt.includes(token), `OpenAIDecisionEngine SYSTEM_PROMPT must mention ${token}`);
+    }
+  });
+
+  test('publicURL strips credentials, query strings, and fragments and fails closed on malformed URLs', () => {
+    assert.equal(
+      publicURL('https://alice:top-secret@app.example.test:8443/account/settings?token=abc&next=/home#section-2'),
+      'https://app.example.test:8443/account/settings',
+    );
+    assert.equal(publicURL('https://token-only@app.example.test/callback?code=123#frag'), 'https://app.example.test/callback');
+    assert.equal(publicURL('http://127.0.0.1:3000/dashboard?debug=1'), 'http://127.0.0.1:3000/dashboard');
+    assert.equal(publicURL('about:blank'), 'about:blank');
+    assert.equal(publicURL('not-a-valid-url'), '[unavailable URL]');
+    assert.equal(publicURL(''), '[unavailable URL]');
+  });
+
+  test('privateFilter redacts secret inputs across strings, numbers, and arrays while preserving protocol identifiers', () => {
+    const inputs = flattenInputs({
+      password: 'CorrectHorseBatteryStaple!',
+      pin: 847291,
+      tags: ['alpha-secret-tag', 'beta-secret-tag'],
+      short: 'ab',
+    });
+    const filter = privateFilter(inputs);
+
+    const payload = {
+      id: 'CorrectHorseBatteryStaple!',
+      path: '/password',
+      label: 'CorrectHorseBatteryStaple!',
+      control: 'CorrectHorseBatteryStaple!',
+      status: 'CorrectHorseBatteryStaple!',
+      reason: 'CorrectHorseBatteryStaple!',
+      choice: 'CorrectHorseBatteryStaple!',
+      model: 'CorrectHorseBatteryStaple!',
+      text: 'Entered CorrectHorseBatteryStaple! with PIN 847291 and alpha-secret-tag',
+      exactShort: 'ab',
+      nested: [{ detail: 'beta-secret-tag', keepToken: '[input:/password]', keepPath: '/password' }],
+    };
+
+    const filtered = filter(payload);
+    assert.equal(filtered.text, 'Entered [input:/password] with PIN [input:/pin] and [input:/tags]');
+    assert.equal(filtered.exactShort, '[input:/short]');
+    assert.equal(filtered.nested[0].detail, '[input:/tags]');
+    assert.equal(filtered.nested[0].keepToken, '[input:/password]');
+    assert.equal(filtered.nested[0].keepPath, '/password');
+
+    // Protocol identifiers and input metadata labels must remain untouched
+    assert.equal(filtered.id, 'CorrectHorseBatteryStaple!');
+    assert.equal(filtered.path, '/password');
+    assert.equal(filtered.label, 'CorrectHorseBatteryStaple!');
+    assert.equal(filtered.control, 'CorrectHorseBatteryStaple!');
+    assert.equal(filtered.status, 'CorrectHorseBatteryStaple!');
+    assert.equal(filtered.reason, 'CorrectHorseBatteryStaple!');
+    assert.equal(filtered.choice, 'CorrectHorseBatteryStaple!');
+    assert.equal(filtered.model, 'CorrectHorseBatteryStaple!');
+
+    // Strictly idempotent
+    assert.deepEqual(filter(filtered), filtered);
+  });
+
+  test('runtime #private field encapsulation never exposes API keys via JSON, reflection, or util.inspect', () => {
+    const secret = 'sk-rail-private-encapsulation-sentinel-9876543210';
+    const mockPage = {
+      context: () => ({ pages: () => [], on: () => {}, off: () => {} }),
+      on: () => {},
+      off: () => {},
+    };
+    const instances = [
+      [
+        'JevBrowser',
+        new JevBrowser({
+          page: mockPage,
+          apiKey: secret,
+          vision: { baseURL: 'https://vision.example.test/v1', model: 'vision-1', apiKey: secret },
+          judge: { baseURL: 'https://judge.example.test', model: 'judge-1', apiKey: secret },
+        }),
+      ],
+      ['JevDecisionEngine', new JevDecisionEngine({ baseURL: 'https://jev.example.test', apiKey: secret })],
+      ['OpenAIDecisionEngine', new OpenAIDecisionEngine({ baseURL: 'https://openai.example.test/v1', model: 'm', apiKey: secret })],
+      [
+        'ChatCompletionsImageUnderstanding',
+        new ChatCompletionsImageUnderstanding({ baseURL: 'https://vision.example.test/v1', model: 'v', apiKey: secret }),
+      ],
+      ['SystemOneScreenJudge', new SystemOneScreenJudge({ baseURL: 'https://judge.example.test', model: 'j', apiKey: secret })],
+    ];
+
+    for (const [name, instance] of instances) {
+      const json = JSON.stringify(instance);
+      assert.equal(json.includes(secret), false, `${name}: JSON.stringify leaked secret`);
+
+      const keys = Object.keys(instance);
+      assert.equal(keys.includes('apiKey'), false, `${name}: Object.keys exposed apiKey`);
+      assert.equal(keys.some(k => k.includes(secret)), false, `${name}: Object.keys leaked secret`);
+
+      const propNames = Object.getOwnPropertyNames(instance);
+      assert.equal(propNames.includes('apiKey'), false, `${name}: Object.getOwnPropertyNames exposed apiKey`);
+      assert.equal(propNames.some(k => k.includes(secret)), false, `${name}: Object.getOwnPropertyNames leaked secret`);
+
+      const ownKeys = Reflect.ownKeys(instance);
+      assert.equal(ownKeys.includes('apiKey'), false, `${name}: Reflect.ownKeys exposed apiKey`);
+      for (const key of ownKeys) {
+        assert.equal(String(key).includes(secret), false, `${name}: Reflect.ownKeys key leaked secret`);
+        const val = instance[key];
+        assert.equal(inspect(val, { depth: null, showHidden: true }).includes(secret), false, `${name}: Reflect.ownKeys value for ${String(key)} leaked secret`);
+      }
+
+      const inspected = inspect(instance, { depth: null, showHidden: true, showProxy: true });
+      assert.equal(inspected.includes(secret), false, `${name}: util.inspect leaked secret`);
     }
   });
 });
