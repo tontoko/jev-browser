@@ -1,7 +1,7 @@
 {
   "limits": {
-    "prod": 600,
-    "test": 750
+    "prod": 500,
+    "test": 550
   },
   "longFile": {}
 }

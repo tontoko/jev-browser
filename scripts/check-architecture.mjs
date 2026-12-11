@@ -32,6 +32,9 @@ const PURE_LEAF_AND_LAB_MODULES = [
   'src/compact.ts',
   'src/cache-key.ts',
   'src/gpu-lab.ts',
+  'src/gpu-lab/launch.ts',
+  'src/gpu-lab/gpu-info.ts',
+  'src/gpu-lab/canvas.ts',
   'src/design-audit.ts',
   'src/perf-audit.ts',
 ];

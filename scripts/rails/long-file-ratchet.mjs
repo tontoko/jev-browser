@@ -2,10 +2,10 @@ import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { trackedFiles } from './source-scanner.mjs';
 
-export const PROD_MAX_LINES = 600;
-export const TEST_MAX_LINES = 750;
+export const PROD_MAX_LINES = 500;
+export const TEST_MAX_LINES = 550;
 
-const CODE_FILE_RE = /^(?:src|test|scripts)\/.*\.[cm]?[jt]s$/;
+const CODE_FILE_RE = /^(?:src|test|scripts|examples)\/.*\.[cm]?[jt]s$/;
 const TEST_FILE_RE = /^test\//;
 
 export function lineLimitForPath(rel, limits = { prod: PROD_MAX_LINES, test: TEST_MAX_LINES }) {
