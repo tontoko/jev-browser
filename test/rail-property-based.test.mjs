@@ -11,7 +11,8 @@ import { OpenAIDecisionEngine } from '../dist/openai-decision.js';
 import { SystemOneScreenJudge, judgeFromScreen } from '../dist/screen-judge.js';
 import { CachedDecisionEngine, MemoryDecisionCache } from '../dist/cache-key.js';
 import { verifyReadback } from '../dist/completion.js';
-import { flattenInputs } from '../dist/bindings.js';
+import { flattenInputs, privateFilter } from '../dist/bindings.js';
+import { publicURL } from '../dist/observation.js';
 
 function createRng(seed) {
   let state = seed >>> 0;
@@ -35,15 +36,15 @@ function randomAlphaNum(rng, minLen, maxLen) {
   return out;
 }
 
-describe('Polku-style deterministic property-based rails (PBT)', () => {
+describe('Deterministic property-based rails (PBT)', () => {
   test('PBT: SafetyPolicy blocks 200 randomized disallowed origins, payment paths, and destructive requests', () => {
     const rng = createRng(0x504f4c4b);
     const policy = {
-      allowedOrigins: ['app.polku.dev', '*.preview.polku.dev'],
+      allowedOrigins: ['app.example.test', '*.preview.example.test'],
       blockedUrlPatterns: ['*checkout*', '*stripe.com*', '*/billing/*'],
       blockedRequests: [{ method: 'DELETE', urlPattern: '**/users/**' }],
     };
-    const evilHosts = ['evil.com', 'polku.dev.attacker.io', 'app.polku.dev.evil.org', '127.0.0.1', 'checkout.stripe.com'];
+    const evilHosts = ['evil.com', 'example.test.attacker.io', 'app.example.test.evil.org', '127.0.0.1', 'checkout.stripe.com'];
     const schemes = ['http://', 'https://', 'HTTP://', 'HTTPS://', 'javascript:', 'file:///', 'data:text/html,'];
 
     for (let i = 0; i < 200; i += 1) {
@@ -54,7 +55,7 @@ describe('Polku-style deterministic property-based rails (PBT)', () => {
       const reason = evaluateSafetyPolicy(policy, { url, isNavigation: true });
       assert.ok(reason, `iteration ${i}: expected block for ${url}`);
 
-      const deleteUrl = `https://app.polku.dev/api/users/${slug}?q=${randomAlphaNum(rng, 2, 6)}`;
+      const deleteUrl = `https://app.example.test/api/users/${slug}?q=${randomAlphaNum(rng, 2, 6)}`;
       assert.ok(evaluateSafetyPolicy(policy, { url: deleteUrl, method: pick(rng, ['DELETE', 'delete', 'Delete']) }));
       assert.equal(evaluateSafetyPolicy(policy, { url: deleteUrl, method: 'GET' }), undefined);
     }
@@ -121,7 +122,8 @@ describe('Polku-style deterministic property-based rails (PBT)', () => {
     for (let i = 0; i < 100; i += 1) {
       const count = 1 + Math.floor(rng() * 25);
       const elements = Array.from({ length: count }, (_, idx) => ({
-        ref: `e${idx + 1}`,
+        id: `e${idx + 1}`,
+        frame: 0,
         role: pick(rng, roles),
         name: `${pick(rng, ['Submit', 'Cancel', 'Next', 'Search'])} ${randomAlphaNum(rng, 3, 14)}`,
         tag: 'button',
@@ -130,7 +132,7 @@ describe('Polku-style deterministic property-based rails (PBT)', () => {
         interactive: true,
       }));
       const snapshot = {
-        url: `https://app.polku.dev/step/${i}`,
+        url: `https://app.example.test/step/${i}`,
         title: `Step ${i}`,
         truncated: false,
         elements,
@@ -140,6 +142,13 @@ describe('Polku-style deterministic property-based rails (PBT)', () => {
       const compactA = formatCompactSnapshot(snapshot);
       const compactB = formatCompactSnapshot(snapshot);
       assert.deepEqual(compactA, compactB, `iteration ${i}: formatCompactSnapshot must be deterministic`);
+      assert.equal(compactA.compact.includes('@undefined'), false, `iteration ${i}: formatCompactSnapshot must never render @undefined`);
+      for (let idx = 0; idx < count; idx += 1) {
+        assert.ok(
+          compactA.compact.includes(`@e${idx + 1} `),
+          `iteration ${i}: formatCompactSnapshot missing @e${idx + 1}`,
+        );
+      }
 
       const fpA = pageFingerprint(snapshot);
       const fpB = pageFingerprint(snapshot);
@@ -400,6 +409,88 @@ describe('Polku-style deterministic property-based rails (PBT)', () => {
       const parsedFromJson = parseTrace(JSON.stringify(valid), { maxSteps });
       assert.deepEqual(parsedFromObj, parsedFromJson, `iteration ${i}: JSON string and object parse must match`);
       assert.equal(parsedFromObj.steps.length, maxSteps);
+    }
+  });
+
+  test('PBT: publicURL strips credentials, queries, and fragments across 150 randomized URLs', () => {
+    const rng = createRng(0x50554255);
+    const schemes = ['https', 'http'];
+    for (let i = 0; i < 150; i += 1) {
+      const scheme = pick(rng, schemes);
+      const user = `u${randomAlphaNum(rng, 4, 10)}`;
+      const pass = `p${randomAlphaNum(rng, 6, 14)}`;
+      const host = `${randomAlphaNum(rng, 3, 8).toLowerCase()}.example.test`;
+      const port = i % 2 === 0 ? `:${2000 + Math.floor(rng() * 40000)}` : '';
+      const pathname = `/${randomAlphaNum(rng, 2, 8)}/${randomAlphaNum(rng, 2, 8)}`;
+      const queryVal = `q${randomAlphaNum(rng, 6, 12)}`;
+      const hashVal = `h${randomAlphaNum(rng, 4, 10)}`;
+      const raw = `${scheme}://${user}:${pass}@${host}${port}${pathname}?token=${queryVal}&k=1#${hashVal}`;
+      const cleaned = publicURL(raw);
+      assert.equal(cleaned, `${scheme}://${host}${port}${pathname}`, `iteration ${i}: unexpected publicURL output`);
+      assert.equal(cleaned.includes(user), false, `iteration ${i}: username leaked`);
+      assert.equal(cleaned.includes(pass), false, `iteration ${i}: password leaked`);
+      assert.equal(cleaned.includes(queryVal), false, `iteration ${i}: query leaked`);
+      assert.equal(cleaned.includes(hashVal), false, `iteration ${i}: fragment leaked`);
+      assert.equal(publicURL(cleaned), cleaned, `iteration ${i}: publicURL must be idempotent`);
+    }
+    assert.equal(publicURL(':::not-a-url:::'), '[unavailable URL]');
+  });
+
+  test('PBT: privateFilter is idempotent, redacts secrets, and preserves protocol identifiers (150 cases)', () => {
+    const rng = createRng(0x50524956);
+    const identifierKeys = ['id', 'path', 'control', 'status', 'reason', 'role', 'tag', 'type', 'key', 'choice', 'model'];
+    for (let i = 0; i < 150; i += 1) {
+      const secretA = `sec-${randomAlphaNum(rng, 8, 16)}`;
+      const secretB = 10000 + Math.floor(rng() * 900000);
+      const inputs = flattenInputs({ token: secretA, pin: secretB });
+      const filter = privateFilter(inputs);
+      const idKey = pick(rng, identifierKeys);
+      const payload = {
+        path: '/token',
+        [idKey]: secretA,
+        label: secretA,
+        body: `value=${secretA} pin=${secretB}`,
+        items: [secretA, String(secretB), { nested: `echo ${secretA}` }],
+      };
+
+      const once = filter(payload);
+      const twice = filter(once);
+      assert.deepEqual(twice, once, `iteration ${i}: privateFilter must be idempotent`);
+      assert.equal(once.body.includes(secretA), false, `iteration ${i}: string secret leaked in body`);
+      assert.equal(once.body.includes(String(secretB)), false, `iteration ${i}: numeric secret leaked in body`);
+      assert.equal(once.items[0], '[input:/token]');
+      assert.equal(once.items[1], '[input:/pin]');
+      assert.equal(once.items[2].nested.includes(secretA), false, `iteration ${i}: nested secret leaked`);
+      assert.equal(once[idKey], secretA, `iteration ${i}: identifier key ${idKey} must be preserved`);
+      assert.equal(once.label, secretA, `iteration ${i}: label alongside path must be preserved`);
+    }
+  });
+
+  test('PBT: policyDenies enforces combined allowedDomains and safetyPolicy across 150 randomized requests', () => {
+    const rng = createRng(0x504f4c44);
+    const policy = {
+      allowedDomains: ['app.example.test', '*.staging.example.test'],
+      safetyPolicy: {
+        allowedOrigins: ['app.example.test', '*.staging.example.test'],
+        blockedUrlPatterns: ['*checkout*', '*/admin/*'],
+        blockedRequests: [{ method: 'DELETE', urlPattern: '**/records/**' }],
+      },
+    };
+    for (let i = 0; i < 150; i += 1) {
+      const slug = randomAlphaNum(rng, 3, 10);
+      const sub = randomAlphaNum(rng, 2, 6).toLowerCase();
+      const allowedUrl = `https://${sub}.staging.example.test/view/${slug}`;
+      assert.equal(policyDenies(policy, { url: allowedUrl, method: 'GET', isNavigation: true }), undefined);
+
+      const disallowedHostUrl = `https://${sub}.evil.example/view/${slug}`;
+      assert.ok(policyDenies(policy, { url: disallowedHostUrl, method: 'GET', isNavigation: true }));
+
+      const blockedPathUrl = `https://app.example.test/${i % 2 === 0 ? 'checkout' : 'admin'}/${slug}`;
+      assert.ok(policyDenies(policy, { url: blockedPathUrl, method: 'GET', isNavigation: true }));
+
+      const deleteUrl = `https://app.example.test/api/records/${slug}`;
+      assert.ok(policyDenies(policy, { url: deleteUrl, method: 'DELETE', isNavigation: false }));
+      assert.equal(policyDenies(policy, { url: deleteUrl, method: 'GET', isNavigation: false }), undefined);
     }
   });
 });

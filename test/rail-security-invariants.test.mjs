@@ -3,8 +3,12 @@ import { mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test, { describe } from 'node:test';
+import { inspect } from 'node:util';
+import { flattenInputs, privateFilter } from '../dist/bindings.js';
+import { JevBrowser } from '../dist/browser.js';
 import { JevDecisionEngine } from '../dist/decision.js';
 import { ChatCompletionsImageUnderstanding } from '../dist/image-understanding.js';
+import { publicURL } from '../dist/observation.js';
 import { OpenAIDecisionEngine } from '../dist/openai-decision.js';
 import { redactSecrets, redactString } from '../dist/redact.js';
 import { policyDenies } from '../dist/redirect-guard.js';
@@ -17,10 +21,10 @@ import {
 import { SystemOneScreenJudge } from '../dist/screen-judge.js';
 import { formatTraceFailure, replayTrace, sanitizeFailure } from '../dist/trace.js';
 
-describe('Polku-style security & fail-closed invariant rails', () => {
+describe('Security & fail-closed invariant rails', () => {
   test('SafetyPolicy fails closed on disallowed origins, uppercase schemes, userinfo tricks, and dangerous schemes', () => {
     const policy = {
-      allowedOrigins: ['app.polku.dev', '*.staging.polku.dev'],
+      allowedOrigins: ['app.example.test', '*.staging.example.test'],
       blockedUrlPatterns: ['*checkout*', '*stripe.com*', '*/billing/*'],
       blockedRequests: [
         { method: 'DELETE', urlPattern: '**/account**', reason: 'Destructive account deletion blocked.' },
@@ -28,23 +32,23 @@ describe('Polku-style security & fail-closed invariant rails', () => {
       ],
     };
 
-    assert.equal(evaluateSafetyPolicy(policy, { url: 'https://app.polku.dev/dashboard', isNavigation: true }), undefined);
-    assert.equal(evaluateSafetyPolicy(policy, { url: 'https://pr-42.staging.polku.dev/lessons', isNavigation: true }), undefined);
+    assert.equal(evaluateSafetyPolicy(policy, { url: 'https://app.example.test/dashboard', isNavigation: true }), undefined);
+    assert.equal(evaluateSafetyPolicy(policy, { url: 'https://pr-42.staging.example.test/lessons', isNavigation: true }), undefined);
     assert.equal(evaluateSafetyPolicy(policy, { url: 'about:blank', isNavigation: true }), undefined);
 
     const mustBlockNavigations = [
       'https://evil.example/login',
       'HTTP://evil.example/login',
-      'HTTPS://app.polku.dev@evil.example/',
-      'https://app.polku.dev.evil.example/',
-      'https://app.polku.dev/checkout/session',
-      'https://app.polku.dev/%63heckout/session',
-      'https://app.polku.dev/%2563heckout/session',
+      'HTTPS://app.example.test@evil.example/',
+      'https://app.example.test.evil.example/',
+      'https://app.example.test/checkout/session',
+      'https://app.example.test/%63heckout/session',
+      'https://app.example.test/%2563heckout/session',
       'https://checkout.stripe.com/c/pay/cs_live_123',
       'javascript:alert(1)',
       'data:text/html,<script>alert(1)</script>',
       'file:///etc/passwd',
-      'ftp://app.polku.dev/secret',
+      'ftp://app.example.test/secret',
       'not-a-valid-url',
     ];
     for (const url of mustBlockNavigations) {
@@ -52,19 +56,19 @@ describe('Polku-style security & fail-closed invariant rails', () => {
       assert.ok(typeof reason === 'string' && reason.length > 0, `expected navigation to be blocked: ${url}`);
     }
 
-    assert.ok(evaluateSafetyPolicy(policy, { url: 'https://app.polku.dev/api/account/123', method: 'delete' }));
-    assert.ok(evaluateSafetyPolicy(policy, { url: 'https://app.polku.dev/api/%61ccount/123', method: 'DELETE' }));
-    assert.equal(evaluateSafetyPolicy(policy, { url: 'https://app.polku.dev/api/account/123', method: 'GET' }), undefined);
-    assert.ok(evaluateSafetyPolicy(policy, { url: 'https://app.polku.dev/settings/withdraw', method: 'post' }));
+    assert.ok(evaluateSafetyPolicy(policy, { url: 'https://app.example.test/api/account/123', method: 'delete' }));
+    assert.ok(evaluateSafetyPolicy(policy, { url: 'https://app.example.test/api/%61ccount/123', method: 'DELETE' }));
+    assert.equal(evaluateSafetyPolicy(policy, { url: 'https://app.example.test/api/account/123', method: 'GET' }), undefined);
+    assert.ok(evaluateSafetyPolicy(policy, { url: 'https://app.example.test/settings/withdraw', method: 'post' }));
   });
 
   test('matchesAllowedDomain rejects malformed URLs, prefix spoofing, and userinfo spoofing', () => {
-    assert.equal(matchesAllowedDomain('https://polku.dev/home', ['polku.dev']), true);
-    assert.equal(matchesAllowedDomain('https://sub.polku.dev/home', ['*.polku.dev']), true);
-    assert.equal(matchesAllowedDomain('https://evilpolku.dev/home', ['*.polku.dev']), false);
-    assert.equal(matchesAllowedDomain('https://polku.dev.evil.com/', ['polku.dev']), false);
-    assert.equal(matchesAllowedDomain('https://polku.dev@evil.com/', ['polku.dev']), false);
-    assert.equal(matchesAllowedDomain('not-a-url', ['polku.dev']), false);
+    assert.equal(matchesAllowedDomain('https://example.test/home', ['example.test']), true);
+    assert.equal(matchesAllowedDomain('https://sub.example.test/home', ['*.example.test']), true);
+    assert.equal(matchesAllowedDomain('https://evilexample.test/home', ['*.example.test']), false);
+    assert.equal(matchesAllowedDomain('https://example.test.evil.com/', ['example.test']), false);
+    assert.equal(matchesAllowedDomain('https://example.test@evil.com/', ['example.test']), false);
+    assert.equal(matchesAllowedDomain('not-a-url', ['example.test']), false);
   });
 
   test('redactString & redactSecrets mask all supported token classes and handle circular objects safely', () => {
@@ -381,6 +385,113 @@ describe('Polku-style security & fail-closed invariant rails', () => {
     for (const secret of secrets) {
       assert.equal(JSON.stringify(result).includes(secret), false, `secret leaked in replayTrace result: ${secret}`);
       assert.equal(result.formattedFailure.includes(secret), false, `secret leaked in replayTrace formattedFailure: ${secret}`);
+    }
+  });
+
+  test('publicURL strips credentials, query strings, and fragments and fails closed on malformed URLs', () => {
+    assert.equal(
+      publicURL('https://alice:top-secret@app.example.test:8443/account/settings?token=abc&next=/home#section-2'),
+      'https://app.example.test:8443/account/settings',
+    );
+    assert.equal(publicURL('https://token-only@app.example.test/callback?code=123#frag'), 'https://app.example.test/callback');
+    assert.equal(publicURL('http://127.0.0.1:3000/dashboard?debug=1'), 'http://127.0.0.1:3000/dashboard');
+    assert.equal(publicURL('about:blank'), 'about:blank');
+    assert.equal(publicURL('not-a-valid-url'), '[unavailable URL]');
+    assert.equal(publicURL(''), '[unavailable URL]');
+  });
+
+  test('privateFilter redacts secret inputs across strings, numbers, and arrays while preserving protocol identifiers', () => {
+    const inputs = flattenInputs({
+      password: 'CorrectHorseBatteryStaple!',
+      pin: 847291,
+      tags: ['alpha-secret-tag', 'beta-secret-tag'],
+      short: 'ab',
+    });
+    const filter = privateFilter(inputs);
+
+    const payload = {
+      id: 'CorrectHorseBatteryStaple!',
+      path: '/password',
+      label: 'CorrectHorseBatteryStaple!',
+      control: 'CorrectHorseBatteryStaple!',
+      status: 'CorrectHorseBatteryStaple!',
+      reason: 'CorrectHorseBatteryStaple!',
+      choice: 'CorrectHorseBatteryStaple!',
+      model: 'CorrectHorseBatteryStaple!',
+      text: 'Entered CorrectHorseBatteryStaple! with PIN 847291 and alpha-secret-tag',
+      exactShort: 'ab',
+      nested: [{ detail: 'beta-secret-tag', keepToken: '[input:/password]', keepPath: '/password' }],
+    };
+
+    const filtered = filter(payload);
+    assert.equal(filtered.text, 'Entered [input:/password] with PIN [input:/pin] and [input:/tags]');
+    assert.equal(filtered.exactShort, '[input:/short]');
+    assert.equal(filtered.nested[0].detail, '[input:/tags]');
+    assert.equal(filtered.nested[0].keepToken, '[input:/password]');
+    assert.equal(filtered.nested[0].keepPath, '/password');
+
+    // Protocol identifiers and input metadata labels must remain untouched
+    assert.equal(filtered.id, 'CorrectHorseBatteryStaple!');
+    assert.equal(filtered.path, '/password');
+    assert.equal(filtered.label, 'CorrectHorseBatteryStaple!');
+    assert.equal(filtered.control, 'CorrectHorseBatteryStaple!');
+    assert.equal(filtered.status, 'CorrectHorseBatteryStaple!');
+    assert.equal(filtered.reason, 'CorrectHorseBatteryStaple!');
+    assert.equal(filtered.choice, 'CorrectHorseBatteryStaple!');
+    assert.equal(filtered.model, 'CorrectHorseBatteryStaple!');
+
+    // Strictly idempotent
+    assert.deepEqual(filter(filtered), filtered);
+  });
+
+  test('runtime #private field encapsulation never exposes API keys via JSON, reflection, or util.inspect', () => {
+    const secret = 'sk-rail-private-encapsulation-sentinel-9876543210';
+    const mockPage = {
+      context: () => ({ pages: () => [], on: () => {}, off: () => {} }),
+      on: () => {},
+      off: () => {},
+    };
+    const instances = [
+      [
+        'JevBrowser',
+        new JevBrowser({
+          page: mockPage,
+          apiKey: secret,
+          vision: { baseURL: 'https://vision.example.test/v1', model: 'vision-1', apiKey: secret },
+          judge: { baseURL: 'https://judge.example.test', model: 'judge-1', apiKey: secret },
+        }),
+      ],
+      ['JevDecisionEngine', new JevDecisionEngine({ baseURL: 'https://jev.example.test', apiKey: secret })],
+      ['OpenAIDecisionEngine', new OpenAIDecisionEngine({ baseURL: 'https://openai.example.test/v1', model: 'm', apiKey: secret })],
+      [
+        'ChatCompletionsImageUnderstanding',
+        new ChatCompletionsImageUnderstanding({ baseURL: 'https://vision.example.test/v1', model: 'v', apiKey: secret }),
+      ],
+      ['SystemOneScreenJudge', new SystemOneScreenJudge({ baseURL: 'https://judge.example.test', model: 'j', apiKey: secret })],
+    ];
+
+    for (const [name, instance] of instances) {
+      const json = JSON.stringify(instance);
+      assert.equal(json.includes(secret), false, `${name}: JSON.stringify leaked secret`);
+
+      const keys = Object.keys(instance);
+      assert.equal(keys.includes('apiKey'), false, `${name}: Object.keys exposed apiKey`);
+      assert.equal(keys.some(k => k.includes(secret)), false, `${name}: Object.keys leaked secret`);
+
+      const propNames = Object.getOwnPropertyNames(instance);
+      assert.equal(propNames.includes('apiKey'), false, `${name}: Object.getOwnPropertyNames exposed apiKey`);
+      assert.equal(propNames.some(k => k.includes(secret)), false, `${name}: Object.getOwnPropertyNames leaked secret`);
+
+      const ownKeys = Reflect.ownKeys(instance);
+      assert.equal(ownKeys.includes('apiKey'), false, `${name}: Reflect.ownKeys exposed apiKey`);
+      for (const key of ownKeys) {
+        assert.equal(String(key).includes(secret), false, `${name}: Reflect.ownKeys key leaked secret`);
+        const val = instance[key];
+        assert.equal(inspect(val, { depth: null, showHidden: true }).includes(secret), false, `${name}: Reflect.ownKeys value for ${String(key)} leaked secret`);
+      }
+
+      const inspected = inspect(instance, { depth: null, showHidden: true, showProxy: true });
+      assert.equal(inspected.includes(secret), false, `${name}: util.inspect leaked secret`);
     }
   });
 });
