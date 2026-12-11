@@ -20,7 +20,7 @@ import { engine, fixtureBrowser } from './helpers.mjs';
 
 async function connectMcp(t, core, options = {}) {
   const server = createMcpServer(core, options);
-  const client = new Client({ name: 'polku-prod', version: '1' });
+  const client = new Client({ name: 'jev-prod', version: '1' });
   const [ct, st] = InMemoryTransport.createLinkedPair();
   t.after(async () => { await client.close(); await server.close(); });
   await server.connect(st);
@@ -74,7 +74,7 @@ test('strictHeal separates HEALED from PASS, emits Playwright diff patch, and re
   assert.match(healed.replay.heals[0].playwrightPatch.after, /Confirm Booking/);
   assert.ok(healed.designAudit, 'postAuditPreset should attach mobile-one-hand designAudit');
 
-  const html = renderRunReportHtml(healed, { title: 'Polku CI Report' });
+  const html = renderRunReportHtml(healed, { title: 'Jev CI Report' });
   assert.match(html, /HEALED Locator Diff Patches/);
   assert.match(html, /Save Booking/);
   assert.match(html, /Confirm Booking/);

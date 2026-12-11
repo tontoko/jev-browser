@@ -9,7 +9,7 @@ import type { BrowserLaunchOptions } from './types.js';
 import type { Command } from './commands.js';
 import { sameCapabilities, type Capability } from './capabilities.js';
 
-export const descriptorSchema = z.object({ name: z.string(), cwd: z.string(), pid: z.number().int().positive(), port: z.number().int().min(1).max(65535), token: z.string().regex(/^[0-9a-f]{64}$/), createdAt: z.string(), optionsHash: z.string().regex(/^[0-9a-f]{64}$/).optional() });
+const descriptorSchema = z.object({ name: z.string(), cwd: z.string(), pid: z.number().int().positive(), port: z.number().int().min(1).max(65535), token: z.string().regex(/^[0-9a-f]{64}$/), createdAt: z.string(), optionsHash: z.string().regex(/^[0-9a-f]{64}$/).optional() });
 function canonical(value: unknown): unknown {
   if (Array.isArray(value)) return value.map(canonical);
   if (value && typeof value === 'object') return Object.fromEntries(Object.entries(value).filter(([, v]) => v !== undefined && typeof v !== 'function').sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0).map(([k, v]) => [k, canonical(v)]));
@@ -21,7 +21,7 @@ export function launchOptionsHash(options: BrowserLaunchOptions, capabilities: r
   const fixed = { ...rest, ...(vision && typeof vision === 'object' && !('describe' in vision) ? { vision: { ...vision, apiKey: undefined } } : {}) };
   return createHash('sha256').update(JSON.stringify(canonical({ ...fixed, capabilities: [...capabilities].sort() }))).digest('hex');
 }
-export function sessionRoot(): string { return resolve(process.env.JEV_SESSION_DIR ?? join(tmpdir(), `jev-browser-${process.getuid?.() ?? 'user'}`)); }
+function sessionRoot(): string { return resolve(process.env.JEV_SESSION_DIR ?? join(tmpdir(), `jev-browser-${process.getuid?.() ?? 'user'}`)); }
 export function sessionDirectory(name: string): string {
   if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(name)) throw new BrowserError('INVALID_ARGUMENT', 'Session names must be 1–64 letters, digits, underscores or hyphens.');
   const namespace = createHash('sha256').update(resolve(process.cwd())).digest('hex').slice(0, 16);

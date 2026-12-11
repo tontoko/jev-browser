@@ -123,7 +123,7 @@ export class JevDecisionEngine implements DecisionEngine {
     compression: false;
     fetch?: DecisionFetch;
   };
-  private clientPromise?: Promise<TypeSafeClientLike>;
+  #clientPromise?: Promise<TypeSafeClientLike>;
   constructor(options: JevOptions = {}) {
     const rawBase = setting(options.baseURL) ?? setting(process.env.JEV_BASE_URL) ?? hostedOrigin;
     const url = validateEndpointURL(rawBase, { label: 'decision', allowPlaintextHttp: true });
@@ -158,7 +158,7 @@ export class JevDecisionEngine implements DecisionEngine {
     const start = performance.now();
     let raw: unknown;
     try {
-      const client = await (this.clientPromise ??= import('@typesafe-ai/sdk').then(
+      const client = await (this.#clientPromise ??= import('@typesafe-ai/sdk').then(
         ({ TypeSafeClient }) => new TypeSafeClient(this.#clientConfig) as unknown as TypeSafeClientLike,
         error => { throw new BrowserError('CONFIG', 'JevDecisionEngine requires @typesafe-ai/sdk (npm install @typesafe-ai/sdk) or switch to provider: "openai".', { cause: error }); },
       ));

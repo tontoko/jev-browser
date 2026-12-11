@@ -276,7 +276,7 @@ export async function executeCapturedOp(
   return { status: 'executed', plan: structuredClone(plan), url: publicURL(host.page().url()) };
 }
 
-export async function executePlanOp(host: ActionExecutionHost, id: string, operation: Operation): Promise<ActResult> {
+async function executePlanOp(host: ActionExecutionHost, id: string, operation: Operation): Promise<ActResult> {
   const pending = host.getPending();
   if (!pending || pending.plan.id !== id) {
     throw new BrowserError('STALE_PLAN', 'This plan is expired, consumed, or belongs to a different browser session. Observe again.');

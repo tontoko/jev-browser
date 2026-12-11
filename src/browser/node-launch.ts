@@ -2,11 +2,29 @@ import { BrowserError, launchError } from '../errors.js';
 import { gpuLaunchArgs } from '../gpu-lab.js';
 import { assertPlaywrightCore } from '../playwright-core-version.js';
 import { checkStorageStateFreshness } from '../safety-policy.js';
+import { redactLaunchEvidence } from '../screen.js';
 import type { BrowserLaunchOptions, BrowserOptions } from '../types.js';
+import type { LaunchCoreMeta } from './runtime-adapters.js';
+
+export function stripLaunchOptions(options: BrowserLaunchOptions): Omit<BrowserOptions, 'page'> {
+  const {
+    cdpHeaders: _cdpHeaders,
+    cdpEndpoint: _cdpEndpoint,
+    wsEndpoint: _wsEndpoint,
+    storageState: _storageState,
+    contextOptions: _contextOptions,
+    launchOptions: _launchOptions,
+    userDataDir: _userDataDir,
+    headless: _headless,
+    browser: _browser,
+    ...coreOptions
+  } = options;
+  return coreOptions;
+}
 
 export async function launchBrowser<T>(
   options: BrowserLaunchOptions,
-  createCore: (coreOptions: BrowserOptions, cleanup: () => Promise<void>) => Promise<T>,
+  createCore: (coreOptions: BrowserOptions, cleanup: () => Promise<void>, meta?: LaunchCoreMeta) => Promise<T>,
 ): Promise<T> {
   assertPlaywrightCore();
   if ([options.userDataDir, options.cdpEndpoint, options.wsEndpoint].filter(Boolean).length > 1) {
@@ -33,6 +51,11 @@ export async function launchBrowser<T>(
       );
     }
   }
+  const coreBase = stripLaunchOptions(options);
+  const launchMeta: LaunchCoreMeta = {
+    browserEngine: name as 'chromium' | 'firefox' | 'webkit',
+    launchEvidence: redactLaunchEvidence(options),
+  };
   const contextOptions = {
     ...options.contextOptions,
     ...(options.storageState ? { storageState: options.storageState } : {}),
@@ -47,7 +70,11 @@ export async function launchBrowser<T>(
     );
     try {
       const page = context.pages()[0] ?? (await context.newPage());
-      return await createCore({ ...options, captureDialogs: options.captureDialogs ?? true, page }, () => context.close());
+      return await createCore(
+        { ...coreBase, captureDialogs: coreBase.captureDialogs ?? true, page },
+        () => context.close(),
+        launchMeta,
+      );
     } catch (error) {
       await context.close();
       throw error;
@@ -82,7 +109,11 @@ export async function launchBrowser<T>(
     }
     const context = existing ?? (await browser.newContext(contextOptions));
     const page = (attached && context.pages()[0]) || (await context.newPage());
-    return await createCore({ ...options, captureDialogs: options.captureDialogs ?? true, page }, () => browser.close());
+    return await createCore(
+      { ...coreBase, captureDialogs: coreBase.captureDialogs ?? true, page },
+      () => browser.close(),
+      launchMeta,
+    );
   } catch (error) {
     await browser.close();
     throw error;

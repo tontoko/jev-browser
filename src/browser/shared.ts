@@ -72,7 +72,7 @@ export interface ResolvedTrajectoryConfig {
 
 export const SETTLE_GRACE_MS = 1_000;
 export const MAX_CONTINUATIONS = 32;
-export const OBSERVATION_HARD_LIMITS: Readonly<Limits> = Object.freeze({
+const OBSERVATION_HARD_LIMITS: Readonly<Limits> = Object.freeze({
   maxElements: 1000,
   maxTexts: 2000,
   maxCandidates: 2000,
@@ -169,7 +169,7 @@ export function positiveInteger(value: number, name: string): number {
   return value;
 }
 
-export const plainObject = (value: unknown): value is Record<string, RunValue> =>
+const plainObject = (value: unknown): value is Record<string, RunValue> =>
   !!value && typeof value === 'object' && !Array.isArray(value) && [Object.prototype, null].includes(Object.getPrototypeOf(value));
 
 export function mergeRunValues(

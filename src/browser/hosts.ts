@@ -121,6 +121,7 @@ export async function withScopedRef<T>(
 export interface BrowserHostAdapterSource {
   page: () => Page;
   options: BrowserOptions;
+  launchEvidence?: Record<string, unknown>;
   screenOnly: boolean;
   startedAt: string;
   nativeBrowser: NativeBrowser;
@@ -157,6 +158,7 @@ export function createScreenHost(src: BrowserHostAdapterSource): ScreenOpsHost {
   return {
     page: src.page,
     options: src.options,
+    launchEvidence: src.launchEvidence,
     screenOnly: src.screenOnly,
     startedAt: src.startedAt,
     nativeBrowser: src.nativeBrowser,

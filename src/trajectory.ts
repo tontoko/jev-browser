@@ -3,6 +3,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { inputBindings } from './actions.js';
 import { flattenInputs, inputAction } from './bindings.js';
 import { normalizeTextForCache, normalizeURLForCache, normalizedCacheKey, type CacheNormalizeOptions } from './cache-key.js';
+import { redactString } from './redact.js';
 import type { Captured } from './observation.js';
 import type { ActionKind, ActionPlan, ActResult, ElementInfo, GroundedAction, RunHostLike, RunOptions, RunResult, RunVerification, Snapshot } from './types.js';
 import { formatLocatorPatch, repairStepTarget, type HealEvent, type TrajectoryRepairOptions } from './trajectory/repair.js';
@@ -87,18 +88,18 @@ export function extractTrajectory(
             locator: {
               frame: target.frame,
               role: target.role,
-              name: normalizeTextForCache(target.name, normalizeOptions),
+              name: redactString(normalizeTextForCache(target.name, normalizeOptions)),
               tag: target.tag,
               ...(target.inputType ? { inputType: target.inputType } : {}),
-              ...(target.fieldName ? { fieldName: target.fieldName } : {}),
-              ...(target.formName ? { formName: normalizeTextForCache(target.formName, normalizeOptions) } : {}),
-              ...(target.context ? { context: normalizeTextForCache(target.context, normalizeOptions) } : {}),
+              ...(target.fieldName ? { fieldName: redactString(target.fieldName) } : {}),
+              ...(target.formName ? { formName: redactString(normalizeTextForCache(target.formName, normalizeOptions)) } : {}),
+              ...(target.context ? { context: redactString(normalizeTextForCache(target.context, normalizeOptions)) } : {}),
             },
           }
         : {}),
       ...(action.valueKey !== undefined ? { valueKey: action.valueKey } : {}),
-      ...(action.option ? { option: { label: action.option.label, value: action.option.value } } : {}),
-      ...(action.optionIndices?.length && target?.options ? { options: action.optionIndices.map(idx => target.options!.find(o => o.index === idx)).filter((o): o is NonNullable<typeof o> => Boolean(o)).map(o => ({ label: o.label, value: o.value })) } : {}),
+      ...(action.option ? { option: { label: redactString(action.option.label), value: redactString(action.option.value) } } : {}),
+      ...(action.optionIndices?.length && target?.options ? { options: action.optionIndices.map(idx => target.options!.find(o => o.index === idx)).filter((o): o is NonNullable<typeof o> => Boolean(o)).map(o => ({ label: redactString(o.label), value: redactString(o.value) })) } : {}),
       ...(action.key ? { key: action.key } : {}),
       ...(action.direction ? { direction: action.direction } : {}),
     });
@@ -106,7 +107,7 @@ export function extractTrajectory(
   return {
     version: 1,
     key,
-    instruction,
+    instruction: redactString(instruction),
     startRoute: normalizeURLForCache(startURL, normalizeOptions),
     steps: recorded,
     recordedAt: new Date().toISOString(),

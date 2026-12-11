@@ -19,9 +19,9 @@ before(async()=>{service=await httpServer(async(req,res)=>{
   res.end('<h1>未保存</h1><button onclick="document.querySelector(\'h1\').textContent=\'保存済み\'">保存</button>');
 });});
 after(async()=>{await service?.close();});
-function cli(args,input='') {
+function cli(args,input='',envOverrides={}) {
   return new Promise((resolve,reject)=>{
-    const child=spawn(process.execPath,['dist/cli.js',...args],{cwd:new URL('..',import.meta.url),env:{...process.env,JEV_API_KEY:'test-only',JEV_BASE_URL:service.url},stdio:['pipe','pipe','pipe']});
+    const child=spawn(process.execPath,['dist/cli.js',...args],{cwd:new URL('..',import.meta.url),env:{...process.env,JEV_API_KEY:'test-only',JEV_BASE_URL:service.url,...envOverrides},stdio:['pipe','pipe','pipe']});
     let stdout='',stderr='';child.stdout.on('data',c=>stdout+=c);child.stderr.on('data',c=>stderr+=c);
     // This asserts protocol/termination, not cold browser startup latency on shared CI.
     const timer=setTimeout(()=>{child.kill('SIGKILL');reject(new Error('CLI did not terminate within 30s: '+args[0]+'\n'+stdout+'\n'+stderr));},30000);
@@ -29,7 +29,9 @@ function cli(args,input='') {
   });
 }
 test('CLI help works without launching a browser',async()=>{
-  const result=await cli(['--help']);assert.equal(result.code,0);assert.match(result.stdout,/session/);assert.match(result.stdout,/mcp/);
+  const result=await cli(['--help'],'',{JEV_API_KEY:'',TYPESAFE_API_KEY:''});assert.equal(result.code,0);
+  assert.match(result.stdout,/session/);assert.match(result.stdout,/mcp/);
+  assert.match(result.stdout,/skills get/);assert.match(result.stdout,/export-playwright/);assert.match(result.stdout,/webmcp/);
 });
 test('CLI one-shot snapshot returns clean machine-readable JSON',async()=>{
   const result=await cli(['snapshot','--url',service.url]);assert.equal(result.code,0,result.stderr);
