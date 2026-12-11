@@ -504,11 +504,11 @@ test('CachedDecisionEngine bypasses cache for semantic compare_* and source_* re
       const answers = {};
       for (const [id, q] of Object.entries(req.questions)) {
         if (id.startsWith('compare_')) {
-          const actualLine = q.instructions.split('\n').find(line => line.startsWith('Actual grounded evidence:')) ?? '';
-          const isMatch = actualLine.includes('2026-01-15')
-            || actualLine.includes('09:30')
-            || actualLine.includes('550e8400-e29b-41d4-a716-446655440000')
-            || actualLine.includes('abcdef0123456789abcdef0123456789');
+          const actualEvidence = JSON.stringify(req.state?.page?.comparisons?.[id] ?? {});
+          const isMatch = actualEvidence.includes('2026-01-15')
+            || actualEvidence.includes('09:30')
+            || actualEvidence.includes('550e8400-e29b-41d4-a716-446655440000')
+            || actualEvidence.includes('abcdef0123456789abcdef0123456789');
           answers[id] = { choice: isMatch ? 'equivalent' : 'different', confidence: 0.99 };
         } else if (id.startsWith('source_')) {
           const firstCandidate = Object.keys(q.criteria).find(k => k.startsWith('candidate_')) ?? '__none__';
