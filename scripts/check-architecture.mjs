@@ -177,6 +177,35 @@ function checkRedactionWiring(importGraph, requiredCallers = REDACTION_REQUIRED_
   }
   return violations;
 }
+
+function checkPackageFilesPolicy(files) {
+  const violations = [];
+  if (!Array.isArray(files) || files.length === 0) {
+    return ['package.json#files must be a non-empty array'];
+  }
+  let hasPublicDocsEntry = false;
+  for (const entry of files) {
+    if (typeof entry !== 'string') {
+      violations.push(`package.json#files entry must be a string, got ${typeof entry}`);
+      continue;
+    }
+    const normalized = entry.replace(/^\.\//, '');
+    if (normalized === 'docs' || normalized === 'docs/' || normalized === 'docs/**' || normalized === 'docs/**/*') {
+      violations.push(`package.json#files must not pack docs wholesale (${entry}); use "docs/*.md"`);
+    } else if (/^docs\/(?:plans|superpowers|releases)(?:\/|$)/.test(normalized)) {
+      violations.push(`package.json#files must not pack internal docs path (${entry})`);
+    } else if (/^docs\/[^/]+\.md$/.test(normalized) || normalized === 'docs/*.md') {
+      hasPublicDocsEntry = true;
+    } else if (normalized.startsWith('docs/')) {
+      violations.push(`package.json#files must only include top-level docs/*.md entries, found (${entry})`);
+    }
+  }
+  if (!hasPublicDocsEntry) {
+    violations.push('package.json#files must explicitly include public top-level docs (e.g. "docs/*.md")');
+  }
+  return violations;
+}
+
 function checkCommandContracts(schemas, descriptions) {
   const violations = [];
   const schemaNames = Object.keys(schemas).sort();
@@ -478,6 +507,27 @@ await check('contract-wiring', async () => {
     ).length > 0,
     'mutation check: contract-wiring must fail on fallback descriptions',
   );
+});
+
+await check('package-files-policy', () => {
+  const pkg = JSON.parse(readFileSync(path.join(REPO_ROOT, 'package.json'), 'utf8'));
+  assert.deepEqual(checkPackageFilesPolicy(pkg.files), []);
+
+  const invalidCases = [
+    ['wholesale docs', ['dist', 'docs']],
+    ['wholesale docs slash', ['dist', 'docs/']],
+    ['recursive docs glob', ['dist', 'docs/**']],
+    ['internal plans dir', ['dist', 'docs/*.md', 'docs/plans/']],
+    ['internal superpowers file', ['dist', 'docs/*.md', 'docs/superpowers/specs/design.md']],
+    ['internal releases dir', ['dist', 'docs/*.md', 'docs/releases/0.18.3.md']],
+    ['missing public docs', ['dist', 'README.md']],
+  ];
+  for (const [label, mutatedFiles] of invalidCases) {
+    assert.ok(
+      checkPackageFilesPolicy(mutatedFiles).length > 0,
+      `mutation check (${label}): package-files-policy must reject mutated package.json#files`,
+    );
+  }
 });
 
 if (failures.length > 0) {
