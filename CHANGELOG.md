@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.19.0
+
+- New subpath `@tontoko/jev-browser/trace` adds stateless plain-JSON trace replay (`parseTrace`, `replayTrace`, `diffStates`, `formatTraceFailure`, `sanitizeFailure`, `sanitizeUrl`), `ActorSessionPool` (`single`, `shared-context`, `isolated-context`, `fixed` multi-tab/multi-context replay), and LIFO `TraceFaultScope` (`createFaultScope`) with zero runtime dependency on external model checkers.
+- Decoupled all exported TypeScript decision types from optional `@typesafe-ai/sdk`, upgraded optional `@typesafe-ai/sdk` to `0.7.0` with `compression: false`, and added `--omit=optional` installed declaration verification.
+- Unified fail-closed URL/origin policy, subresource SSRF protection, `redirect: 'error'` on outbound model/judge fetches, native `#private` credential encapsulation, unified secret redaction across CLI/reports/caches/trajectories/SQLite, POSIX `0o600` atomic store writes, and compact-snapshot/prompt untrusted-data framing.
+- Required explicit deterministic oracles (`until`/`expect`/`expectNetwork`) for trajectory replay verification, enforced strict `[0, 1]` score bounds, bypassed cache for semantic assertions, and tightened `__none__` readback checks.
+- Decoupled Node-only runtime modules from `@tontoko/jev-browser/workers`, upgraded static architecture & lint rails to `oxc-parser` AST scanning, and tightened the downward long-file ratchet to 500/550 lines.
+
 ## 0.18.3
 
 - `run` without `values` no longer offers a fill of a quoted value for a field that already holds exactly that value. The observation shows such a field only as `filled`, so it looked the same before and after the fill, and the actor could choose the same fill again until `maxSteps` ran out. The field is read locally, and the value is not sent in the decision request. If the field later changes, the fill is offered again.
