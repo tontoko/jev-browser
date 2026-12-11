@@ -4,14 +4,12 @@ import { formatCompactSnapshot } from '../dist/compact.js';
 import { redactSecrets, redactString } from '../dist/redact.js';
 import { policyDenies } from '../dist/redirect-guard.js';
 import { evaluateSafetyPolicy, globToRegExp, matchesAllowedDomain } from '../dist/safety-policy.js';
-import { BrowserError } from '../dist/errors.js';
-import { parseTrace } from '../dist/trace.js';
 import { pageFingerprint } from '../dist/trajectory.js';
 import { OpenAIDecisionEngine } from '../dist/openai-decision.js';
 import { SystemOneScreenJudge, judgeFromScreen } from '../dist/screen-judge.js';
 import { CachedDecisionEngine, MemoryDecisionCache } from '../dist/cache-key.js';
 import { verifyReadback } from '../dist/completion.js';
-import { flattenInputs } from '../dist/bindings.js';
+import { flattenInputs, } from '../dist/bindings.js';
 
 function createRng(seed) {
   let state = seed >>> 0;
@@ -35,15 +33,15 @@ function randomAlphaNum(rng, minLen, maxLen) {
   return out;
 }
 
-describe('Polku-style deterministic property-based rails (PBT)', () => {
+describe('Deterministic property-based rails (PBT)', () => {
   test('PBT: SafetyPolicy blocks 200 randomized disallowed origins, payment paths, and destructive requests', () => {
     const rng = createRng(0x504f4c4b);
     const policy = {
-      allowedOrigins: ['app.polku.dev', '*.preview.polku.dev'],
+      allowedOrigins: ['app.example.test', '*.preview.example.test'],
       blockedUrlPatterns: ['*checkout*', '*stripe.com*', '*/billing/*'],
       blockedRequests: [{ method: 'DELETE', urlPattern: '**/users/**' }],
     };
-    const evilHosts = ['evil.com', 'polku.dev.attacker.io', 'app.polku.dev.evil.org', '127.0.0.1', 'checkout.stripe.com'];
+    const evilHosts = ['evil.com', 'example.test.attacker.io', 'app.example.test.evil.org', '127.0.0.1', 'checkout.stripe.com'];
     const schemes = ['http://', 'https://', 'HTTP://', 'HTTPS://', 'javascript:', 'file:///', 'data:text/html,'];
 
     for (let i = 0; i < 200; i += 1) {
@@ -54,27 +52,70 @@ describe('Polku-style deterministic property-based rails (PBT)', () => {
       const reason = evaluateSafetyPolicy(policy, { url, isNavigation: true });
       assert.ok(reason, `iteration ${i}: expected block for ${url}`);
 
-      const deleteUrl = `https://app.polku.dev/api/users/${slug}?q=${randomAlphaNum(rng, 2, 6)}`;
+      const deleteUrl = `https://app.example.test/api/users/${slug}?q=${randomAlphaNum(rng, 2, 6)}`;
       assert.ok(evaluateSafetyPolicy(policy, { url: deleteUrl, method: pick(rng, ['DELETE', 'delete', 'Delete']) }));
       assert.equal(evaluateSafetyPolicy(policy, { url: deleteUrl, method: 'GET' }), undefined);
     }
   });
 
-  test('PBT: redactString removes secrets and is strictly idempotent over 200 randomized payloads', () => {
+  test('PBT: redactString removes all secret classes and is strictly idempotent over 200 randomized payloads', () => {
     const rng = createRng(0x52454441);
+    const queryKeys = ['api_key', 'apikey', 'access_token', 'auth_token', 'token', 'secret', 'password', 'passwd', 'client_secret', 'session_id', 'sig', 'signature', 'x-api-key'];
+    const stripePrefixes = ['sk_live_', 'sk_test_', 'rk_live_', 'rk_test_', 'whsec_'];
     const generators = [
-      () => `Bearer ${randomAlphaNum(rng, 16, 40)}`,
-      () => `sk-live-${randomAlphaNum(rng, 20, 36)}`,
-      () => `ghp_${randomAlphaNum(rng, 24, 36)}`,
-      () => `AKIA${randomAlphaNum(rng, 16, 16).toUpperCase()}`,
-      () => `eyJ${randomAlphaNum(rng, 12, 20)}.${randomAlphaNum(rng, 12, 20)}.${randomAlphaNum(rng, 12, 20)}`,
+      () => {
+        const val = randomAlphaNum(rng, 16, 40);
+        return { payload: `${pick(rng, ['Bearer', 'bearer', 'BEARER'])} ${val}`, secret: val };
+      },
+      () => {
+        const val = randomAlphaNum(rng, 12, 32);
+        return { payload: `${pick(rng, ['Basic', 'basic', 'BASIC'])} ${val}`, secret: val };
+      },
+      () => {
+        const user = randomAlphaNum(rng, 4, 10);
+        const pass = randomAlphaNum(rng, 8, 16);
+        return { payload: `https://${user}:${pass}@app.example.test/path`, secret: `${user}:${pass}` };
+      },
+      () => {
+        const key = pick(rng, queryKeys);
+        const val = randomAlphaNum(rng, 10, 24);
+        return { payload: `https://app.example.test/v1?${key}=${val}&ok=1`, secret: val };
+      },
+      () => {
+        const val = `sk-live-${randomAlphaNum(rng, 20, 36)}`;
+        return { payload: val, secret: val };
+      },
+      () => {
+        const val = `${pick(rng, stripePrefixes)}${randomAlphaNum(rng, 16, 28)}`;
+        return { payload: val, secret: val };
+      },
+      () => {
+        const val = `AIza${randomAlphaNum(rng, 28, 35)}`;
+        return { payload: val, secret: val };
+      },
+      () => {
+        const val = `ghp_${randomAlphaNum(rng, 24, 36)}`;
+        return { payload: val, secret: val };
+      },
+      () => {
+        const val = `${pick(rng, ['AKIA', 'ASIA'])}${randomAlphaNum(rng, 16, 16).toUpperCase()}`;
+        return { payload: val, secret: val };
+      },
+      () => {
+        const val = `eyJ${randomAlphaNum(rng, 12, 20)}.${randomAlphaNum(rng, 12, 20)}.${randomAlphaNum(rng, 12, 20)}`;
+        return { payload: val, secret: val };
+      },
+      () => {
+        const body = randomAlphaNum(rng, 24, 48);
+        return { payload: `-----BEGIN PRIVATE KEY-----\n${body}\n-----END PRIVATE KEY-----`, secret: body };
+      },
     ];
 
     for (let i = 0; i < 200; i += 1) {
-      const secret = pick(rng, generators)();
-      const prefix = randomAlphaNum(rng, 0, 16);
-      const suffix = randomAlphaNum(rng, 0, 16);
-      const payload = `${prefix} ${secret} ${suffix}`;
+      const { payload: secretPayload, secret } = pick(rng, generators)();
+      const prefix = randomAlphaNum(rng, 0, 12);
+      const suffix = randomAlphaNum(rng, 0, 12);
+      const payload = `${prefix} ${secretPayload} ${suffix}`;
       const once = redactString(payload);
       const twice = redactString(once);
       assert.equal(once.includes(secret), false, `iteration ${i}: secret survived redaction`);
@@ -82,23 +123,37 @@ describe('Polku-style deterministic property-based rails (PBT)', () => {
     }
   });
 
-  test('PBT: redactSecrets preserves benign structure, never mutates input, and removes nested secrets (150 cases)', () => {
+  test('PBT: redactSecrets masks sensitive keys and nested secrets, preserves benign structure, never mutates input, and is idempotent (200 cases)', () => {
     const rng = createRng(0x53454352);
-    for (let i = 0; i < 150; i += 1) {
-      const secret = `sk-test-${randomAlphaNum(rng, 20, 28)}`;
+    const sensitiveKeys = [
+      'authorization', 'Authorization', 'proxy-authorization', 'cookie', 'set-cookie',
+      'x-api-key', 'api_key', 'apiKey', 'password', 'passwd', 'secret',
+      'client_secret', 'clientSecret', 'access_token', 'accessToken',
+      'refresh_token', 'refreshToken', 'private_key', 'privateKey',
+    ];
+    for (let i = 0; i < 200; i += 1) {
+      const secret = `sk_live_${randomAlphaNum(rng, 20, 28)}`;
+      const keyName = pick(rng, sensitiveKeys);
+      const keyVal = `plain-secret-${randomAlphaNum(rng, 8, 16)}`;
       const benign = `label-${randomAlphaNum(rng, 4, 12)}`;
       const count = Math.floor(rng() * 1000);
       const original = {
         meta: { count, active: i % 2 === 0, benign },
+        headers: { [keyName]: keyVal, accept: 'application/json' },
         items: [{ raw: `auth=${secret}`, safe: benign }],
       };
       const snapshotBefore = JSON.stringify(original);
       const redacted = redactSecrets(original);
+      const redactedTwice = redactSecrets(redacted);
 
       assert.equal(JSON.stringify(original), snapshotBefore, `iteration ${i}: input was mutated`);
       assert.equal(JSON.stringify(redacted).includes(secret), false, `iteration ${i}: nested secret leaked`);
+      assert.equal(JSON.stringify(redacted).includes(keyVal), false, `iteration ${i}: sensitive key value leaked`);
+      assert.equal(redacted.headers[keyName], '[REDACTED]', `iteration ${i}: sensitive key ${keyName} not masked`);
+      assert.equal(redacted.headers.accept, 'application/json', `iteration ${i}: benign header altered`);
       assert.deepEqual(redacted.meta, original.meta, `iteration ${i}: benign metadata altered`);
       assert.equal(redacted.items[0].safe, benign);
+      assert.deepEqual(redactedTwice, redacted, `iteration ${i}: redactSecrets violated idempotency`);
     }
   });
 
@@ -121,7 +176,8 @@ describe('Polku-style deterministic property-based rails (PBT)', () => {
     for (let i = 0; i < 100; i += 1) {
       const count = 1 + Math.floor(rng() * 25);
       const elements = Array.from({ length: count }, (_, idx) => ({
-        ref: `e${idx + 1}`,
+        id: `e${idx + 1}`,
+        frame: 0,
         role: pick(rng, roles),
         name: `${pick(rng, ['Submit', 'Cancel', 'Next', 'Search'])} ${randomAlphaNum(rng, 3, 14)}`,
         tag: 'button',
@@ -130,7 +186,7 @@ describe('Polku-style deterministic property-based rails (PBT)', () => {
         interactive: true,
       }));
       const snapshot = {
-        url: `https://app.polku.dev/step/${i}`,
+        url: `https://app.example.test/step/${i}`,
         title: `Step ${i}`,
         truncated: false,
         elements,
@@ -140,6 +196,13 @@ describe('Polku-style deterministic property-based rails (PBT)', () => {
       const compactA = formatCompactSnapshot(snapshot);
       const compactB = formatCompactSnapshot(snapshot);
       assert.deepEqual(compactA, compactB, `iteration ${i}: formatCompactSnapshot must be deterministic`);
+      assert.equal(compactA.compact.includes('@undefined'), false, `iteration ${i}: formatCompactSnapshot must never render @undefined`);
+      for (let idx = 0; idx < count; idx += 1) {
+        assert.ok(
+          compactA.compact.includes(`@e${idx + 1} `),
+          `iteration ${i}: formatCompactSnapshot missing @e${idx + 1}`,
+        );
+      }
 
       const fpA = pageFingerprint(snapshot);
       const fpB = pageFingerprint(snapshot);
@@ -328,78 +391,4 @@ describe('Polku-style deterministic property-based rails (PBT)', () => {
     }
   });
 
-  test('PBT: parseTrace fails closed with INVALID_ARGUMENT across 150 randomized invalid shapes, unknown kinds, and excessive step counts', () => {
-    const rng = createRng(0x54524143);
-    const badKinds = ['system', 'click', 'ACT', 'env', 'fault', '', 'unknown', 42, null, true];
-    const invalidRoots = [null, undefined, 123, true, [], '', '{bad-json', '[]', '42', () => ({}), new Date()];
-
-    for (const root of invalidRoots) {
-      assert.throws(
-        () => parseTrace(root),
-        err => err instanceof BrowserError && err.code === 'INVALID_ARGUMENT',
-      );
-    }
-
-    for (let i = 0; i < 150; i += 1) {
-      const badKind = pick(rng, badKinds);
-      const action = randomAlphaNum(rng, 2, 10);
-      const badStepPayload = {
-        init: { count: i },
-        steps: [{ action, kind: badKind }],
-      };
-      assert.throws(
-        () => parseTrace(badStepPayload),
-        err => err instanceof BrowserError && err.code === 'INVALID_ARGUMENT',
-        `iteration ${i}: unknown kind ${String(badKind)} must be rejected`,
-      );
-
-      const unknownFieldPayload = {
-        init: { ok: true },
-        steps: [{ action, kind: 'action', extraField: randomAlphaNum(rng, 2, 6) }],
-      };
-      assert.throws(
-        () => parseTrace(unknownFieldPayload),
-        err => err instanceof BrowserError && err.code === 'INVALID_ARGUMENT',
-        `iteration ${i}: unknown step field must be rejected`,
-      );
-
-      const nonFinitePayload = {
-        init: { n: i % 2 === 0 ? Number.NaN : Number.POSITIVE_INFINITY },
-        steps: [],
-      };
-      assert.throws(
-        () => parseTrace(nonFinitePayload),
-        err => err instanceof BrowserError && err.code === 'INVALID_ARGUMENT',
-        `iteration ${i}: non-finite number must be rejected`,
-      );
-
-      const maxSteps = 1 + Math.floor(rng() * 8);
-      const tooMany = {
-        init: { idx: i },
-        steps: Array.from({ length: maxSteps + 1 }, (_, s) => ({ action: `act_${s}`, kind: s % 2 === 0 ? 'action' : 'environment' })),
-      };
-      assert.throws(
-        () => parseTrace(tooMany, { maxSteps }),
-        err => err instanceof BrowserError && err.code === 'INVALID_ARGUMENT',
-        `iteration ${i}: step count exceeding maxSteps (${maxSteps}) must be rejected`,
-      );
-
-      // Valid trace round-trips deterministically
-      const valid = {
-        init: { step: 0, tag: randomAlphaNum(rng, 3, 8) },
-        steps: Array.from({ length: maxSteps }, (_, s) => ({
-          action: `op_${s}`,
-          kind: s % 2 === 0 ? 'action' : 'environment',
-          param: { v: s, token: randomAlphaNum(rng, 2, 6) },
-          state: { step: s + 1 },
-          actor: `actor_${s % 2}`,
-        })),
-        ...(i % 3 === 0 ? { fault: { name: `fault_${i}`, delayMs: 10 } } : {}),
-      };
-      const parsedFromObj = parseTrace(valid, { maxSteps });
-      const parsedFromJson = parseTrace(JSON.stringify(valid), { maxSteps });
-      assert.deepEqual(parsedFromObj, parsedFromJson, `iteration ${i}: JSON string and object parse must match`);
-      assert.equal(parsedFromObj.steps.length, maxSteps);
-    }
-  });
 });

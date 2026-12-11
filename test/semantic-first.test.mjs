@@ -21,7 +21,7 @@ for(const [actual,expected,choice] of [
   const calls=[];
   const engine={async decide(request){
     calls.push(request);
-    assert.ok(request.questions.compare_0.instructions.includes(JSON.stringify(actual)));
+    assert.equal(request.state.page.comparisons.compare_0.text,actual);
     assert.ok(request.questions.compare_0.instructions.includes(JSON.stringify(expected)));
     return {answers:{compare_0:{choice,confidence:0.93}},model:'meaning-fixture'};
   }};
@@ -61,7 +61,7 @@ test('semantic meaning: description-based evidence also preserves preformatted t
       const id=Object.keys(request.questions.source_0.criteria).find(id=>!id.startsWith('__'));
       return {answers:{source_0:{choice:id,confidence:1}}};
     }
-    assert.ok(request.questions.compare_0.instructions.includes(JSON.stringify('line  one')));
+    assert.equal(request.state.page.comparisons.compare_0.text,'line  one');
     return {answers:{compare_0:{choice:'different',confidence:0.93}}};
   }};
   const core=new JevBrowser({page,engine});t.after(async()=>{await core.close();await page.close();});

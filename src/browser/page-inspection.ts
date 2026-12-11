@@ -245,7 +245,7 @@ export async function runPerfAuditOp(
   );
 }
 
-export async function collectDomDiagnostics(page: Page) {
+async function collectDomDiagnostics(page: Page) {
   const frames = page.frames().length;
   const stats = await page.evaluate(() => {
     const dialogs = Array.from(document.querySelectorAll('dialog[open], [role=dialog], [role=alertdialog], [aria-modal=true]')).filter(el => {
