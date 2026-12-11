@@ -72,6 +72,26 @@ const NODE_BUILTIN_SET = new Set(
 
 const FALLBACK_DESCRIPTION_RE = /^Execute native Playwright .+ on the selected browser session\. No model call\.$/;
 
+const INTERNAL_BRAND = ['pol', 'ku'].join('');
+const INTERNAL_BRAND_RE = new RegExp(INTERNAL_BRAND, 'i');
+const PUBLIC_REPO_URL_RE = new RegExp(`github\\.com/${INTERNAL_BRAND}-learning/jev-browser`, 'gi');
+const STANDALONE_OSS_POLICY_DOCS = new Set(['AGENTS.md']);
+
+function checkStandaloneOssBoundary(entries) {
+  const violations = [];
+  for (const { file, content } of entries) {
+    if (INTERNAL_BRAND_RE.test(file)) {
+      violations.push(`${file}: filename contains forbidden internal identifier`);
+    }
+    if (STANDALONE_OSS_POLICY_DOCS.has(file)) continue;
+    const scrubbed = content.replace(PUBLIC_REPO_URL_RE, '');
+    if (INTERNAL_BRAND_RE.test(scrubbed)) {
+      violations.push(`${file}: content contains forbidden internal identifier`);
+    }
+  }
+  return violations;
+}
+
 function isNodeBuiltin(spec) {
   return spec.startsWith('node:') || NODE_BUILTIN_SET.has(spec);
 }
@@ -408,6 +428,23 @@ await check('optional-sdk-isolation', () => {
   }
   const leakedDts = [...dtsFiles].filter(file => sdkImportRe.test(readFileSync(path.join(REPO_ROOT, file), 'utf8')));
   assert.deepEqual(leakedDts, [], `Public .d.ts files must not import optional @typesafe-ai/sdk, found: ${leakedDts.join(', ')}`);
+});
+
+await check('standalone-oss-boundary', () => {
+  const repoEntries = trackedFiles(REPO_ROOT)
+    .filter(file => existsSync(path.join(REPO_ROOT, file)))
+    .map(file => ({ file, content: readFileSync(path.join(REPO_ROOT, file), 'utf8') }));
+  assert.deepEqual(checkStandaloneOssBoundary(repoEntries), []);
+
+  const syntheticLeak = checkStandaloneOssBoundary([
+    { file: `test/${INTERNAL_BRAND}-leak.test.mjs`, content: 'export const ok = true;' },
+    { file: 'src/leak.ts', content: `export const host = 'app.${INTERNAL_BRAND}.dev';` },
+  ]);
+  assert.equal(
+    syntheticLeak.length,
+    2,
+    'mutation check: standalone-oss-boundary must catch leaked filenames and content',
+  );
 });
 
 let commandCount = 0;

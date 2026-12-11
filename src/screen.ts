@@ -41,6 +41,14 @@ export const screenSchema = z.discriminatedUnion('action', [
 ], { error: (issue): string | undefined => issue.code === 'invalid_union' ? 'Expected one of '+[...actions].join(', ')+'.' : undefined });
 export type ScreenRequest = z.infer<typeof screenSchema>;
 export interface ScreenFrame { data: string; mimeType: 'image/png'; capturedAt: string; elapsedMs: number; path?: string }
+export function hashScreenFrames(
+  frames: readonly { data: string; capturedAt: string }[],
+): { capturedAt: string; sha256: string }[] {
+  return frames.map(frame => ({
+    capturedAt: frame.capturedAt,
+    sha256: createHash('sha256').update(Buffer.from(frame.data, 'base64')).digest('hex'),
+  }));
+}
 export interface ScreenResult {
   observationId: string;
   viewport: { width: number; height: number };

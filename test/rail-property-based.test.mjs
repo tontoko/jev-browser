@@ -35,15 +35,15 @@ function randomAlphaNum(rng, minLen, maxLen) {
   return out;
 }
 
-describe('Polku-style deterministic property-based rails (PBT)', () => {
+describe('Deterministic property-based rails (PBT)', () => {
   test('PBT: SafetyPolicy blocks 200 randomized disallowed origins, payment paths, and destructive requests', () => {
     const rng = createRng(0x504f4c4b);
     const policy = {
-      allowedOrigins: ['app.polku.dev', '*.preview.polku.dev'],
+      allowedOrigins: ['app.example.test', '*.preview.example.test'],
       blockedUrlPatterns: ['*checkout*', '*stripe.com*', '*/billing/*'],
       blockedRequests: [{ method: 'DELETE', urlPattern: '**/users/**' }],
     };
-    const evilHosts = ['evil.com', 'polku.dev.attacker.io', 'app.polku.dev.evil.org', '127.0.0.1', 'checkout.stripe.com'];
+    const evilHosts = ['evil.com', 'example.test.attacker.io', 'app.example.test.evil.org', '127.0.0.1', 'checkout.stripe.com'];
     const schemes = ['http://', 'https://', 'HTTP://', 'HTTPS://', 'javascript:', 'file:///', 'data:text/html,'];
 
     for (let i = 0; i < 200; i += 1) {
@@ -54,7 +54,7 @@ describe('Polku-style deterministic property-based rails (PBT)', () => {
       const reason = evaluateSafetyPolicy(policy, { url, isNavigation: true });
       assert.ok(reason, `iteration ${i}: expected block for ${url}`);
 
-      const deleteUrl = `https://app.polku.dev/api/users/${slug}?q=${randomAlphaNum(rng, 2, 6)}`;
+      const deleteUrl = `https://app.example.test/api/users/${slug}?q=${randomAlphaNum(rng, 2, 6)}`;
       assert.ok(evaluateSafetyPolicy(policy, { url: deleteUrl, method: pick(rng, ['DELETE', 'delete', 'Delete']) }));
       assert.equal(evaluateSafetyPolicy(policy, { url: deleteUrl, method: 'GET' }), undefined);
     }
@@ -187,7 +187,7 @@ describe('Polku-style deterministic property-based rails (PBT)', () => {
         interactive: true,
       }));
       const snapshot = {
-        url: `https://app.polku.dev/step/${i}`,
+        url: `https://app.example.test/step/${i}`,
         title: `Step ${i}`,
         truncated: false,
         elements,

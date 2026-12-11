@@ -89,7 +89,7 @@ export interface GoalRunnerHost {
   storeContinuation: (id: string, state: ContinuationState) => void;
 }
 
-export function validateRunOptions(viewFn: (options: OperationOptions) => View, options: RunOptions): void {
+function validateRunOptions(viewFn: (options: OperationOptions) => View, options: RunOptions): void {
   if (isRefScope(options.scope)) {
     throw new BrowserError('INVALID_ARGUMENT', 'run scope must be a CSS selector; a ref expires when the goal changes the page.');
   }

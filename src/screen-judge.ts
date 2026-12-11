@@ -1,7 +1,6 @@
-import { createHash } from 'node:crypto';
 import { BrowserError } from './errors.js';
 import { setting, workersAiModel } from './decision.js';
-import type { ScreenResult } from './screen.js';
+import { hashScreenFrames, type ScreenResult } from './screen.js';
 import { createNoRedirectFetch, validateEndpointURL } from './url-policy.js';
 
 /**
@@ -183,7 +182,7 @@ export async function judgeFromScreen(
     ...(out.model ? { model: out.model } : {}), ...(out.usage ? { usage: out.usage } : {}),
     evidence: {
       observationId: screen.observationId, viewport: { ...screen.viewport }, freshness: 'snapshot',
-      frames: screen.frames.map(frame => ({ capturedAt: frame.capturedAt, sha256: createHash('sha256').update(Buffer.from(frame.data, 'base64')).digest('hex') })),
+      frames: hashScreenFrames(screen.frames),
       page: page.kind, pageChars: content.length, elapsedMs: performance.now() - start,
     },
   };
