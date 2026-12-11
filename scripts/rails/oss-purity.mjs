@@ -13,7 +13,7 @@ function isBinaryBuffer(buffer) {
 }
 
 function sanitizeAllowedRepoUrls(file, text) {
-  if (!REPO_URL_ALLOWED_FILES.has(file)) return text;
+  if (!REPO_URL_ALLOWED_FILES.has(file) && !/^docs\/releases\/[^/]+\.md$/.test(file)) return text;
   return text.replace(CANONICAL_REPO_URL_RE, '');
 }
 

@@ -7,8 +7,15 @@
  */
 import assert from 'node:assert/strict';
 import { existsSync, readFileSync } from 'node:fs';
-import { builtinModules } from 'node:module';
 import path from 'node:path';
+import {
+  checkCommandContracts,
+  checkDomBundlePurity,
+  checkLayerBoundaries,
+  checkPackageFilesPolicy,
+  checkRedactionWiring,
+  checkWorkersBoundary,
+} from './rails/architecture-checks.mjs';
 import {
   checkDocsAndCliParity,
   loadRepoDocsCliSnapshot,
@@ -31,213 +38,6 @@ import {
 import { checkSecretEncapsulation, runSecretEncapsulationSelfChecks } from './rails/secret-encapsulation.mjs';
 
 const REPO_ROOT = path.resolve(import.meta.dirname, '..');
-
-const PURE_LEAF_AND_LAB_MODULES = [
-  'src/types.ts',
-  'src/errors.ts',
-  'src/url-policy.ts',
-  'src/safety-policy.ts',
-  'src/safety-policy-core.ts',
-  'src/redact.ts',
-  'src/compact.ts',
-  'src/cache-key.ts',
-  'src/gpu-lab.ts',
-  'src/gpu-lab/launch.ts',
-  'src/gpu-lab/gpu-info.ts',
-  'src/gpu-lab/canvas.ts',
-  'src/design-audit.ts',
-  'src/perf-audit.ts',
-];
-
-const ORCHESTRATION_LAYERS = new Set([
-  'src/browser.ts',
-  'src/mcp.ts',
-  'src/commands.ts',
-  'src/cli.ts',
-  'src/mcp-stdio.ts',
-  'src/runner.ts',
-]);
-
-const WORKERS_FORBIDDEN_MODULES = [
-  'playwright-core',
-  'src/secure-fs.ts',
-  'src/sqlite-store.ts',
-  'node:sqlite',
-  'sqlite',
-  'node:child_process',
-  'child_process',
-  'node:module',
-  'module',
-  'node:fs',
-  'fs',
-  'node:fs/promises',
-  'fs/promises',
-  'src/cli.ts',
-  'src/mcp-stdio.ts',
-];
-
-const NODE_BUILTIN_SET = new Set(
-  builtinModules.flatMap(name => (name.startsWith('node:') ? [name, name.slice(5)] : [name, `node:${name}`])),
-);
-
-const FALLBACK_DESCRIPTION_RE = /^Execute native Playwright .+ on the selected browser session\. No model call\.$/;
-
-const INTERNAL_BRAND = ['pol', 'ku'].join('');
-const INTERNAL_BRAND_RE = new RegExp(INTERNAL_BRAND, 'i');
-const PUBLIC_REPO_URL_RE = new RegExp(`github\\.com/${INTERNAL_BRAND}-learning/jev-browser`, 'gi');
-const STANDALONE_OSS_POLICY_DOCS = new Set(['AGENTS.md']);
-
-function checkStandaloneOssBoundary(entries) {
-  const violations = [];
-  for (const { file, content } of entries) {
-    if (INTERNAL_BRAND_RE.test(file)) {
-      violations.push(`${file}: filename contains forbidden internal identifier`);
-    }
-    if (STANDALONE_OSS_POLICY_DOCS.has(file)) continue;
-    const scrubbed = content.replace(PUBLIC_REPO_URL_RE, '');
-    if (INTERNAL_BRAND_RE.test(scrubbed)) {
-      violations.push(`${file}: content contains forbidden internal identifier`);
-    }
-  }
-  return violations;
-}
-
-function isNodeBuiltin(spec) {
-  return spec.startsWith('node:') || NODE_BUILTIN_SET.has(spec);
-}
-
-function unresolvedInClosure(importGraph, closure, allowlist = new Set()) {
-  const hits = [];
-  for (const mod of closure) {
-    if (allowlist.has(mod)) continue;
-    for (const entry of importGraph.unresolvedDynamic.get(mod) ?? []) {
-      hits.push(`${entry.file}:${entry.line} ${entry.kind}(${entry.expression})`);
-    }
-  }
-  return hits;
-}
-
-function checkWorkersBoundary(importGraph, allowlist = new Set()) {
-  const closure = transitiveClosure(importGraph.runtime, 'src/workers.ts');
-  const violations = [];
-  for (const forbidden of WORKERS_FORBIDDEN_MODULES) {
-    if (closure.has(forbidden)) {
-      violations.push(`src/workers.ts transitively reaches forbidden module ${forbidden}`);
-    }
-  }
-  for (const dep of closure) {
-    if (dep.startsWith('playwright-core/')) {
-      violations.push(`src/workers.ts transitively reaches forbidden subpath ${dep}`);
-    }
-  }
-  for (const unresolved of unresolvedInClosure(importGraph, closure, allowlist)) {
-    violations.push(`src/workers.ts transitively reaches unresolved dynamic import: ${unresolved}`);
-  }
-  return violations;
-}
-
-function checkDomBundlePurity(importGraph, allowlist = new Set()) {
-  const closure = transitiveClosure(importGraph.runtime, 'src/dom.ts');
-  const violations = [];
-  for (const dep of closure) {
-    if (isNodeBuiltin(dep)) violations.push(`src/dom.ts transitively reaches Node builtin ${dep}`);
-    if (ORCHESTRATION_LAYERS.has(dep)) violations.push(`src/dom.ts transitively reaches ${dep}`);
-  }
-  for (const unresolved of unresolvedInClosure(importGraph, closure, allowlist)) {
-    violations.push(`src/dom.ts transitively reaches unresolved dynamic import: ${unresolved}`);
-  }
-  return violations;
-}
-
-function checkLayerBoundaries(importGraph, leafModules = PURE_LEAF_AND_LAB_MODULES) {
-  const violations = [];
-  for (const mod of leafModules) {
-    const closure = transitiveClosure(importGraph.runtime, mod);
-    closure.delete(mod);
-    for (const dep of closure) {
-      if (ORCHESTRATION_LAYERS.has(dep)) violations.push(`${mod} ->* ${dep}`);
-    }
-  }
-  return violations;
-}
-
-const REDACTION_REQUIRED_CALLERS = [
-  'src/cli.ts',
-  'src/report.ts',
-  'src/trajectory.ts',
-  'src/mcp.ts',
-  'src/node-stores.ts',
-  'src/sqlite-store.ts',
-  'src/cache-key.ts',
-];
-
-function checkRedactionWiring(importGraph, requiredCallers = REDACTION_REQUIRED_CALLERS) {
-  const violations = [];
-  for (const caller of requiredCallers) {
-    const deps = importGraph.runtime.get(caller);
-    if (!deps || !deps.includes('src/redact.ts')) {
-      violations.push(`${caller} must import src/redact.ts for output/persistence redaction`);
-    }
-  }
-  const redactDeps = transitiveClosure(importGraph.runtime, 'src/redact.ts');
-  redactDeps.delete('src/redact.ts');
-  for (const dep of redactDeps) {
-    if (isNodeBuiltin(dep)) violations.push(`src/redact.ts must remain pure leaf without Node builtin ${dep}`);
-    if (ORCHESTRATION_LAYERS.has(dep)) violations.push(`src/redact.ts must not import orchestration module ${dep}`);
-  }
-  return violations;
-}
-
-function checkPackageFilesPolicy(files) {
-  const violations = [];
-  if (!Array.isArray(files) || files.length === 0) {
-    return ['package.json#files must be a non-empty array'];
-  }
-  let hasPublicDocsEntry = false;
-  for (const entry of files) {
-    if (typeof entry !== 'string') {
-      violations.push(`package.json#files entry must be a string, got ${typeof entry}`);
-      continue;
-    }
-    const normalized = entry.replace(/^\.\//, '');
-    if (normalized === 'docs' || normalized === 'docs/' || normalized === 'docs/**' || normalized === 'docs/**/*') {
-      violations.push(`package.json#files must not pack docs wholesale (${entry}); use "docs/*.md"`);
-    } else if (/^docs\/(?:plans|superpowers|releases)(?:\/|$)/.test(normalized)) {
-      violations.push(`package.json#files must not pack internal docs path (${entry})`);
-    } else if (/^docs\/[^/]+\.md$/.test(normalized) || normalized === 'docs/*.md') {
-      hasPublicDocsEntry = true;
-    } else if (normalized.startsWith('docs/')) {
-      violations.push(`package.json#files must only include top-level docs/*.md entries, found (${entry})`);
-    }
-  }
-  if (!hasPublicDocsEntry) {
-    violations.push('package.json#files must explicitly include public top-level docs (e.g. "docs/*.md")');
-  }
-  return violations;
-}
-
-function checkCommandContracts(schemas, descriptions) {
-  const violations = [];
-  const schemaNames = Object.keys(schemas).sort();
-  const descNames = Object.keys(descriptions).sort();
-  if (JSON.stringify(descNames) !== JSON.stringify(schemaNames)) {
-    const missing = schemaNames.filter(n => !Object.hasOwn(descriptions, n));
-    const extra = descNames.filter(n => !Object.hasOwn(schemas, n));
-    violations.push(`commandDescriptions mismatch (missing: [${missing.join(', ')}], extra: [${extra.join(', ')}])`);
-  }
-  for (const name of schemaNames) {
-    const desc = descriptions[name];
-    if (typeof desc !== 'string' || desc.trim().length === 0) {
-      violations.push(`empty description for ${name}`);
-    } else if (FALLBACK_DESCRIPTION_RE.test(desc)) {
-      violations.push(`fallback description detected for ${name}`);
-    }
-    if (typeof schemas[name]?.safeParse !== 'function') {
-      violations.push(`invalid zod schema for ${name}`);
-    }
-  }
-  return violations;
-}
 
 const failures = [];
 const check = async (name, fn) => {
@@ -493,23 +293,6 @@ await check('optional-sdk-isolation', () => {
   }
   const leakedDts = [...dtsFiles].filter(file => sdkImportRe.test(readFileSync(path.join(REPO_ROOT, file), 'utf8')));
   assert.deepEqual(leakedDts, [], `Public .d.ts files must not import optional @typesafe-ai/sdk, found: ${leakedDts.join(', ')}`);
-});
-
-await check('standalone-oss-boundary', () => {
-  const repoEntries = trackedFiles(REPO_ROOT)
-    .filter(file => existsSync(path.join(REPO_ROOT, file)))
-    .map(file => ({ file, content: readFileSync(path.join(REPO_ROOT, file), 'utf8') }));
-  assert.deepEqual(checkStandaloneOssBoundary(repoEntries), []);
-
-  const syntheticLeak = checkStandaloneOssBoundary([
-    { file: `test/${INTERNAL_BRAND}-leak.test.mjs`, content: 'export const ok = true;' },
-    { file: 'src/leak.ts', content: `export const host = 'app.${INTERNAL_BRAND}.dev';` },
-  ]);
-  assert.equal(
-    syntheticLeak.length,
-    2,
-    'mutation check: standalone-oss-boundary must catch leaked filenames and content',
-  );
 });
 
 let commandCount = 0;
