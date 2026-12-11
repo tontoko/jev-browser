@@ -190,8 +190,12 @@ export class JevBrowser {
       getPreviousPerfAudit: () => this.previousPerfAudit, setPreviousPerfAudit: result => { this.previousPerfAudit = result; },
       assertSemanticBatch: (requests, options) => this.assertSemanticBatch(requests, options),
       designAudit: options => this.designAudit(options), screenJudge: (request, options) => this.screenJudge(request, options),
-      storeContinuation: (id, state) => storeContinuation(this.continuations, this.continuationPages, id, state),
+      storeContinuation: (id, state) => this.storeContinuation(id, state),
     };
+  }
+
+  private storeContinuation(id: string, state: ContinuationState): void {
+    storeContinuation(this.continuations, this.continuationPages, id, state);
   }
 
   async recordScreenDenied(command: string): Promise<void> {
