@@ -1,5 +1,5 @@
-import { mkdirSync, writeFileSync } from 'node:fs';
-import { dirname } from 'node:path';
+import { redactSecrets } from './redact.js';
+import { writeSecureFileSync } from './secure-fs.js';
 import type { RunResult } from './types.js';
 
 export interface RunReportMeta {
@@ -20,7 +20,9 @@ const esc = (value: unknown): string =>
  * Renders a zero-dependency, self-contained HTML execution report for a RunResult
  * (timings, replay vs LLM usage, step trace, postAudit/postJudge gates, network matches, console errors).
  */
-export function renderRunReportHtml(result: RunResult, meta: RunReportMeta = {}): string {
+export function renderRunReportHtml(rawResult: RunResult, rawMeta: RunReportMeta = {}): string {
+  const result = redactSecrets(rawResult);
+  const meta = redactSecrets(rawMeta);
   const title = meta.title ?? 'jev-browser Run Report';
   const generatedAt = meta.generatedAt ?? new Date().toISOString();
   const isHealed = result.status === 'healed' || result.replay?.verdict === 'healed';
@@ -145,7 +147,6 @@ ${errorsSection}
 
 /** Writes the self-contained HTML run report to `filePath` and returns `filePath`. */
 export function writeRunReport(result: RunResult, filePath: string, meta: RunReportMeta = {}): string {
-  mkdirSync(dirname(filePath), { recursive: true });
-  writeFileSync(filePath, renderRunReportHtml(result, meta), 'utf8');
+  writeSecureFileSync(filePath, renderRunReportHtml(result, meta));
   return filePath;
 }
