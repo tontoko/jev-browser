@@ -2,6 +2,13 @@ import { execFileSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { parseSync } from 'oxc-parser';
+import {
+  createLoaderContext,
+  extractStaticString,
+  memberPropertyName,
+  unwrapExpr,
+  walkAst,
+} from './loader-analysis.mjs';
 
 export const SUPPRESSION_DIRECTIVE_RE =
   /\b(?:biome-ignore(?:-(?:start|end))?|eslint-disable(?:-(?:next-)?line)?|oxlint-disable(?:-(?:next-)?line)?)\b|@ts-(?:ignore|nocheck|expect-error)\b/;
@@ -46,67 +53,6 @@ function lineNumberAt(lineStarts, offset) {
   return hi + 1;
 }
 
-function walkAst(node, visit) {
-  if (!node || typeof node !== 'object') return;
-  if (Array.isArray(node)) {
-    for (const item of node) walkAst(item, visit);
-    return;
-  }
-  if (typeof node.type === 'string') {
-    visit(node);
-  }
-  for (const key of Object.keys(node)) {
-    if (key === 'type' || key === 'start' || key === 'end') continue;
-    const child = node[key];
-    if (child && typeof child === 'object') walkAst(child, visit);
-  }
-}
-
-function unwrapExpr(node) {
-  let current = node;
-  while (
-    current &&
-    (current.type === 'ParenthesizedExpression' ||
-      current.type === 'TSAsExpression' ||
-      current.type === 'TSSatisfiesExpression' ||
-      current.type === 'TSTypeAssertion' ||
-      current.type === 'TSNonNullExpression' ||
-      current.type === 'ChainExpression')
-  ) {
-    current = current.expression;
-  }
-  return current;
-}
-
-function extractStaticString(node) {
-  const expr = unwrapExpr(node);
-  if (!expr) return undefined;
-  if (expr.type === 'Literal' && typeof expr.value === 'string') {
-    return expr.value;
-  }
-  if (expr.type === 'TemplateLiteral' && expr.expressions.length === 0 && expr.quasis.length === 1) {
-    const quasi = expr.quasis[0];
-    return quasi.value.cooked ?? quasi.value.raw;
-  }
-  return undefined;
-}
-
-function memberPropertyName(node) {
-  if (!node || node.type !== 'MemberExpression') return undefined;
-  if (!node.computed && node.property?.type === 'Identifier') return node.property.name;
-  if (node.computed) return extractStaticString(node.property);
-  return undefined;
-}
-
-function isCreateRequireCall(node) {
-  const expr = unwrapExpr(node);
-  if (!expr || expr.type !== 'CallExpression') return false;
-  const callee = unwrapExpr(expr.callee);
-  if (!callee) return false;
-  if (callee.type === 'Identifier' && callee.name === 'createRequire') return true;
-  return memberPropertyName(callee) === 'createRequire';
-}
-
 export function findLintSuppressions(file, source) {
   const parsed = parseSource(file, source);
   const lineStarts = buildLineStarts(source);
@@ -143,35 +89,40 @@ export function parseModuleImports(file, source) {
   const dynamicRuntime = new Set();
   const typeOnly = new Set();
   const unresolvedDynamic = [];
-  const createRequireAliases = new Set();
+  const unresolvedOffsets = new Set();
+  const loaders = createLoaderContext(parsed.program);
 
   const resolveSpec = spec => {
     if (!spec.startsWith('.')) return spec;
     return path.posix.normalize(path.posix.join(path.posix.dirname(file), spec)).replace(/\.js$/, '.ts');
   };
 
+  const recordUnresolved = (node, kind, expression) => {
+    if (unresolvedOffsets.has(node.start)) return;
+    unresolvedOffsets.add(node.start);
+    unresolvedDynamic.push({
+      file,
+      line: lineNumberAt(lineStarts, node.start),
+      kind,
+      expression,
+    });
+  };
+
   const recordDynamicArg = (arg, callNode, kind) => {
-    const lit = extractStaticString(arg);
+    const lit = extractStaticString(arg, loaders.stringConstants);
     if (lit !== undefined) {
       dynamicRuntime.add(resolveSpec(lit));
       return;
     }
-    unresolvedDynamic.push({
-      file,
-      line: lineNumberAt(lineStarts, callNode.start),
-      kind,
-      expression: arg ? source.slice(arg.start, arg.end).trim() : '<missing>',
-    });
+    recordUnresolved(callNode, kind, arg ? source.slice(arg.start, arg.end).trim() : '<missing>');
   };
 
-  // First pass: collect local bindings created by createRequire(...)
-  walkAst(parsed.program, node => {
-    if (node.type === 'VariableDeclarator' && node.id?.type === 'Identifier' && isCreateRequireCall(node.init)) {
-      createRequireAliases.add(node.id.name);
-    }
-  });
+  const firstApplyArg = argsNode => {
+    const unwrapped = unwrapExpr(argsNode, { unwrapSequence: true });
+    if (unwrapped?.type === 'ArrayExpression') return unwrapped.elements[0];
+    return undefined;
+  };
 
-  // Second pass: extract static, type-only, dynamic, and indirect runtime imports
   walkAst(parsed.program, node => {
     if (node.type === 'ImportDeclaration') {
       const spec = resolveSpec(node.source.value);
@@ -203,11 +154,21 @@ export function parseModuleImports(file, source) {
     if (node.type === 'TSImportEqualsDeclaration') {
       const ref = node.moduleReference;
       if (ref?.type === 'TSExternalModuleReference') {
-        const lit = extractStaticString(ref.expression);
+        const lit = extractStaticString(ref.expression, loaders.stringConstants);
         if (lit !== undefined) {
           if (node.importKind === 'type') typeOnly.add(resolveSpec(lit));
           else staticRuntime.add(resolveSpec(lit));
         }
+      }
+      return;
+    }
+
+    if (node.type === 'TSImportType') {
+      const argNode =
+        node.source ?? (node.argument?.type === 'TSLiteralType' ? node.argument.literal : node.argument);
+      const lit = extractStaticString(argNode, loaders.stringConstants);
+      if (lit !== undefined && lit.length > 0) {
+        typeOnly.add(resolveSpec(lit));
       }
       return;
     }
@@ -217,8 +178,28 @@ export function parseModuleImports(file, source) {
       return;
     }
 
+    if (node.type === 'NewExpression') {
+      const callee = unwrapExpr(node.callee, { unwrapSequence: true });
+      if (!callee) return;
+      if (loaders.isFunctionCtorExpr(callee)) {
+        recordUnresolved(node, 'new Function()', source.slice(node.start, node.end).trim());
+        return;
+      }
+      if (loaders.isDynamicGlobalLookupExpr(callee) || loaders.isDynamicProcessLookupExpr(callee)) {
+        recordUnresolved(node, 'new dynamic()', source.slice(node.start, node.end).trim());
+      }
+      return;
+    }
+
+    if (node.type === 'MemberExpression' && node.computed && loaders.isProcessExpr(node.object)) {
+      if (extractStaticString(node.property, loaders.stringConstants) === undefined) {
+        recordUnresolved(node, 'process[dynamic]', source.slice(node.start, node.end).trim());
+      }
+      return;
+    }
+
     if (node.type === 'CallExpression') {
-      const callee = unwrapExpr(node.callee);
+      const callee = unwrapExpr(node.callee, { unwrapSequence: true });
       if (!callee) return;
 
       if (callee.type === 'Identifier' && callee.name === 'require') {
@@ -226,26 +207,83 @@ export function parseModuleImports(file, source) {
         return;
       }
 
-      if (callee.type === 'Identifier' && createRequireAliases.has(callee.name)) {
+      if (loaders.isCreateRequireInstanceExpr(callee)) {
         recordDynamicArg(node.arguments[0], node, 'createRequire()');
         return;
       }
 
-      if (isCreateRequireCall(callee)) {
-        recordDynamicArg(node.arguments[0], node, 'createRequire()');
+      if (loaders.isCreateRequireResolveExpr(callee)) {
+        recordDynamicArg(node.arguments[0], node, 'createRequire().resolve()');
+        return;
+      }
+
+      if (loaders.isGetBuiltinModuleExpr(callee)) {
+        recordDynamicArg(node.arguments[0], node, 'process.getBuiltinModule()');
+        return;
+      }
+
+      if (loaders.isEvalExpr(callee)) {
+        recordUnresolved(node, 'eval()', source.slice(node.start, node.end).trim());
+        return;
+      }
+
+      if (loaders.isFunctionCtorExpr(callee)) {
+        recordUnresolved(node, 'Function()', source.slice(node.start, node.end).trim());
+        return;
+      }
+
+      if (loaders.isDynamicProcessLookupExpr(node)) {
+        recordUnresolved(node, 'Reflect.get(process, dynamic)', source.slice(node.start, node.end).trim());
+        return;
+      }
+
+      if (loaders.isDynamicProcessLookupExpr(callee) || loaders.isDynamicGlobalLookupExpr(callee)) {
+        recordUnresolved(node, 'dynamicLoader()', source.slice(node.start, node.end).trim());
         return;
       }
 
       if (callee.type === 'MemberExpression') {
-        const prop = memberPropertyName(callee);
-        if (prop === 'getBuiltinModule') {
-          recordDynamicArg(node.arguments[0], node, 'process.getBuiltinModule()');
+        const prop = memberPropertyName(callee, loaders.stringConstants);
+        const obj = unwrapExpr(callee.object, { unwrapSequence: true });
+
+        if (prop === 'apply' && obj?.type === 'Identifier' && obj.name === 'Reflect') {
+          const target = unwrapExpr(node.arguments[0], { unwrapSequence: true });
+          if (
+            loaders.isEvalExpr(target) ||
+            loaders.isFunctionCtorExpr(target) ||
+            loaders.isGetBuiltinModuleExpr(target) ||
+            loaders.isCreateRequireInstanceExpr(target) ||
+            loaders.isCreateRequireResolveExpr(target) ||
+            loaders.isDynamicProcessLookupExpr(target) ||
+            loaders.isDynamicGlobalLookupExpr(target)
+          ) {
+            recordUnresolved(node, 'Reflect.apply()', source.slice(node.start, node.end).trim());
+          }
           return;
         }
-        if (prop === 'resolve') {
-          const obj = unwrapExpr(callee.object);
-          if (isCreateRequireCall(obj) || (obj?.type === 'Identifier' && createRequireAliases.has(obj.name))) {
-            recordDynamicArg(node.arguments[0], node, 'createRequire().resolve()');
+
+        if (prop === 'call' || prop === 'apply' || prop === 'bind') {
+          const arg = prop === 'call' ? node.arguments[1] : prop === 'apply' ? firstApplyArg(node.arguments[1]) : undefined;
+          if (loaders.isEvalExpr(obj)) {
+            recordUnresolved(node, 'eval()', source.slice(node.start, node.end).trim());
+          } else if (loaders.isFunctionCtorExpr(obj)) {
+            recordUnresolved(node, 'Function()', source.slice(node.start, node.end).trim());
+          } else if (loaders.isGetBuiltinModuleExpr(obj)) {
+            if (prop === 'bind') recordUnresolved(node, 'process.getBuiltinModule().bind()', source.slice(node.start, node.end).trim());
+            else recordDynamicArg(arg, node, 'process.getBuiltinModule()');
+          } else if (loaders.isCreateRequireInstanceExpr(obj)) {
+            if (prop === 'bind') recordUnresolved(node, 'createRequire().bind()', source.slice(node.start, node.end).trim());
+            else recordDynamicArg(arg, node, 'createRequire()');
+          } else if (loaders.isCreateRequireResolveExpr(obj)) {
+            if (prop === 'bind') recordUnresolved(node, 'createRequire().resolve.bind()', source.slice(node.start, node.end).trim());
+            else recordDynamicArg(arg, node, 'createRequire().resolve()');
+          }
+          return;
+        }
+
+        if (callee.computed && loaders.isDynamicGlobalLookupExpr(obj)) {
+          if (extractStaticString(callee.property, loaders.stringConstants) === undefined) {
+            recordUnresolved(node, 'globalThis[dynamic][dynamic]()', source.slice(node.start, node.end).trim());
           }
         }
       }

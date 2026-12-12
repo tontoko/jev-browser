@@ -98,13 +98,58 @@ export function checkDomBundlePurity(importGraph, allowlist = new Set()) {
   return violations;
 }
 
-export function checkLayerBoundaries(importGraph, leafModules = PURE_LEAF_AND_LAB_MODULES) {
+const PLAYWRIGHT_TEST_RE = /^(?:@playwright\/test|playwright\/test)(?:\/|$)/;
+const OPTIONAL_SDK_RE = /^@typesafe-ai\/sdk(?:\/|$)/;
+
+export function checkLayerBoundaries(importGraph, leafModules = PURE_LEAF_AND_LAB_MODULES, allowlist = new Set()) {
   const violations = [];
   for (const mod of leafModules) {
     const closure = transitiveClosure(importGraph.runtime, mod);
+    for (const unresolved of unresolvedInClosure(importGraph, closure, allowlist)) {
+      violations.push(`${mod} transitively reaches unresolved dynamic import: ${unresolved}`);
+    }
     closure.delete(mod);
     for (const dep of closure) {
       if (ORCHESTRATION_LAYERS.has(dep)) violations.push(`${mod} ->* ${dep}`);
+    }
+  }
+  return violations;
+}
+
+export function checkTraceIsolation(importGraph, traceEntries, allowlist = new Set()) {
+  const entries =
+    traceEntries ??
+    [...importGraph.all.keys()].filter(file => file === 'src/trace.ts' || file.startsWith('src/trace/'));
+  const violations = [];
+  for (const entry of entries) {
+    const closure = transitiveClosure(importGraph.all, entry);
+    for (const dep of closure) {
+      if (PLAYWRIGHT_TEST_RE.test(dep)) {
+        violations.push(`${entry} transitively reaches forbidden test runner ${dep}`);
+      }
+    }
+    for (const unresolved of unresolvedInClosure(importGraph, closure, allowlist)) {
+      violations.push(`${entry} transitively reaches unresolved dynamic import: ${unresolved}`);
+    }
+  }
+  return violations;
+}
+
+export function checkOptionalSdkIsolation(srcGraph, dtsGraph) {
+  const violations = [];
+  for (const [file, deps] of srcGraph.all.entries()) {
+    if (file === 'src/decision.ts') continue;
+    for (const dep of deps) {
+      if (OPTIONAL_SDK_RE.test(dep)) {
+        violations.push(`Only src/decision.ts may import optional SDK (${file} -> ${dep})`);
+      }
+    }
+  }
+  for (const [file, deps] of dtsGraph.all.entries()) {
+    for (const dep of deps) {
+      if (OPTIONAL_SDK_RE.test(dep)) {
+        violations.push(`Emitted declaration must not reference optional SDK (${file} -> ${dep})`);
+      }
     }
   }
   return violations;
