@@ -6,7 +6,7 @@ import {JevBrowser} from '../dist/index.js';
 import {createMcpServer} from '../dist/mcp.js';
 import {parseCommand} from '../dist/commands.js';
 import {commandFromCLI,parseCLI} from '../dist/cli-options.js';
-import {fixtureBrowser,engine} from './helpers.mjs';
+import {fixtureBrowser,engine,semanticCandidates} from './helpers.mjs';
 
 let browser;
 before(async()=>{browser=await fixtureBrowser();});
@@ -77,7 +77,7 @@ test('scope accepts a snapshot or semantic_locate ref and observes only that ele
   await page.setContent(`<div role="listbox" aria-label="Billing"><div role="option">Card</div><div role="option">Invoice</div></div>
     <div role="listbox" aria-label="Shipping"><div role="option">Express</div><div role="option">Ground</div></div><button>Save</button>
     <iframe srcdoc="<div role='listbox' aria-label='Framed'><div role='option'>Framed option</div></div>"></iframe>`);
-  const decider=engine(question=>Object.entries(question.criteria).find(([,candidate])=>candidate?.name==='Shipping')?.[0]??'__none__');
+  const decider=engine((question,request)=>semanticCandidates(question,request).find(([,candidate])=>candidate?.name==='Shipping')?.[0]??'__none__');
   const core=new JevBrowser({page,engine:decider});t.after(async()=>{await core.close();await page.close();});
   await page.waitForFunction(()=>document.querySelector('iframe').contentDocument?.querySelector('[role=option]'));
   const snapshot=await core.snapshot();

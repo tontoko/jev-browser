@@ -35,8 +35,12 @@ export async function fixtureBrowser() {
   return ({chromium,firefox,webkit}[process.env.JEV_BROWSER ?? 'chromium']).launch({headless:true});
 }
 
-// Follow the actual wire reference; fixtures do not fabricate omitted source data.
+// Follow the actual wire reference; fixtures do not fabricate omitted source or element data.
 export function semanticCandidates(question, request) {
   const sources=new Map((request.state?.page?.sources??[]).map(source=>[source.id,source]));
-  return Object.entries(question.criteria).map(([id,candidate])=>[id,sources.get(candidate?.sourceId)??candidate]);
+  const elements=new Map((request.state?.page?.elements??[]).map(element=>[element.id,element]));
+  return Object.entries(question.criteria).map(([id,candidate])=>[
+    id,
+    sources.get(candidate?.sourceId)??elements.get(candidate?.elementId)??candidate,
+  ]);
 }

@@ -2,7 +2,7 @@ import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { z } from 'zod';
 import { JevBrowser, JevDecisionEngine } from '../dist/index.js';
-import { wireDecisionRequest } from '../dist/decision.js';
+import { DECISION_REQUEST_BYTES, wireDecisionRequest } from '../dist/decision.js';
 import { fixtureBrowser, engine, apiResult } from './helpers.mjs';
 let browser;
 before(async()=>{browser=await fixtureBrowser();});
@@ -121,5 +121,32 @@ test('a hosted input token rejection surfaces as OBSERVATION_LIMIT on every deci
     assert.equal(error.retryable,false,name);
     assert.match(error.message,/Narrow scope or exclude, or lower maxElements\/maxTexts\/maxCandidates/,name);
     assert.ok(calls>before,`${name} reached the provider`);
+  }
+});
+
+test('locateSemanticBatch keeps 8-target and 12-target batches in 1 request under the 128 KiB budget',async t=>{
+  const requests=[];
+  const fetch=async(_url,init)=>{
+    const body=JSON.parse(init.body);
+    requests.push(body);
+    return Response.json(apiResult(body,q=>Object.keys(q.criteria).find(id=>!id.startsWith('__'))??'__none__'));
+  };
+  const decisions=new JevDecisionEngine({baseURL:'http://127.0.0.1:9/',fetch});
+  const core=new JevBrowser({page:await page(t),engine:decisions,...limits});
+  t.after(()=>core.close());
+  for(const count of [8,12]){
+    requests.length=0;
+    const descriptions=Array.from({length:count},(_,i)=>`Edit button for Customer ${i}`);
+    const targets=await core.locateSemanticBatch(descriptions);
+    assert.equal(targets.length,count);
+    assert.equal(requests.length,1,`${count}-target locateSemanticBatch should fit in 1 request`);
+    const [body]=requests;
+    const wireBytes=bytes({state:body.state,questions:body.questions});
+    t.diagnostic(`locateSemanticBatch (${count} targets): ${wireBytes} bytes on the wire`);
+    assert.ok(wireBytes<=DECISION_REQUEST_BYTES,`${wireBytes} bytes exceeded ${DECISION_REQUEST_BYTES}`);
+    assert.ok(!/"frame":0\b/.test(JSON.stringify(body)));
+    for(const q of Object.values(body.questions))
+      for(const [id,c] of Object.entries(q.criteria))
+        if(!id.startsWith('__'))assert.deepEqual(c,{elementId:id});
   }
 });
