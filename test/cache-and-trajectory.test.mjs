@@ -1,6 +1,5 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createServer } from 'node:http';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -11,14 +10,14 @@ import {
   SqliteDecisionCache,
   SqliteTrajectoryStore,
 } from '../dist/index.js';
-import { engine, fixtureBrowser } from './helpers.mjs';
+import { engine, fixtureBrowser, httpServer } from './helpers.mjs';
 
 let browser;
 test.before(async () => { browser = await fixtureBrowser(); });
 test.after(async () => { await browser.close(); });
 
 async function startBookingServer(t, { uuid, csrf, today, submitLabel }) {
-  const server = createServer((req, res) => {
+  const server = await httpServer((req, res) => {
     res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
     res.end(`<!doctype html>
       <html><body>
@@ -39,10 +38,8 @@ async function startBookingServer(t, { uuid, csrf, today, submitLabel }) {
         </script>
       </body></html>`);
   });
-  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
-  t.after(() => new Promise(resolve => server.close(resolve)));
-  const addr = server.address();
-  return `http://127.0.0.1:${addr.port}/lessons/${uuid}?csrf=${csrf}`;
+  t.after(() => server.close());
+  return `${server.url}/lessons/${uuid}?csrf=${csrf}`;
 }
 
 test('semantic trajectory replays with zero LLM calls across dynamic ports/UUIDs/CSRF/dates and falls back on DOM drift', async t => {
@@ -236,7 +233,7 @@ test('SqliteDecisionCache and SqliteTrajectoryStore persist ACID records concurr
 });
 
 async function startApiBookingServer(t, state) {
-  const server = createServer((req, res) => {
+  const server = await httpServer((req, res) => {
     if (req.method === 'POST' && req.url === '/api/bookings') {
       state.submitCount++;
       const chunks = [];
@@ -271,10 +268,8 @@ async function startApiBookingServer(t, state) {
         </script>
       </body></html>`);
   });
-  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
-  t.after(() => new Promise(resolve => server.close(resolve)));
-  const addr = server.address();
-  return `http://127.0.0.1:${addr.port}/bookings`;
+  t.after(() => server.close());
+  return `${server.url}/bookings`;
 }
 
 function makeStudentBookingDecider(counter) {

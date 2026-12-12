@@ -1,15 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createServer } from 'node:http';
 import { JevBrowser, OpenAIDecisionEngine, createDecisionEngine } from '../dist/index.js';
-import { fixtureBrowser } from './helpers.mjs';
+import { fixtureBrowser, httpServer } from './helpers.mjs';
 
 let browser;
 test.before(async () => { browser = await fixtureBrowser(); });
 test.after(async () => { await browser.close(); });
 
 async function startMockOpenAI(t, handler) {
-  const server = createServer(async (req, res) => {
+  const server = await httpServer(async (req, res) => {
     const chunks = [];
     for await (const chunk of req) chunks.push(chunk);
     const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
@@ -17,10 +16,8 @@ async function startMockOpenAI(t, handler) {
     res.writeHead(out.status ?? 200, { 'content-type': 'application/json' });
     res.end(typeof out.body === 'string' ? out.body : JSON.stringify(out.body));
   });
-  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
-  t.after(() => new Promise(resolve => server.close(resolve)));
-  const addr = server.address();
-  return `http://127.0.0.1:${addr.port}/v1`;
+  t.after(() => server.close());
+  return `${server.url}/v1`;
 }
 
 test('OpenAIDecisionEngine drives JevBrowser.run end-to-end without JEV_API_KEY', async t => {

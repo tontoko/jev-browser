@@ -1,6 +1,5 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createServer } from 'node:http';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -10,7 +9,7 @@ import {
   SqliteTrajectoryStore,
   BrowserError,
 } from '../dist/index.js';
-import { engine, fixtureBrowser } from './helpers.mjs';
+import { engine, fixtureBrowser, httpServer } from './helpers.mjs';
 
 let browser;
 test.before(async () => { browser = await fixtureBrowser(); });
@@ -84,7 +83,7 @@ test('TieredDecisionEngine uses fast primary for high confidence and escalates l
 });
 
 async function startMultiStepServer(t, { submitLabel, statusText }) {
-  const server = createServer((req, res) => {
+  const server = await httpServer((req, res) => {
     res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
     res.end(`<!doctype html>
       <html><body>
@@ -104,10 +103,8 @@ async function startMultiStepServer(t, { submitLabel, statusText }) {
         </script>
       </body></html>`);
   });
-  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
-  t.after(() => new Promise(resolve => server.close(resolve)));
-  const addr = server.address();
-  return `http://127.0.0.1:${addr.port}/booking`;
+  t.after(() => server.close());
+  return `${server.url}/booking`;
 }
 
 test('trajectory 1-step self-healing repairs a renamed button in 1 Decision call and postAudit/postJudge validate final screen', async t => {

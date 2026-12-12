@@ -2,7 +2,7 @@ import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
@@ -12,7 +12,6 @@ import { parseCLI } from '../dist/cli-options.js';
 import { JevBrowser } from '../dist/index.js';
 import { httpServer } from './helpers.mjs';
 import { chromium } from 'playwright-core';
-import { createServer } from 'node:net';
 
 const cliFile = fileURLToPath(new URL('../dist/cli.js', import.meta.url));
 // The page reports the context it was given, so tests read emulation results through ordinary snapshots.
@@ -126,15 +125,34 @@ test('per-call observation flags on session commands do not change the session l
   assert.equal(JSON.parse(changed.stdout).error.code, 'SESSION_MODE_MISMATCH', changed.stdout);
 });
 
-async function freePort() {
-  const server = createServer(); await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
-  const { port } = server.address(); await new Promise(resolve => server.close(resolve)); return port;
+async function launchCdpBrowser(t) {
+  const profileDir = await mkdtemp(join(cwd, 'cdp-profile-'));
+  let context;
+  t.after(async () => {
+    await context?.close();
+    await rm(profileDir, { recursive: true, force: true, maxRetries: 8, retryDelay: 125 });
+  });
+  context = await chromium.launchPersistentContext(profileDir, { headless: true, args: ['--remote-debugging-port=0'] });
+  const portFile = join(profileDir, 'DevToolsActivePort');
+  const deadline = Date.now() + 5000;
+  let raw;
+  while (Date.now() < deadline) {
+    try {
+      raw = await readFile(portFile, 'utf8');
+      if (raw.trim()) break;
+    } catch (error) {
+      if (error?.code !== 'ENOENT') throw error;
+    }
+    await new Promise(resolve => setTimeout(resolve, 25));
+  }
+  if (!raw?.trim()) throw new Error(`DevToolsActivePort was not written in ${profileDir}`);
+  const port = Number(raw.trim().split(/\r?\n/)[0]);
+  if (!Number.isInteger(port) || port <= 0 || port > 65535) throw new Error(`Invalid port in ${portFile}: ${JSON.stringify(raw)}`);
+  return { context, port };
 }
 test('attaching over CDP to an existing context rejects context options instead of ignoring them', async t => {
   if ((process.env.JEV_BROWSER ?? 'chromium') !== 'chromium') { t.skip('CDP requires Chromium'); return; }
-  const port = await freePort();
-  const remote = await chromium.launch({ headless: true, args: [`--remote-debugging-port=${port}`] });
-  t.after(() => remote.close());
+  const { context, port } = await launchCdpBrowser(t);
   const cdpEndpoint = `http://127.0.0.1:${port}`;
   for (const options of [{ contextOptions: { viewport: { width: 390, height: 844 } } }, { storageState: { cookies: [], origins: [] } }]) {
     await assert.rejects(JevBrowser.launch({ cdpEndpoint, ...options }), error => error.code === 'CONFIG' && /existing browser context/.test(error.message), JSON.stringify(options));
@@ -142,7 +160,7 @@ test('attaching over CDP to an existing context rejects context options instead 
   // Without context options, attaching still borrows the existing context.
   const core = await JevBrowser.launch({ cdpEndpoint });
   await core.close();
-  assert.equal(remote.isConnected(), true);
+  assert.equal(context.browser().isConnected(), true);
 });
 
 test('options-file accepts cdpHeaders and rejects a non-string map', async () => {
@@ -160,9 +178,7 @@ test('options-file accepts cdpHeaders and rejects a non-string map', async () =>
 test('cdpHeaders are required to pass an Authorization gate in front of CDP', async t => {
   if ((process.env.JEV_BROWSER ?? 'chromium') !== 'chromium') { t.skip('CDP requires Chromium'); return; }
   const { createServer: createHttpServer, request: httpRequest } = await import('node:http');
-  const port = await freePort();
-  const remote = await chromium.launch({ headless: true, args: [`--remote-debugging-port=${port}`] });
-  t.after(() => remote.close());
+  const { port } = await launchCdpBrowser(t);
   const token = `Bearer test-${randomUUID()}`;
   let authorizedHits = 0;
   const gate = createHttpServer((req, res) => {
@@ -188,12 +204,16 @@ test('cdpHeaders are required to pass an Authorization gate in front of CDP', as
     upstream.end();
   });
   await new Promise(resolve => gate.listen(0, '127.0.0.1', resolve));
-  t.after(() => new Promise(resolve => gate.close(resolve)));
+  let core;
+  t.after(async () => {
+    await core?.close();
+    gate.closeAllConnections();
+    await new Promise(resolve => gate.close(resolve));
+  });
   const gatePort = gate.address().port;
   const cdpEndpoint = `http://127.0.0.1:${gatePort}`;
   await assert.rejects(JevBrowser.launch({ cdpEndpoint }), error => error.code === 'BROWSER_LAUNCH_FAILED' || error.code === 'CONFIG' || /401|Unauthorized|connect/i.test(String(error.message)), 'missing headers must fail');
-  const core = await JevBrowser.launch({ cdpEndpoint, cdpHeaders: { Authorization: token } });
-  t.after(() => core.close());
+  core = await JevBrowser.launch({ cdpEndpoint, cdpHeaders: { Authorization: token } });
   assert.ok(authorizedHits >= 1, `gate saw Authorization (hits=${authorizedHits})`);
   assert.equal(JSON.stringify(core).includes(token), false, 'launched JevBrowser must not serialize cdpHeaders token');
   assert.equal(JSON.stringify(core).includes(cdpEndpoint), false, 'launched JevBrowser must not serialize cdpEndpoint');

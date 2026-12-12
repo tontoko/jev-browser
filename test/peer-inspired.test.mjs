@@ -1,11 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createServer } from 'node:http';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { JevBrowser, SqliteTrajectoryStore } from '../dist/index.js';
-import { engine, fixtureBrowser } from './helpers.mjs';
+import { engine, fixtureBrowser, httpServer } from './helpers.mjs';
 
 let browser;
 test.before(async () => { browser = await fixtureBrowser(); });
@@ -47,7 +46,7 @@ test('atomic act() caches semantic locator in SQLite and replays with zero LLM c
 });
 
 test('expectNetwork completes run immediately on matching HTTP response and attaches matchedNetwork + consoleErrors on failure', async t => {
-  const server = createServer((req, res) => {
+  const server = await httpServer((req, res) => {
     if (req.method === 'POST' && req.url === '/api/lessons') {
       res.writeHead(201, { 'content-type': 'application/json' });
       res.end(JSON.stringify({ id: 'les_123' }));
@@ -64,9 +63,8 @@ test('expectNetwork completes run immediately on matching HTTP response and atta
         </script>
       </body></html>`);
   });
-  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
-  t.after(() => new Promise(resolve => server.close(resolve)));
-  const url = `http://127.0.0.1:${server.address().port}/`;
+  t.after(() => server.close());
+  const url = `${server.url}/`;
 
   const page = await browser.newPage();
   const decider = engine((_q, r, id) => {
