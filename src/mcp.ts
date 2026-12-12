@@ -2,7 +2,8 @@ import { version } from './version.js';
 import { McpServer } from '@modelcontextprotocol/server';
 import { z } from 'zod';
 import type { JevBrowser } from './browser.js';
-import { commandSchemas, commandDescriptions, commandReadOnly, executeCommand, parseCommand, type Command, type CommandName } from './commands.js';
+import { commandSchemas, commandDescriptions, executeCommand, parseCommand, type Command, type CommandName } from './commands.js';
+import { commandAnnotations, commandReadOnlyMode, isReadOnlyCommand } from './command-safety.js';
 import { BrowserError, publicError } from './errors.js';
 import { capabilityEnabled, requireCapability, type Capability } from './capabilities.js';
 import type { ScreenResult } from './screen.js';
@@ -28,7 +29,7 @@ const MINIMAL_CORE_TOOLS: readonly CommandName[] = ['close'];
 
 const toolsCatalogSchema = z.object({
   query: z.string().min(1).optional().describe('Optional case-insensitive filter matched against command name or description.'),
-  category: z.enum(['all', 'read', 'write']).optional().describe('Filter by all, read (read-only), or write (mutating) commands (default all).'),
+  category: z.enum(['all', 'read', 'write']).optional().describe('Filter by all, read (always or conditionally read-only), or write (mutating or conditionally mutating) commands (default all).'),
 }).strict();
 
 const gatewayCallSchema = z.object({
@@ -50,6 +51,7 @@ export function createMcpServer(
     vision?: boolean;
     toolProfile?: ToolProfile;
     redact?: boolean;
+    close?: () => Promise<void>;
   } = {},
 ): McpServer {
   const server = new McpServer({ name: 'jev-browser', version });
@@ -58,6 +60,8 @@ export function createMcpServer(
   const vision = typeof browser === 'function' ? options.vision === true : browser.hasVision;
   const redact = options.redact !== false;
   const toolProfile: ToolProfile = screenOnly ? 'full' : (options.toolProfile ?? 'full');
+  let activeBrowser: JevBrowser | undefined = typeof browser === 'function' ? undefined : browser;
+  let launching: Promise<JevBrowser> | undefined;
   let started = typeof browser !== 'function';
   const enabledNames: CommandName[] = (
     screenOnly
@@ -118,28 +122,49 @@ export function createMcpServer(
     return { content: [{ type: 'text' as const, text: JSON.stringify(safe) }], structuredContent: safe as Record<string, unknown> };
   };
 
-  const invokeCommand = async (name: CommandName, args: unknown, mcpSignal: AbortSignal) => {
+  const invokeCommand = async (name: CommandName, args: unknown, mcpSignal: AbortSignal, preParsed?: Command) => {
     mcpSignal.throwIfAborted();
     if (!enabledSet.has(name)) {
       requireCapability(options.capabilities, name);
       throw new BrowserError('INVALID_ARGUMENT', `Command ${name} is not enabled on this MCP server.`);
     }
     // A started core validates screen requests with the same schema and can report its current observationId.
-    const command = name === 'screen' && started
+    const command = preParsed ?? (name === 'screen' && started
       ? ({ ...(args as object), command: name } as Command)
-      : parseCommand({ ...(args as object), command: name });
+      : parseCommand({ ...(args as object), command: name }));
+    if (name === 'close') {
+      const current = activeBrowser;
+      const inFlight = launching;
+      activeBrowser = undefined;
+      started = false;
+      if (options.close) {
+        await options.close();
+      } else if (current) {
+        await current.close();
+      } else if (inFlight) {
+        const launched = await inFlight.catch(() => undefined);
+        if (launched) await launched.close();
+      }
+      return formatResult(name, { status: 'closed' });
+    }
     // An explicit budget also covers waiting for earlier calls. Unparsed screen arguments are validated by the core.
     const timeoutMs = 'timeoutMs' in command ? command.timeoutMs : undefined;
     const signal = typeof timeoutMs === 'number' && Number.isFinite(timeoutMs) && timeoutMs >= 0
       ? AbortSignal.any([mcpSignal, AbortSignal.timeout(timeoutMs)])
       : mcpSignal;
     const execute = async () => {
-      const core = typeof browser === 'function' ? await browser() : browser;
+      const core = typeof browser === 'function'
+        ? await (() => {
+            const pending = browser();
+            launching = pending;
+            return pending.finally(() => { if (launching === pending) launching = undefined; });
+          })()
+        : browser;
+      activeBrowser = core;
       started = true;
       return executeCommand(core, command, signal, options.capabilities);
     };
-    // Close is not queued: like SDK close(), it can stop a long-running call.
-    const result = name === 'close' ? await execute() : await serial(signal, execute);
+    const result = await serial(signal, execute);
     return formatResult(name, result);
   };
 
@@ -157,11 +182,10 @@ export function createMcpServer(
 
   for (const name of directNames) {
     const inputSchema: z.ZodType = name === 'screen' ? screenToolSchema : commandSchemas[name];
-    const readOnly = commandReadOnly(name);
     server.registerTool(`browser_${name}`, {
       description: commandDescriptions[name],
       inputSchema,
-      annotations: { readOnlyHint: readOnly, destructiveHint: !readOnly, openWorldHint: true },
+      annotations: commandAnnotations(name),
     }, async (args, context) => {
       try {
         return await invokeCommand(name, args, context.mcpReq.signal);
@@ -175,20 +199,24 @@ export function createMcpServer(
     server.registerTool('browser_tools', {
       description: 'List or search all enabled browser commands available through browser_query (read-only) and browser_execute (all commands). Use this to discover commands omitted from compact/minimal startup profiles.',
       inputSchema: toolsCatalogSchema,
-      annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     }, async (args) => {
       try {
         const parsed = toolsCatalogSchema.parse(args);
         const q = parsed.query?.trim().toLowerCase();
         const category = parsed.category ?? 'all';
         const tools = enabledNames
-          .map(name => ({
-            command: name,
-            readOnly: commandReadOnly(name),
-            directTool: directNames.includes(name) ? `browser_${name}` : undefined,
-            description: commandDescriptions[name],
-          }))
-          .filter(item => category === 'all' || (category === 'read' ? item.readOnly : !item.readOnly))
+          .map(name => {
+            const readOnlyMode = commandReadOnlyMode(name);
+            return {
+              command: name,
+              readOnly: readOnlyMode === 'always',
+              readOnlyMode,
+              directTool: directNames.includes(name) ? `browser_${name}` : undefined,
+              description: commandDescriptions[name],
+            };
+          })
+          .filter(item => category === 'all' || (category === 'read' ? item.readOnlyMode !== 'never' : item.readOnlyMode !== 'always'))
           .filter(item => !q || item.command.toLowerCase().includes(q) || item.description.toLowerCase().includes(q));
         const payload = { profile: toolProfile, total: tools.length, tools };
         return { content: [{ type: 'text' as const, text: JSON.stringify(payload) }], structuredContent: payload };
@@ -198,9 +226,9 @@ export function createMcpServer(
     });
 
     server.registerTool('browser_query', {
-      description: 'Invoke any enabled read-only browser command by name (e.g. snapshot, snapshot_diff, find_elements, diagnose, console_messages, network_requests, frames, assert, extract). Rejects mutating commands.',
+      description: 'Invoke any enabled read-only browser command or read-only sub-action by name (e.g. snapshot, snapshot_diff, find_elements, diagnose, console_messages, network_requests, frames, assert, extract, take_screenshot without filename, tabs/downloads/cookies/webmcp list, storage get/list, screen look). Rejects mutating commands and options.',
       inputSchema: gatewayCallSchema,
-      annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: true },
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
     }, async (args, context) => {
       try {
         const parsed = gatewayCallSchema.parse(args);
@@ -208,10 +236,11 @@ export function createMcpServer(
         if (!Object.hasOwn(commandSchemas, normalized)) {
           throw new BrowserError('INVALID_ARGUMENT', `Unknown browser command: ${parsed.command}. Call browser_tools to list available commands.`);
         }
-        if (!commandReadOnly(normalized)) {
-          throw new BrowserError('INVALID_ARGUMENT', `Command ${normalized} is mutating; use browser_execute instead of browser_query.`);
+        const parsedCommand = parseCommand({ ...(parsed.args ?? {}), command: normalized });
+        if (!isReadOnlyCommand(parsedCommand)) {
+          throw new BrowserError('INVALID_ARGUMENT', `Command ${normalized} with these arguments is mutating; use browser_execute instead of browser_query.`);
         }
-        return await invokeCommand(normalized, parsed.args ?? {}, context.mcpReq.signal);
+        return await invokeCommand(normalized, parsed.args ?? {}, context.mcpReq.signal, parsedCommand);
       } catch (error) {
         return formatError(error);
       }
@@ -220,7 +249,7 @@ export function createMcpServer(
     server.registerTool('browser_execute', {
       description: 'Invoke any enabled browser command by name (mutating or read-only, e.g. click, type, fill_form, tabs, select_option, batch_execute, take_screenshot). Respects --caps restrictions.',
       inputSchema: gatewayCallSchema,
-      annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true },
+      annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
     }, async (args, context) => {
       try {
         const parsed = gatewayCallSchema.parse(args);

@@ -63,4 +63,3 @@ export function parseNative(input: NativeCommand): ParsedNativeCommand {
   if (!result.success) throw new BrowserError('INVALID_ARGUMENT', `Invalid arguments for ${command}.`);
   return { command, ...result.data } as ParsedNativeCommand;
 }
-export const nativeReadOnly = new Set<NativeName>(['frames', 'console_messages', 'network_requests', 'assert', 'wait_for']);
