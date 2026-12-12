@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { parseSource } from './source-scanner.mjs';
 
-export const REQUIRED_PRIVATE_FIELDS = {
+const REQUIRED_PRIVATE_FIELDS = {
   'src/browser.ts': ['apiKey', 'headers', 'baseURL', 'vision', 'judge'],
   'src/openai-decision.ts': ['endpoint', 'apiKey', 'headers'],
   'src/decision.ts': ['clientConfig', 'clientPromise'],
@@ -9,7 +9,7 @@ export const REQUIRED_PRIVATE_FIELDS = {
   'src/image-understanding.ts': ['endpoint', 'apiKey'],
 };
 
-export const CREDENTIAL_FIELD_RE =
+const CREDENTIAL_FIELD_RE =
   /^(?:.*(?:apiKey|api_key|secret|password|passwd|credential|authHeader|authorization|cdpHeader|cdpEndpoint|wsEndpoint|storageState|baseUrl|endpoint|clientConfig|clientPromise|privateKey|accessKey|sessionKey|extraHTTPHeaders|cookie).*|headers|(?:auth|access|refresh|bearer|session|api|csrf|id|oauth)?tokens?)$/i;
 
 function walkAst(node, visit) {
@@ -48,7 +48,7 @@ function parameterPropertyName(paramNode) {
  * Inspects a single TypeScript module AST for `#private` field declarations and
  * non-`#` class properties or constructor parameter properties matching credential names.
  */
-export function inspectModuleSecretFields(file, source) {
+function inspectModuleSecretFields(file, source) {
   const parsed = parseSource(file, source);
   const privateFields = new Set();
   const exposedProperties = [];

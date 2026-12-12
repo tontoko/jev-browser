@@ -3,7 +3,7 @@ import {readControl,matchesControl,type InputBinding} from './bindings.js';
 import type {Captured,ElementRef} from './observation.js';
 import type {GroundedAction,ActResult,OperationContext} from './types.js';
 
-export interface ChoiceHost {
+interface ChoiceHost {
   perform(action:GroundedAction,observed:Captured,value?:string):Promise<ActResult>;
   captureChoice(ref:ElementRef,value:string,anchor:Captured):Promise<Captured>;
   operation():OperationContext;

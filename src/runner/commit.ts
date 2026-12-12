@@ -18,12 +18,12 @@ import { readbackIsCurrent, type Captured, type ElementRef } from '../observatio
 import type { ActResult, ElementInfo, GroundedAction, RunEffect, RunOptions, RunResult, RunVerification } from '../types.js';
 import { buildStagePlacementRequest, encodeState, type SubmitRefused } from './prompts.js';
 
-export type CommitPreCheckOutcome =
+type CommitPreCheckOutcome =
   | { kind: 'proceed' }
   | { kind: 'continue'; clearLastRequest?: boolean; submitRefused?: SubmitRefused }
   | { kind: 'finish'; result: RunResult };
 
-export interface CommitPreCheckContext {
+interface CommitPreCheckContext {
   instruction: string;
   action: GroundedAction;
   actions: Map<string, GroundedAction>;
@@ -174,7 +174,7 @@ export async function runCommitPreCheck(ctx: CommitPreCheckContext): Promise<Com
   return { kind: 'proceed' };
 }
 
-export interface ReconcileCommittedContext {
+interface ReconcileCommittedContext {
   page: () => Page;
   instruction: string;
   options: RunOptions;

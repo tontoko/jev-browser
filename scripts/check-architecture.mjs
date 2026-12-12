@@ -36,6 +36,7 @@ import {
   transitiveClosure,
 } from './rails/source-scanner.mjs';
 import { checkSecretEncapsulation, runSecretEncapsulationSelfChecks } from './rails/secret-encapsulation.mjs';
+import { checkRepoUnusedInternalExports, runUnusedExportsSelfChecks } from './rails/unused-exports.mjs';
 
 const REPO_ROOT = path.resolve(import.meta.dirname, '..');
 
@@ -357,6 +358,13 @@ await check('docs-cli-parity', async () => {
   assert.ok(snapshot.cliSubcommands.includes('export-playwright'), 'CLI subcommand extractor must detect export-playwright');
   assert.deepEqual(checkDocsAndCliParity(snapshot), []);
   runDocsCliParitySelfChecks(snapshot);
+});
+
+await check('unused-internal-exports', () => {
+  const result = checkRepoUnusedInternalExports(REPO_ROOT);
+  assert.ok(result.fileCount > 0, 'unused-internal-exports must scan tracked repository files');
+  assert.deepEqual(result.violations, []);
+  runUnusedExportsSelfChecks();
 });
 
 if (failures.length > 0) {

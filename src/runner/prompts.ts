@@ -74,7 +74,7 @@ export function buildDialogDecisionRequest(
   };
 }
 
-export interface ActionDecisionPromptInput {
+interface ActionDecisionPromptInput {
   instruction: string;
   phase: 'find-inputs' | 'bind-inputs' | 'continue';
   actions: Map<string, GroundedAction>;

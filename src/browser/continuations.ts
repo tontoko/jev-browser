@@ -9,7 +9,7 @@ import {
   type GoalExecution,
 } from './shared.js';
 
-export interface ContinuationHost {
+interface ContinuationHost {
   page: () => Page;
   continuations: Map<string, ContinuationState>;
   continuationPages: Map<Page, () => void>;

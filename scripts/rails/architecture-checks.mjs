@@ -1,7 +1,7 @@
 import { builtinModules } from 'node:module';
 import { transitiveClosure } from './source-scanner.mjs';
 
-export const PURE_LEAF_AND_LAB_MODULES = [
+const PURE_LEAF_AND_LAB_MODULES = [
   'src/types.ts',
   'src/errors.ts',
   'src/url-policy.ts',
@@ -110,7 +110,7 @@ export function checkLayerBoundaries(importGraph, leafModules = PURE_LEAF_AND_LA
   return violations;
 }
 
-export const REDACTION_REQUIRED_CALLERS = [
+const REDACTION_REQUIRED_CALLERS = [
   'src/cli.ts',
   'src/report.ts',
   'src/trajectory.ts',

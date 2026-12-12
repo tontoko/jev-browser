@@ -1,30 +1,30 @@
 import { BrowserError } from './errors.js';
 
-export interface AllowedOriginRule {
+interface AllowedOriginRule {
   scheme?: 'http:' | 'https:';
   host: string;
   wildcard: boolean;
   port?: string;
 }
 
-export interface OriginPolicyOptions {
+interface OriginPolicyOptions {
   isNavigation: boolean;
   enforceSubresourceOrigins?: boolean;
   label: 'allowedDomains' | 'allowedOrigins';
 }
 
-export interface EndpointURLOptions {
+interface EndpointURLOptions {
   label?: string;
   allowPlaintextHttp?: boolean;
   insecureMessage?: string;
 }
 
-export interface UrlVariantsResult {
+interface UrlVariantsResult {
   variants: string[];
   exceededDecodeLimit: boolean;
 }
 
-export const MAX_PERCENT_DECODE_PASSES = 8;
+const MAX_PERCENT_DECODE_PASSES = 8;
 
 const METADATA_HOSTS = new Set([
   'metadata.google.internal',
@@ -49,7 +49,7 @@ function parseValidPort(rawPort: string): string | undefined {
 }
 
 /** Parses a single allowlist entry into a structured scheme, host, wildcard, and port rule with IPv6 support. */
-export function parseAllowedOriginRule(raw: string): AllowedOriginRule | undefined {
+function parseAllowedOriginRule(raw: string): AllowedOriginRule | undefined {
   const trimmed = raw.trim();
   if (!trimmed) return undefined;
 
@@ -221,7 +221,7 @@ function parseIpv6Groups(raw: string): number[] | undefined {
 }
 
 /** Strict loopback check used for local model endpoints (localhost, [::1], 127.0.0.0/8). */
-export function isLoopbackHost(host: string): boolean {
+function isLoopbackHost(host: string): boolean {
   const normalized = host.trim().toLowerCase().replace(/\.+$/, '');
   if (normalized === 'localhost' || normalized === '[::1]') return true;
   const ipv4 = parseIpv4Octets(normalized);
@@ -232,7 +232,7 @@ export function isLoopbackHost(host: string): boolean {
  * Returns true for loopback, RFC1918 private, CGNAT, link-local, IPv6 ULA,
  * IPv4-mapped/compatible private IPv6, multicast/reserved, and cloud metadata hostnames.
  */
-export function isPrivateOrMetadataHost(host: string): boolean {
+function isPrivateOrMetadataHost(host: string): boolean {
   const normalized = host.trim().toLowerCase().replace(/\.+$/, '');
   if (!normalized) return true;
   if (normalized === 'localhost' || normalized.endsWith('.localhost')) return true;
@@ -311,7 +311,7 @@ export function evaluateOriginPolicy(
 }
 
 /** Normalizes backslashes, repeated slashes, and dot segments in a URL path while preserving query and fragment. */
-export function canonicalizeUrlPath(input: string): string {
+function canonicalizeUrlPath(input: string): string {
   const authorityMatch = /^([a-z][a-z0-9+.-]*:\/\/[^/?#\\]*)(.*)$/i.exec(input);
   const prefix = authorityMatch ? authorityMatch[1]! : '';
   const rest = authorityMatch ? authorityMatch[2]! : input;

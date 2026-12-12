@@ -54,12 +54,8 @@ import {
 import {
   attachContinuation,
   dropContinuation,
-  releaseContinuationPages,
-  storeContinuation,
   storedRunOptions,
 } from './continuations.js';
-
-export { releaseContinuationPages, storeContinuation, storedRunOptions };
 
 export interface GoalRunnerHost {
   page: () => Page;
