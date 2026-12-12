@@ -174,6 +174,21 @@ In addition to `JevBrowser` and `BrowserError`, `@tontoko/jev-browser` exports c
 | Browser Lab & screen helpers | `gpuLaunchArgs`, `GPU_INSPECT_INIT_SCRIPT`, `inspectGpuInfo`, `inspectCanvas`, `runDesignAudit`, `applyPreviewCss`, `runPerfAudit`, `SystemOneScreenJudge`, `judgeFromScreen`, `ChatCompletionsImageUnderstanding`, `decideFromScreen`, `screenSchema` |
 | Safety & multi-actor replay | `matchesAllowedDomain`, `loadSafetyPolicyFile`, `checkStorageStateFreshness`, `globToRegExp`, `evaluateSafetyPolicy`, `ActorSessionPool`, `DEFAULT_ACTOR_ID` |
 
+## Trace replay (`@tontoko/jev-browser/trace`)
+
+`@tontoko/jev-browser/trace` replays materialized plain-JSON state-machine traces (`{ init, steps: [{ action, kind: "action" | "environment", param?, state?, actor? }], fault? }`) against real browser pages with zero hard dependency on any external model checker. Browser replay runs strictly post-exploration on chosen traces; pass/fail verdicts come exclusively from deterministic browser oracles (`observe`, `verify`, `until`, or Playwright assertions).
+
+| Export | Purpose |
+| --- | --- |
+| `parseTrace(input, options?)` | Validates and normalizes a plain-JSON trace object or JSON string; rejects non-plain JSON, circular structures, and step counts above `maxSteps` (`DEFAULT_MAX_TRACE_STEPS = 1000`) with `BrowserError('INVALID_ARGUMENT')`. |
+| `replayTrace(trace, adapter, options?)` | Stateless post-exploration runner: validates input, verifies `trace.init`, injects `trace.fault` hooks inside a scoped `TraceFaultScope`, executes `action` and `environment` steps, runs deterministic post-step oracles, and guarantees LIFO fault cleanup in `finally`. |
+| `ActorSessionPool` | Maps logical actor IDs (`single`, `shared-context`, `isolated-context`, or `fixed` mode) to dedicated `Page` / `JevBrowser` sessions, closing only pool-owned resources. |
+| `TraceFaultScope` / `createFaultScope()` | Scoped LIFO fault manager (`routePage`, `routeContext`, `routeNative`, `addDisposer`, idempotent `dispose()`) returning redacted `FaultCleanupResult` diagnostics. |
+| `diffStates(expected, observed)` | Deterministically computes redacted field-level diffs (`missing`, `unexpected`, `mismatch`) between expected model state and observed browser state. |
+| `formatTraceFailure(failure)` | Renders a redacted, URL-sanitized diagnostic report (phase, step index, diffs, actor URLs, and completed prefix) from a `TraceReplayFailure`. |
+
+See `examples/trace-replay.mjs` for a self-contained offline example using `parseTrace`, `ActorSessionPool`, `createFaultScope`, `replayTrace`, and `formatTraceFailure` with `JEV_API_KEY=''`.
+
 ## Goal continuation
 
 See [goal-continuation.md](goal-continuation.md) for checkpoint evidence, final assertions, immutable inputs, same-Page/origin/scope ownership and unknown-effect reconciliation. SDK, persistent CLI `resume` and MCP `browser_resume` share one runner. A thrown `BrowserError.partial` may contain the continuation; inspect it rather than re-running the original task.

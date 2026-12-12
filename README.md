@@ -277,6 +277,40 @@ try {
 `JevBrowser.launch()`, the CLI and MCP still need Node and playwright-core. `@cloudflare/playwright` is based on an older
 Playwright without AbortSignal options, so on Browser Run cancellation is bounded by Jev's own deadlines.
 
+## Deterministic trace replay (`@tontoko/jev-browser/trace`)
+
+`@tontoko/jev-browser/trace` replays plain-JSON traces (`{ init, steps, fault? }`) against real Playwright/`JevBrowser` sessions with zero runtime dependency on external model checkers:
+
+```ts
+import {
+  ActorSessionPool,
+  TraceFaultScope,
+  createFaultScope,
+  diffStates,
+  formatTraceFailure,
+  parseTrace,
+  replayTrace,
+} from '@tontoko/jev-browser/trace';
+
+const trace = parseTrace({
+  init: { count: 0 },
+  steps: [{ action: 'increment', kind: 'action', actor: 'editor', state: { count: 1 } }],
+});
+const pool = new ActorSessionPool({ mode: 'shared-context', context, defaultActorId: 'editor' });
+const scope: TraceFaultScope = createFaultScope();
+const result = await replayTrace(trace, {
+  actorPool: pool,
+  actions: { increment: async ({ page }) => { await page.locator('#inc').click(); } },
+  observe: async ({ page }) => ({ count: Number(await page.locator('#count').textContent()) }),
+  compareState: (expected, observed) => diffStates(expected, observed),
+});
+if (!result.ok) throw new Error(formatTraceFailure(result.failure));
+await scope.dispose();
+await pool.close();
+```
+
+`parseTrace` validates plain JSON traces, `ActorSessionPool` maps logical actors to isolated `Page`/`JevBrowser` sessions, `TraceFaultScope` / `createFaultScope` manage LIFO route and custom disposer teardown with redacted error reporting, `diffStates` computes deterministic field diffs, and `formatTraceFailure` formats redacted failure diagnostics. Try the offline fixture example with `JEV_API_KEY='' node examples/trace-replay.mjs`.
+
 ## Scope and migration
 
 This is a **functional alternative**, not a binary-compatible re-export of Microsoft or Browserbase packages. Tool configuration, CLI flags, SDK types, and result envelopes have documented differences. [The migration guide](docs/migration.md) maps the supported workflows and remaining boundaries.

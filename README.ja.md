@@ -162,6 +162,40 @@ try {
 `JevBrowser.launch()`・CLI・MCP は引き続き Node と playwright-core が必要です。`@cloudflare/playwright` は AbortSignal の
 オプションを持たない古い Playwright が元なので、Browser Run では中断は Jev 自身の期限で抑えます。
 
+## 決定論的トレースリプレイ（`@tontoko/jev-browser/trace`）
+
+`@tontoko/jev-browser/trace` は、外部モデルチェッカーへのランタイム依存なしで、プレーン JSON トレース（`{ init, steps, fault? }`）を実際の Playwright / `JevBrowser` セッション上で決定論的にリプレイします。
+
+```ts
+import {
+  ActorSessionPool,
+  TraceFaultScope,
+  createFaultScope,
+  diffStates,
+  formatTraceFailure,
+  parseTrace,
+  replayTrace,
+} from '@tontoko/jev-browser/trace';
+
+const trace = parseTrace({
+  init: { count: 0 },
+  steps: [{ action: 'increment', kind: 'action', actor: 'editor', state: { count: 1 } }],
+});
+const pool = new ActorSessionPool({ mode: 'shared-context', context, defaultActorId: 'editor' });
+const scope: TraceFaultScope = createFaultScope();
+const result = await replayTrace(trace, {
+  actorPool: pool,
+  actions: { increment: async ({ page }) => { await page.locator('#inc').click(); } },
+  observe: async ({ page }) => ({ count: Number(await page.locator('#count').textContent()) }),
+  compareState: (expected, observed) => diffStates(expected, observed),
+});
+if (!result.ok) throw new Error(formatTraceFailure(result.failure));
+await scope.dispose();
+await pool.close();
+```
+
+`parseTrace` でプレーン JSON トレースを検証し、`ActorSessionPool` で論理アクターごとの `Page` / `JevBrowser` を管理、`TraceFaultScope` / `createFaultScope` で LIFO 順のルート・障害解除を保証、`diffStates` で決定論的な状態差分を算出、`formatTraceFailure` で伏せ字済みの失敗診断を出力します。オフライン例は `JEV_API_KEY='' node examples/trace-replay.mjs` で実行できます。
+
 ## 実行と判定の境界
 
 Jevは観測済みの候補から操作を選び、Playwrightが実行します。存在しないセレクターやJavaScriptをモデルに生成させません。ただし、実在する候補の選び間違いまでなくなるわけではありません。

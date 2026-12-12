@@ -55,12 +55,63 @@ import { createMcpServer, type ToolProfile } from '@tontoko/jev-browser/mcp';
 import { semanticMatchers, type SemanticMatcherOptions } from '@tontoko/jev-browser/playwright';
 import {
   ActorSessionPool,
+  DEFAULT_ACTOR_ID,
+  DEFAULT_MAX_TRACE_STEPS,
+  TraceFaultScope,
   createFaultScope,
+  diffStates,
+  faultLookupKey,
+  formatTraceFailure,
+  normalizeTraceFaults,
   parseTrace,
   replayTrace,
+  sanitizeFailure,
+  sanitizeUrl,
+  type ActorBrowserOptions,
+  type ActorSession,
+  type ActorSessionPoolMode,
+  type ActorSessionPoolOptions,
+  type CompletedTraceStep,
+  type FaultCleanupError,
+  type FaultCleanupResult,
   type FaultScope,
+  type FixedMapActorPoolOptions,
+  type IsolatedContextActorPoolOptions,
+  type JsonArray,
+  type JsonObject,
+  type JsonPrimitive,
+  type JsonValue,
+  type NativeRouteInstallCommand,
+  type ParseTraceOptions,
+  type RouteHandler,
+  type RouteUrlMatcher,
+  type SharedContextActorPoolOptions,
+  type SinglePageActorPoolOptions,
   type Trace,
+  type TraceActionContext,
+  type TraceActionHandler,
+  type TraceActorResolver,
+  type TraceEnvironmentContext,
+  type TraceEnvironmentHandler,
+  type TraceFailurePhase,
+  type TraceFault,
+  type TraceFaultCleanup,
+  type TraceFaultContext,
+  type TraceFaultHandler,
+  type TraceFaultItem,
+  type TraceFieldDiff,
+  type TraceFieldDiffReason,
+  type TraceOracleContext,
+  type TraceOracleVerdict,
+  type TraceReplayAdapter,
+  type TraceReplayFailed,
+  type TraceReplayFailure,
+  type TraceReplayOptions,
   type TraceReplayResult,
+  type TraceReplaySuccess,
+  type TraceSetupContext,
+  type TraceStep,
+  type TraceStepKind,
 } from '@tontoko/jev-browser/trace';
 import {
   attachBrowserRunPage,
@@ -80,6 +131,12 @@ export const usageNotAny: AssertNotAny<NonNullable<DecisionResult['usage']>> = t
 export const fetchNotAny: AssertNotAny<NonNullable<JevOptions['fetch']>> = true;
 export const workerStateNotAny: AssertNotAny<WorkerDecisionRequest['state']> = true;
 export const workerUsageNotAny: AssertNotAny<NonNullable<WorkerDecisionResult['usage']>> = true;
+export const traceNotAny: AssertNotAny<Trace> = true;
+export const traceReplayResultNotAny: AssertNotAny<TraceReplayResult> = true;
+export const traceReplayOptionsNotAny: AssertNotAny<TraceReplayOptions> = true;
+export const actorSessionPoolOptionsNotAny: AssertNotAny<ActorSessionPoolOptions> = true;
+export const faultScopeNotAny: AssertNotAny<FaultScope> = true;
+export const traceReplayFailureNotAny: AssertNotAny<TraceReplayFailure> = true;
 
 const customFetch: DecisionFetch = async (input: string, init?: RequestInit): Promise<Response> =>
   globalThis.fetch(input, init);
@@ -124,12 +181,66 @@ export function exerciseEntrypoints(page: Page, locator: Locator, binding: unkno
   const workerOpts: BrowserRunOptions = { keepAlive: 60_000, engine: engineB };
   const workerSession = launchBrowserRun(binding, workerOpts);
   const workerBrowser = attachBrowserRunPage(page, { engine: engineC });
-  const pool = new ActorSessionPool({ mode: 'single', browser });
+  const poolOptions: ActorSessionPoolOptions = { mode: 'single', browser, defaultActorId: DEFAULT_ACTOR_ID };
+  const pool = new ActorSessionPool(poolOptions);
   const faultScope: FaultScope = createFaultScope();
-  const parsedTrace: Trace = parseTrace({ init: { ok: true }, steps: [] });
-  const traceReplay: Promise<TraceReplayResult> = replayTrace(parsedTrace, { actorPool: pool, actions: {} });
-  void faultScope;
-  void traceReplay;
+  const explicitScope = new TraceFaultScope();
+  const parseOpts: ParseTraceOptions = { maxSteps: DEFAULT_MAX_TRACE_STEPS };
+  const parsedTrace: Trace = parseTrace({ init: { ok: true }, steps: [] }, parseOpts);
+  const replayOpts: TraceReplayOptions = { maxSteps: DEFAULT_MAX_TRACE_STEPS, throwOnFailure: false };
+  const traceReplay: Promise<TraceReplayResult> = replayTrace(parsedTrace, { actorPool: pool, actions: {} }, replayOpts);
+  const diffs: TraceFieldDiff[] = diffStates({ ok: true }, { ok: false });
+  const normalizedFaults: readonly TraceFaultItem[] = normalizeTraceFaults(parsedTrace.fault);
+  const firstFaultKey: string | undefined = normalizedFaults[0] ? faultLookupKey(normalizedFaults[0]) : undefined;
+  const cleanUrl: string = sanitizeUrl('https://user:pass@example.test/path?token=abc');
+  const sampleFailure: TraceReplayFailure = sanitizeFailure({
+    phase: 'oracle',
+    stepIndex: 0,
+    message: 'mismatch',
+    diffs,
+    completedSteps: [],
+  });
+  const formatted: string = formatTraceFailure(sampleFailure);
+  type AllTraceTypes = [
+    ActorBrowserOptions,
+    ActorSession,
+    ActorSessionPoolMode,
+    CompletedTraceStep,
+    FaultCleanupError,
+    FaultCleanupResult,
+    FixedMapActorPoolOptions,
+    IsolatedContextActorPoolOptions,
+    JsonArray,
+    JsonObject,
+    JsonPrimitive,
+    JsonValue,
+    NativeRouteInstallCommand,
+    RouteHandler,
+    RouteUrlMatcher,
+    SharedContextActorPoolOptions,
+    SinglePageActorPoolOptions,
+    TraceActionContext,
+    TraceActionHandler,
+    TraceActorResolver,
+    TraceEnvironmentContext,
+    TraceEnvironmentHandler,
+    TraceFailurePhase,
+    TraceFault,
+    TraceFaultCleanup,
+    TraceFaultContext,
+    TraceFaultHandler,
+    TraceFieldDiffReason,
+    TraceOracleContext,
+    TraceOracleVerdict,
+    TraceReplayAdapter,
+    TraceReplayFailed,
+    TraceReplaySuccess,
+    TraceSetupContext,
+    TraceStep,
+    TraceStepKind,
+  ];
+  const _typeCheck: AllTraceTypes | undefined = undefined;
+  void [faultScope, explicitScope, traceReplay, firstFaultKey, cleanUrl, formatted, _typeCheck];
   return { engineA, engineB, engineC, mcpProfile, matcherOpts, workerOpts, workerSession, workerBrowser, request, result };
 }
 `;

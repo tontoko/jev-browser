@@ -7,6 +7,7 @@ export const REQUIRED_PRIVATE_FIELDS = {
   'src/decision.ts': ['clientConfig', 'clientPromise'],
   'src/screen-judge.ts': ['apiKey', 'url'],
   'src/image-understanding.ts': ['endpoint', 'apiKey'],
+  'src/replay/actor-pool.ts': ['options'],
 };
 
 export const CREDENTIAL_FIELD_RE =

@@ -118,6 +118,10 @@ export const REDACTION_REQUIRED_CALLERS = [
   'src/node-stores.ts',
   'src/sqlite-store.ts',
   'src/cache-key.ts',
+  'src/trace/diagnostics.ts',
+  'src/trace/fault-scope.ts',
+  'src/trace/runner.ts',
+  'src/trace/schema.ts',
 ];
 
 export function checkRedactionWiring(importGraph, requiredCallers = REDACTION_REQUIRED_CALLERS) {
