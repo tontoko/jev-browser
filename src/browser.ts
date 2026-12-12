@@ -27,6 +27,7 @@ import { buildDiagnoseResult, captureAnnotatedScreenshot, executeWebMcp, extract
 import { ensureScreenController, runScreenOp, screenDecideOp, screenJudgeOp } from './browser/screen-ops.js';
 import { compareSemanticBatchOp, locateSemanticBatchOp } from './browser/semantic-ops.js';
 import { SETTLE_GRACE_MS, buildView, classifyFailure, positiveInteger, remainingTime, resolveTrajectoryConfig, settle, tabClosed, within, wrapDecisionCache, type ContinuationState, type Limits, type Operation, type Pending, type ResolvedTrajectoryConfig, type View } from './browser/shared.js';
+import { SnapshotBaselineStore } from './browser/snapshot-baseline.js';
 
 const pendingLaunchMeta = new WeakMap<BrowserOptions, LaunchCoreMeta>();
 
@@ -95,7 +96,7 @@ export class JevBrowser {
   private previousPerfAudit?: PerfAuditResult;
   private readonly blockedPolicyEvents: BlockedPolicyEvent[] = [];
   private defaultTrajectoryStore?: TrajectoryStore;
-  private previousSnapshot?: Snapshot;
+  private readonly snapshotBaselines = new SnapshotBaselineStore();
   private ownedStores: { close(): Promise<void> }[] = [];
 
   constructor(options: BrowserOptions) {
@@ -231,7 +232,7 @@ export class JevBrowser {
       resolveTrajectory: override => this.resolveTrajectoryStore(override),
       exclusive: (options, fn, command) => this.exclusive(options, fn, command),
       scoped: (scope, operation, fn) => this.scoped(scope, operation, fn),
-      snapshot: options => this.snapshot(options), native: (cmd, options) => this.native(cmd, options),
+      snapshot: (options, updateBaseline = false) => this.captureSnapshot(options, updateBaseline), native: (cmd, options) => this.native(cmd, options),
       getLastHash: () => this.lastScreenshotHash, setLastHash: hash => { this.lastScreenshotHash = hash; },
       getPreviousPerfAudit: () => this.previousPerfAudit, setPreviousPerfAudit: result => { this.previousPerfAudit = result; },
       assertSemanticBatch: (requests, options) => this.assertSemanticBatch(requests, options),
@@ -340,17 +341,25 @@ export class JevBrowser {
     return { url: String(result.url) };
   }
 
+  private captureSnapshot(options: OperationOptions = {}, updateBaseline = true): Promise<Snapshot> {
+    return captureSnapshotOp(
+      this.hostSource(),
+      updateBaseline ? (page, snapshot) => { this.snapshotBaselines.set(page, options, snapshot); } : undefined,
+      options,
+    );
+  }
+
   async snapshot(options: OperationOptions = {}): Promise<Snapshot> {
-    return captureSnapshotOp(this.hostSource(), snapshot => { this.previousSnapshot = snapshot; }, options);
+    return this.captureSnapshot(options, true);
   }
 
   async snapshotDiff(options: OperationOptions = {}): Promise<SnapshotDiff> {
-    const prev = this.previousSnapshot;
-    return diffSnapshots(prev, await this.snapshot(options));
+    const prev = this.snapshotBaselines.get(this.page, options);
+    return diffSnapshots(prev, await this.captureSnapshot(options, true));
   }
 
   async findElements(query: FindElementsQuery = {}, options: OperationOptions = {}): Promise<FindElementsResult> {
-    return filterSnapshotElements(await this.snapshot(options), query);
+    return filterSnapshotElements(await this.captureSnapshot(options, false), query);
   }
 
   async takeScreenshot(request: TakeScreenshotRequest = {}, options: OperationOptions = {}): Promise<Record<string, unknown>> {
