@@ -22,7 +22,6 @@ jobs:
         with:
           node-version: '24'
           cache: npm
-          package-manager-cache: false
       - run: npm ci --ignore-scripts --no-audit --no-fund
       - run: npm run lint
       - run: npm run typecheck
@@ -30,6 +29,7 @@ jobs:
       - run: npm run check:arch
       - run: npm run check:rails
   verify:
+    needs: [lint]
     name: ${{ matrix.os }} / Node ${{ matrix.node }} / ${{ matrix.browser }}${{ matrix.playwright && format(' / playwright-core {0}', matrix.playwright) || '' }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
@@ -57,11 +57,47 @@ jobs:
         with:
           node-version: ${{ matrix.node }}
           cache: npm
-          package-manager-cache: false
       - run: npm ci --ignore-scripts --no-audit --no-fund
       - if: matrix.playwright
-        run: npm install --no-save --ignore-scripts --no-audit --no-fund playwright-core@${{ matrix.playwright }} @playwright/test@${{ matrix.playwright }}
-      - run: npx playwright install --with-deps chromium ${{ matrix.browser }}
+        run: npm install --no-save --prefer-offline --ignore-scripts --no-audit --no-fund playwright-core@${{ matrix.playwright }} @playwright/test@${{ matrix.playwright }}
+      - name: Resolve Playwright cache metadata
+        id: playwright-meta
+        shell: bash
+        env:
+          MATRIX_BROWSER: ${{ matrix.browser }}
+          MATRIX_PLAYWRIGHT: ${{ matrix.playwright }}
+        run: |
+          node --input-type=module <<'NODE'
+          import { appendFileSync, readFileSync } from 'node:fs';
+          import { homedir } from 'node:os';
+          import { join } from 'node:path';
+          const lock = JSON.parse(readFileSync('package-lock.json', 'utf8'));
+          const version = process.env.MATRIX_PLAYWRIGHT || lock.packages['node_modules/playwright-core'].version;
+          const cacheDir = process.platform === 'darwin'
+            ? join(homedir(), 'Library', 'Caches', 'ms-playwright')
+            : process.platform === 'win32'
+              ? join(process.env.LOCALAPPDATA || join(homedir(), 'AppData', 'Local'), 'ms-playwright')
+              : join(homedir(), '.cache', 'ms-playwright');
+          const browsers = process.env.MATRIX_BROWSER === 'chromium'
+            ? 'chromium'
+            : `chromium ${process.env.MATRIX_BROWSER}`;
+          appendFileSync(
+            process.env.GITHUB_OUTPUT,
+            `version=${version}\ncache_dir=${cacheDir}\nbrowsers=${browsers}\n`,
+          );
+          NODE
+      - name: Cache Playwright browsers
+        id: playwright-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ${{ steps.playwright-meta.outputs.cache_dir }}
+          key: playwright-${{ runner.os }}-${{ matrix.browser }}-${{ steps.playwright-meta.outputs.version }}
+      - name: Install Playwright browsers (cache miss)
+        if: steps.playwright-cache.outputs.cache-hit != 'true'
+        run: npx playwright install --with-deps ${{ steps.playwright-meta.outputs.browsers }}
+      - name: Install Playwright Linux system libraries (cache hit)
+        if: steps.playwright-cache.outputs.cache-hit == 'true' && runner.os == 'Linux'
+        run: npx playwright install-deps ${{ steps.playwright-meta.outputs.browsers }}
       - run: npm run check
       - run: npm run check:examples
       - if: '!matrix.playwright'
