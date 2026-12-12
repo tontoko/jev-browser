@@ -89,10 +89,6 @@ function withUntrustedPageBoundary(instructions: string): string {
     : `${UNTRUSTED_PAGE_BOUNDARY}\n${instructions}`;
 }
 
-function hasAttachedPage(state: Record<string, unknown> | undefined): boolean {
-  return Boolean(state && typeof state === 'object' && 'page' in state && state.page !== undefined && state.page !== null);
-}
-
 /** System One-compatible image judge (Workers AI run URL or System One API root). */
 export class SystemOneScreenJudge implements ScreenJudge {
   readonly defaultThreshold: number;
@@ -116,10 +112,9 @@ export class SystemOneScreenJudge implements ScreenJudge {
     this.#timeoutMs = options.timeoutMs ?? 30_000;
   }
   async judge(input: ScreenJudgeInput, options: { signal?: AbortSignal } = {}) {
-    const frameUntrusted = hasAttachedPage(input.state);
     const questions = Object.fromEntries(Object.entries(input.items).map(([id, instructions]) => [id, {
       type: 'noul',
-      instructions: frameUntrusted ? withUntrustedPageBoundary(instructions) : instructions,
+      instructions: withUntrustedPageBoundary(instructions),
     }]));
     const body = { model: this.#model, state: input.state, questions, images: input.images.map(image => `data:${image.mimeType};base64,${image.data}`) };
     const signal = AbortSignal.any([AbortSignal.timeout(this.#timeoutMs), ...(options.signal ? [options.signal] : [])]);
@@ -162,10 +157,9 @@ export async function judgeFromScreen(
   const max = request.maxPageChars ?? 30_000;
   const content = page.content.slice(0, max);
   const state = { ...(structuredClone(request.state ?? {})), ...(page.kind !== 'none' ? { page: { [page.kind]: content } } : {}) };
-  const frameUntrusted = page.kind !== 'none' || hasAttachedPage(state);
   const items = Object.fromEntries(Object.entries(request.items).map(([id, item]) => {
     const raw = typeof item === 'string' ? item : item.instructions;
-    return [id, frameUntrusted ? withUntrustedPageBoundary(raw) : raw];
+    return [id, withUntrustedPageBoundary(raw)];
   }));
   const thresholds = Object.fromEntries(Object.entries(request.items).map(([id, item]) => [id, typeof item === 'object' && item.threshold !== undefined ? item.threshold : base]));
   const images = screen.frames.map(frame => ({ data: frame.data, mimeType: 'image/png' as const }));
