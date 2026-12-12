@@ -19,7 +19,7 @@ const observation = {
   maxCandidates: positiveInteger.optional().describe('Most action, extraction or semantic candidates in this call (default: session limit, 250). Values above 2000 are clamped.'),
   exclude: z.array(z.string().min(1)).max(64).optional().describe('CSS selectors whose subtrees, including open shadow content, are left out of this observation, such as ads or navigation.'),
 };
-export const observationKeys = ['maxElements', 'maxTexts', 'maxCandidates', 'exclude'] as const;
+const observationKeys = ['maxElements', 'maxTexts', 'maxCandidates', 'exclude'] as const;
 const instruction = z.string().trim().min(1);
 const values = z.record(z.string().min(1), z.string()).optional().describe('Named literal inputs, referred to by name in instruction. Values are withheld from Jev.');
 const runValues = z.record(z.string(),z.json()).optional();

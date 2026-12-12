@@ -14,7 +14,7 @@ export interface LaunchCoreMeta {
   launchEvidence?: Record<string, unknown>;
 }
 
-export interface NodeRuntimeAdapter {
+interface NodeRuntimeAdapter {
   assertPlaywrightCore(): void;
   playwrightCoreVersion(): string | undefined;
   launchBrowser<T>(

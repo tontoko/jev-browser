@@ -3,7 +3,7 @@ import type { DecisionRequest, DecisionResult } from './decision.js';
 import type { Captured } from './observation.js';
 import { waitForFrameProgress } from './observation.js';
 import type { RunVerification, Snapshot, TextEvidence } from './types.js';
-export interface CommitReadback { verification: RunVerification; stage: 'final' | 'continue' }
+interface CommitReadback { verification: RunVerification; stage: 'final' | 'continue' }
 import type { InputBinding } from './bindings.js';
 const normalized = (text: string) => text.replace(/\s+/g,' ').trim();
 const fieldTokens = (text: string): string[] =>

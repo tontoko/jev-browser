@@ -55,7 +55,7 @@ export function publicURL(value: string): string {
 }
 export interface ElementRef { frame: Frame; handle: ElementHandle<Element>; signature: string; info: ElementInfo }
 /** One observed frame: its document URL at capture time and, for a scoped capture, the roots that bounded it (owned by the capture). */
-export interface CapturedFrame { frame: Frame; rawURL: string; roots?: ElementHandle<Element>[] }
+interface CapturedFrame { frame: Frame; rawURL: string; roots?: ElementHandle<Element>[] }
 export interface Captured {
   /** The Page this observation belongs to. */
   page: Page;
@@ -73,7 +73,7 @@ export interface Captured {
   dispose(): Promise<void>;
 }
 /** A resolved caller ref used as an observation root. The handle is owned by the caller and stays valid for the operation. */
-export interface ScopeRoot { frame: Frame; handle: ElementHandle<Element> }
+interface ScopeRoot { frame: Frame; handle: ElementHandle<Element> }
 /** A CSS selector evaluated in every frame, or one current element in its own frame. */
 export type Scope = string | ScopeRoot;
 /** Fresh handles for the scope roots in one frame; the caller disposes them. */
@@ -380,7 +380,7 @@ export async function currentSemanticEvidence(page: Page, captured: Captured, ev
   } catch { return; }
 }
 
-export interface LocatorEvidence { evidence: SemanticEvidence; frame: Frame; frameURL: string; rawURL: string }
+interface LocatorEvidence { evidence: SemanticEvidence; frame: Frame; frameURL: string; rawURL: string }
 export async function readLocatorEvidence(page:Page,locator:Locator,property:SemanticLocatorProperty,attribute:string|undefined,sourceId:string,
   options:{scope?:Scope;signal:AbortSignal;timeoutMs:number;current?:boolean}):Promise<LocatorEvidence> {
   options.signal.throwIfAborted();

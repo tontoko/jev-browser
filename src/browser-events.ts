@@ -5,7 +5,7 @@ import { getNodeRuntime, unavailableFileAccess, type FileAccessLike } from './br
 import { publicURL } from './observation.js';
 import type { BrowserDialog } from './types.js';
 
-export interface NativeBrowserConfig {
+interface NativeBrowserConfig {
   fileRoots?: string[];
   outputDir?: string;
   captureDialogs?: boolean;
@@ -13,7 +13,7 @@ export interface NativeBrowserConfig {
 }
 
 type Target = Locator | ElementHandle<Element>;
-export interface NativeHost {
+interface NativeHost {
   page(): Page;
   select(page: Page): Promise<void>;
   resolve(target: string, frame?: number): Promise<Target>;

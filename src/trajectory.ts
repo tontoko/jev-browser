@@ -20,7 +20,6 @@ export {
   type HealEvent,
   type SemanticLocatorSpec,
   type TrajectoryRecord,
-  type TrajectoryRepairOptions,
   type TrajectoryStep,
   type TrajectoryStore,
 };
@@ -209,7 +208,7 @@ interface ReplayAttemptBase {
   repairUsage: { requests: number; inputTokens: number; outputTokens: number; providerMs: number };
 }
 
-export type ReplayAttemptResult =
+type ReplayAttemptResult =
   | (ReplayAttemptBase & { status: 'verified'; verification: RunVerification })
   | (ReplayAttemptBase & { status: 'unverified' })
   | (ReplayAttemptBase & { status: 'failed'; failedStepIndex: number });

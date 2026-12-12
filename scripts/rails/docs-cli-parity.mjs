@@ -53,7 +53,7 @@ function matchWordIndexEquality(node, arrayName, indexValue) {
   return undefined;
 }
 
-export function extractPublicJevBrowserMethods(browserSource, file = 'src/browser.ts') {
+function extractPublicJevBrowserMethods(browserSource, file = 'src/browser.ts') {
   const { program } = parseSource(file, browserSource);
   const methods = [];
   walkAst(program, node => {
@@ -70,7 +70,7 @@ export function extractPublicJevBrowserMethods(browserSource, file = 'src/browse
   return [...new Set(methods)].sort();
 }
 
-export function extractCliSubcommands(cliSource, file = 'src/cli.ts') {
+function extractCliSubcommands(cliSource, file = 'src/cli.ts') {
   const { program } = parseSource(file, cliSource);
   const subcommands = new Set();
   walkAst(program, node => {

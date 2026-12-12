@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import { BrowserError } from './errors.js';
-import { createNoRedirectFetch, isLoopbackHost, validateEndpointURL } from './url-policy.js';
+import { createNoRedirectFetch, validateEndpointURL } from './url-policy.js';
 
 export type DecisionJson = null | boolean | number | string | DecisionJson[] | { [key: string]: DecisionJson };
 export type DecisionState = string | { [key: string]: DecisionJson } | DecisionJson[];
@@ -100,7 +100,6 @@ export const workersAiFetch = (runUrl: string, model: string, inner: DecisionFet
 };
 /** Empty or whitespace-only settings are unset, matching `.env` files that leave a key blank. */
 export const setting = (value: string | undefined) => value?.trim() || undefined;
-export const loopback = isLoopbackHost;
 
 /** Hosted Jev answers an over-long request with HTTP 400 `{"detail":{"error_type":"max_tokens_exceeded"}}`. */
 const tokenLimitRejection = (error: unknown): boolean => {

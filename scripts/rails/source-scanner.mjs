@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { parseSync } from 'oxc-parser';
 
-export const SUPPRESSION_DIRECTIVE_RE =
+const SUPPRESSION_DIRECTIVE_RE =
   /\b(?:biome-ignore(?:-(?:start|end))?|eslint-disable(?:-(?:next-)?line)?|oxlint-disable(?:-(?:next-)?line)?)\b|@ts-(?:ignore|nocheck|expect-error)\b/;
 
 export function trackedFiles(repoRoot, filter = () => true) {
@@ -118,22 +118,6 @@ export function findLintSuppressions(file, source) {
     }
   }
   return hits;
-}
-
-export function hasPrivateClassField(file, source, fieldName) {
-  const parsed = parseSource(file, source);
-  let found = false;
-  walkAst(parsed.program, node => {
-    if (found) return;
-    if (
-      node.type === 'PropertyDefinition' &&
-      node.key?.type === 'PrivateIdentifier' &&
-      node.key.name === fieldName
-    ) {
-      found = true;
-    }
-  });
-  return found;
 }
 
 export function parseModuleImports(file, source) {

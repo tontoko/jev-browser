@@ -6,7 +6,7 @@ import { RedirectGuard, hasRedirectPolicy, policyDenies, type RedirectPolicy } f
 import type { BlockedPolicyEvent } from '../safety-policy-core.js';
 import type { BrowserOptions } from '../types.js';
 
-export interface InstalledNetworkPolicies {
+interface InstalledNetworkPolicies {
   redirectGuard?: RedirectGuard;
   cleanup?: () => Promise<void>;
 }

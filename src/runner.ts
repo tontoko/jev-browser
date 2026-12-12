@@ -25,7 +25,7 @@ export interface PendingCommitState { effectId: string; before?: [string,number]
 export interface ResolvedInput {path:string;resolution:SelectionResolution}
 export interface RunSeed { resolutions?: ResolvedInput[]; carriedInputs?: string[]; checkpoints?: GoalCheckpoint[]; checkpointedInputs?: string[]; pendingUnknown?: PendingCommitState; verifiedActionKeys?: string[] }
 
-export interface RunHost {
+interface RunHost {
   page(): Page;
   capture(): Promise<Captured>;
   captureChoice(ref:ElementRef,value:string,anchor:Captured):Promise<Captured>;

@@ -83,7 +83,7 @@ export function bindingQuestions(snapshot: Snapshot, inputs: InputBinding[], all
   }]));
 }
 
-export interface ControlState {
+interface ControlState {
   connected: boolean; value: string | boolean | string[] | undefined; valid: boolean; expanded?: boolean;
 }
 /** This returns local values only. It is not part of the model observation. */

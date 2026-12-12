@@ -2,7 +2,7 @@ import { createRequire } from 'node:module';
 import { BrowserError } from './errors.js';
 
 /** The playwright-core peer range this package supports. Keep in sync with package.json peerDependencies. */
-export const playwrightCoreRange = '>=1.62.0 <2';
+const playwrightCoreRange = '>=1.62.0 <2';
 let resolved: string | null | undefined;
 /**
  * The playwright-core this package resolves: the caller's peer installation, shared with its own Playwright.

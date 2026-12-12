@@ -3,7 +3,7 @@ import { chmodSync, mkdirSync, renameSync, rmSync, writeFileSync } from 'node:fs
 import { dirname } from 'node:path';
 
 /** Owner read/write only (`rw-------`) on POSIX filesystems. */
-export const OWNER_ONLY_FILE_MODE = 0o600;
+const OWNER_ONLY_FILE_MODE = 0o600;
 
 function chmodBestEffortSync(filePath: string, mode = OWNER_ONLY_FILE_MODE): void {
   if (process.platform === 'win32') return;
