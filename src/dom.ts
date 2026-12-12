@@ -12,29 +12,49 @@ const editableHost = (el: Element) => el instanceof HTMLElement && el.isContentE
 /** Editable content and native option labels are values, not surrounding context. */
 const valueHost = (el: Element) => ['SELECT','DATALIST','OPTION','OPTGROUP','TEXTAREA','INPUT'].includes(el.tagName) || el instanceof HTMLElement && el.isContentEditable;
 const valueHostSelector = 'select,datalist,option,textarea,input,[contenteditable]:not([contenteditable="false"])';
-/** Displayed text of a context group without the text of form controls or editors inside it. */
-function contextText(el: Element | null | undefined): string {
-  if (!(el instanceof HTMLElement) || valueHost(el)) return '';
-  if (!el.querySelector(valueHostSelector)) return el.innerText ?? '';
-  const parts: string[] = [], ownTextVisible = getComputedStyle(el).visibility === 'visible';
-  for (const node of el.childNodes) {
-    if (node.nodeType === Node.TEXT_NODE) { if (ownTextVisible) parts.push(node.textContent ?? ''); continue; }
-    if (!(node instanceof HTMLElement)) continue;
-    const style = getComputedStyle(node);
-    if (style.display === 'none') continue;
-    // Inline children join without a separator, like innerText; block children are separated.
-    const text = contextText(node);
-    parts.push(style.display.startsWith('inline') ? text : ` ${text} `);
-  }
-  return parts.join('');
+interface ContextCache {
+  text: WeakMap<Element, string>;
+  context: WeakMap<Element, string>;
 }
-function context(el: Element): string {
+/** Displayed text of a context group without the text of form controls or editors inside it. */
+function contextText(el: Element | null | undefined, cache?: ContextCache): string {
+  if (!(el instanceof HTMLElement) || valueHost(el)) return '';
+  const cached = cache?.text.get(el);
+  if (cached !== undefined) return cached;
+  let result: string;
+  if (!el.querySelector(valueHostSelector)) {
+    result = el.innerText ?? '';
+  } else {
+    const parts: string[] = [], ownTextVisible = getComputedStyle(el).visibility === 'visible';
+    for (const node of el.childNodes) {
+      if (node.nodeType === Node.TEXT_NODE) { if (ownTextVisible) parts.push(node.textContent ?? ''); continue; }
+      if (!(node instanceof HTMLElement)) continue;
+      const style = getComputedStyle(node);
+      if (style.display === 'none') continue;
+      // Inline children join without a separator, like innerText; block children are separated.
+      const text = contextText(node, cache);
+      parts.push(style.display.startsWith('inline') ? text : ` ${text} `);
+    }
+    result = parts.join('');
+  }
+  cache?.text.set(el, result);
+  return result;
+}
+function context(el: Element, cache?: ContextCache): string {
+  const cached = cache?.context.get(el);
+  if (cached !== undefined) return cached;
   const definition = el.closest('dd');
   const term = definition?.previousElementSibling;
-  if (term?.tagName === 'DT') return normalize(`${contextText(term)} ${contextText(definition)}`).slice(0, 500);
-  const group = el.closest('tr,[role="row"],li,[role="listitem"]')
-    ?? el.closest('fieldset,form,article,section,[role="dialog"]') ?? el.parentElement;
-  return normalize(contextText(group)).slice(0, 500);
+  let result: string;
+  if (term?.tagName === 'DT') {
+    result = normalize(`${contextText(term, cache)} ${contextText(definition, cache)}`).slice(0, 500);
+  } else {
+    const group = el.closest('tr,[role="row"],li,[role="listitem"]')
+      ?? el.closest('fieldset,form,article,section,[role="dialog"]') ?? el.parentElement;
+    result = normalize(contextText(group, cache)).slice(0, 500);
+  }
+  cache?.context.set(el, result);
+  return result;
 }
 function isFillable(el: Element): boolean {
   if (el instanceof HTMLTextAreaElement || editableHost(el)) return true;
@@ -47,7 +67,7 @@ export function checkedState(el: Element): boolean | 'mixed' | undefined {
   const value = el.getAttribute('aria-checked');
   return value === 'mixed' ? 'mixed' : value === 'true' ? true : value === 'false' ? false : undefined;
 }
-export function describe(el: Element) {
+export function describe(el: Element, cache?: ContextCache) {
   const input = el as HTMLInputElement;
   const role = getRole(el) ?? (editableHost(el) ? 'textbox' : '');
   const options = el instanceof HTMLSelectElement ? Array.from(el.options).map((o, index) => ({
@@ -58,7 +78,7 @@ export function describe(el: Element) {
   const info = {
     role,
     name: normalize(computeAccessibleName(el)),
-    context: context(el),
+    context: context(el, cache),
     tag: el.tagName.toLowerCase(),
     inputType: el instanceof HTMLInputElement ? input.type : '',
     fieldName: el.getAttribute('name') ?? '',
@@ -152,6 +172,7 @@ export function progressChanged(previous?: string, scopedRoots?: Element[]): str
 const actionableRoles = new Set(['button','link','textbox','searchbox','checkbox','radio','switch','combobox','listbox','menuitem','menuitemcheckbox','menuitemradio','tab','option']);
 export type SemanticTextKind = 'text' | 'href' | 'checked';
 export function observe(options: { maxElements: number; maxTexts: number; maxHrefs?: number }, scopedRoots?: Element[], explicitRecords?: Element[], excludedRoots?: Element[]) {
+  const cache: ContextCache = { text: new WeakMap<Element, string>(), context: new WeakMap<Element, string>() };
   const nodes: Element[] = [];
   const elements: ReturnType<typeof describe>[] = [];
   const texts: { text: string; context: string; role: string; value?: boolean; attribute?: string; truncated?: boolean }[] = [];
@@ -176,9 +197,10 @@ export function observe(options: { maxElements: number; maxTexts: number; maxHre
       if (el.shadowRoot) roots.push(el.shadowRoot);
       if (['SCRIPT','STYLE','NOSCRIPT','TEMPLATE','HEAD','META','TITLE','LINK'].includes(el.tagName) || !visible(el)) continue;
       const role = getRole(el) ?? '';
+      let described: ReturnType<typeof describe> | undefined;
       if (actionableRoles.has(role) || isFillable(el)) {
         if (nodes.length >= options.maxElements) truncatedElements = true;
-        else { nodes.push(el); elements.push(describe(el)); }
+        else { described = describe(el, cache); nodes.push(el); elements.push(described); }
       }
       // Eligibility is shared with progress waits; retain original displayed text.
       const text = observedText(el,role);
@@ -191,26 +213,55 @@ export function observe(options: { maxElements: number; maxTexts: number; maxHre
       }
       if (text !== undefined) {
         if (displayed >= options.maxTexts) truncatedTexts = true;
-        else { displayed++; textKinds.push('text'); textNodes.push(el); texts.push({ text: shortened(text), context: context(el), role, ...(text.length > maxTextLength ? { truncated: true } : {}) }); }
+        else { displayed++; textKinds.push('text'); textNodes.push(el); texts.push({ text: shortened(text), context: context(el, cache), role, ...(text.length > maxTextLength ? { truncated: true } : {}) }); }
       }
       if (el instanceof HTMLAnchorElement && el.hasAttribute('href')) {
         if (hrefs >= maxHrefs) truncatedTexts = true;
-        else { hrefs++; textKinds.push('href'); textNodes.push(el); texts.push({ text: el.href, context: `${computeAccessibleName(el)} ${context(el)}`, role: 'link', attribute: 'href' }); }
+        else { hrefs++; textKinds.push('href'); textNodes.push(el); texts.push({ text: el.href, context: `${computeAccessibleName(el)} ${context(el, cache)}`, role: 'link', attribute: 'href' }); }
       }
       if (['checkbox','radio','switch'].includes(role)) {
-        const d = describe(el);
         if (displayed >= options.maxTexts) truncatedTexts = true;
-        else { displayed++; textKinds.push('checked'); textNodes.push(el); texts.push({ text: d.info.name, context: d.info.context, role, ...(typeof d.info.checked === 'boolean' ? { value: d.info.checked } : {}) }); }
+        else {
+          const d = described ?? describe(el, cache);
+          displayed++; textKinds.push('checked'); textNodes.push(el); texts.push({ text: d.info.name, context: d.info.context, role, ...(typeof d.info.checked === 'boolean' ? { value: d.info.checked } : {}) });
+        }
       }
     }
     if (scanned > 6000) break;
   }
   const recordNodes = (explicitRecords ?? [...visited].filter(el => el.matches('tbody tr,[role="row"],li,[role="listitem"],article'))).filter(el => visited.has(el) && visible(el));
+  const recordIndexByElement = new Map<Element, number>();
+  for (let i = 0; i < recordNodes.length; i++) {
+    const el = recordNodes[i]!;
+    if (!recordIndexByElement.has(el)) recordIndexByElement.set(el, i);
+  }
+  const recordTexts: number[][] = recordNodes.map(() => []);
+  for (let i = 0; i < textNodes.length; i++) {
+    let cur: Element | null = textNodes[i]!;
+    while (cur) {
+      const recIndex = recordIndexByElement.get(cur);
+      if (recIndex !== undefined) recordTexts[recIndex]!.push(i);
+      cur = cur.parentElement;
+    }
+  }
   const records = recordNodes.map((el, index) => {
-    const parent = recordNodes.findIndex(other => other !== el && other.contains(el) && !recordNodes.some(between => between !== other && between !== el && other.contains(between) && between.contains(el)));
-    return { index, parent: parent < 0 ? undefined : parent, readOnly: !el.matches('form,input,textarea,select,[contenteditable="true"]') && !el.querySelector('input,textarea,select,[contenteditable="true"]'), context: normalize(contextText(el)).slice(0, 1000), texts: textNodes.flatMap((node, i) => el === node || el.contains(node) ? [i] : []) };
+    let parent: number | undefined;
+    let anc = el.parentElement;
+    while (anc) {
+      const candidate = recordIndexByElement.get(anc);
+      if (candidate !== undefined) { parent = candidate; break; }
+      anc = anc.parentElement;
+    }
+    return { index, parent, readOnly: !el.matches('form,input,textarea,select,[contenteditable="true"]') && !el.querySelector('input,textarea,select,[contenteditable="true"]'), context: normalize(contextText(el, cache)).slice(0, 1000), texts: recordTexts[index]! };
   });
-  return { nodes, textNodes, textKinds, elements, texts, records, recordInventoryComplete:scanned<=6000, truncatedElements, truncatedTexts, changeKey: singlePassChange ? JSON.stringify(changeParts) : String(progressChanged(undefined, scopedRoots?.length ? scopedRoots : undefined)), busy: !!document.querySelector('[aria-busy="true"]') };
+  return {
+    nodes, textNodes, textKinds, elements, texts, records,
+    recordInventoryComplete: scanned <= 6000, truncatedElements, truncatedTexts,
+    changeKey: singlePassChange ? JSON.stringify(changeParts) : String(progressChanged(undefined, scopedRoots?.length ? scopedRoots : undefined)),
+    busy: !!document.querySelector('[aria-busy="true"]'),
+    title: document.title,
+    scroll: { y: window.scrollY, maxY: Math.max(0, (document.documentElement?.scrollHeight ?? 0) - window.innerHeight), height: window.innerHeight },
+  };
 }
 
 /** No global text search: options must belong to the popup declared by this control. */

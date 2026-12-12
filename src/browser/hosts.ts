@@ -268,6 +268,7 @@ export async function extractStructuredOp<S extends z.ZodType>(
         scope,
         requireScope: true,
         recordsScope: options.recordsScope,
+        includeHandles: false,
         signal: operation.signal,
         deadline: operation.deadline,
       });
