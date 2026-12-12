@@ -195,6 +195,70 @@ describe('RedirectGuard & policy rails (in-memory mocks)', () => {
     );
     assert.equal(await RedirectGuard.install(cdpFailCtx.context, policy, () => {}, true, 'webkit'), undefined);
   });
+
+  test('RedirectGuard browser-level CDP intercepts popup redirect hops, scopes by browserContextId, and fails closed on attach errors', async () => {
+    const calls = [];
+    const browserListeners = new Map();
+    const browserSession = {
+      on: (event, fn) => browserListeners.set(event, fn),
+      send: async (method, params) => {
+        calls.push({ method, params });
+      },
+      detach: async () => {
+        calls.push({ method: 'browser.detach' });
+      },
+    };
+    const { context, makePage } = createMockCdpContext();
+    context.browser = () => ({ newBrowserCDPSession: async () => browserSession });
+    context.newCDPSession = async () => ({
+      send: async method => (method === 'Target.getTargetInfo' ? { targetInfo: { targetId: 't-main', type: 'page', browserContextId: 'ctx-1' } } : {}),
+      detach: async () => {},
+    });
+    context.pages().push(makePage());
+
+    const blocked = [];
+    const guard = await RedirectGuard.install(context, { allowedDomains: ['https://app.example'] }, e => blocked.push(e), false, 'chromium');
+    assert.ok(guard);
+    assert.equal(calls[0].method, 'Target.setDiscoverTargets');
+    assert.equal(calls[1].method, 'Fetch.enable');
+
+    // Popup target created in guarded context (ctx-1) and another target in ctx-2
+    browserListeners.get('Target.targetCreated')({ targetInfo: { targetId: 't-popup', type: 'page', browserContextId: 'ctx-1' } });
+    browserListeners.get('Target.targetCreated')({ targetInfo: { targetId: 't-other', type: 'page', browserContextId: 'ctx-2' } });
+
+    // Popup first-navigation 302 hop in ctx-1 is blocked before context.on('page')
+    browserListeners.get('Fetch.requestPaused')({
+      requestId: 'r-popup-bad',
+      redirectedRequestId: 'r-popup-0',
+      frameId: 't-popup',
+      request: { url: 'https://evil.example/secret', method: 'GET' },
+      resourceType: 'Document',
+    });
+    // Redirect hop in another context (ctx-2) is continued untouched
+    browserListeners.get('Fetch.requestPaused')({
+      requestId: 'r-other-ctx',
+      redirectedRequestId: 'r-other-0',
+      frameId: 't-other',
+      request: { url: 'https://evil.example/other', method: 'GET' },
+      resourceType: 'Document',
+    });
+
+    assert.ok(calls.some(c => c.method === 'Fetch.failRequest' && c.params.requestId === 'r-popup-bad' && c.params.errorReason === 'BlockedByClient'));
+    assert.ok(calls.some(c => c.method === 'Fetch.continueRequest' && c.params.requestId === 'r-other-ctx'));
+    assert.equal(blocked.length, 1);
+    assert.equal(blocked[0].url, 'https://evil.example/secret');
+    await guard.close();
+    assert.ok(calls.some(c => c.method === 'Fetch.disable'));
+
+    // Failing browser CDP attach fails closed with CONFIG unless acceptUnverified is true
+    const failingCtx = createMockCdpContext();
+    failingCtx.context.browser = () => ({ newBrowserCDPSession: async () => { throw new Error('browser CDP failed'); } });
+    await assert.rejects(
+      () => RedirectGuard.install(failingCtx.context, { allowedDomains: ['https://app.example'] }, () => {}, false, 'chromium'),
+      err => err instanceof BrowserError && err.code === 'CONFIG',
+    );
+    assert.equal(await RedirectGuard.install(failingCtx.context, { allowedDomains: ['https://app.example'] }, () => {}, true, 'chromium'), undefined);
+  });
 });
 
 describe('extractGrounded oracle rails (in-memory mocks)', () => {

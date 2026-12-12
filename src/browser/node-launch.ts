@@ -1,6 +1,7 @@
 import { BrowserError, launchError } from '../errors.js';
 import { gpuLaunchArgs } from '../gpu-lab.js';
 import { assertPlaywrightCore } from '../playwright-core-version.js';
+import { hasRedirectPolicy } from '../redirect-guard.js';
 import { checkStorageStateFreshness } from '../safety-policy.js';
 import { redactLaunchEvidence } from '../screen.js';
 import type { BrowserLaunchOptions, BrowserOptions } from '../types.js';
@@ -56,9 +57,19 @@ export async function launchBrowser<T>(
     browserEngine: name as 'chromium' | 'firefox' | 'webkit',
     launchEvidence: redactLaunchEvidence(options),
   };
-  const contextOptions = {
+  const userContextOptions = {
     ...options.contextOptions,
     ...(options.storageState ? { storageState: options.storageState } : {}),
+  };
+  const policyActive = hasRedirectPolicy({
+    allowedDomains: options.allowedDomains?.filter(Boolean) ?? [],
+    safetyPolicy: options.safetyPolicy,
+  });
+  const contextOptions = {
+    ...(policyActive && options.contextOptions?.serviceWorkers === undefined
+      ? { serviceWorkers: 'block' as const }
+      : {}),
+    ...userContextOptions,
   };
   if (options.userDataDir) {
     const context = await start(() =>
@@ -101,7 +112,7 @@ export async function launchBrowser<T>(
   try {
     const attached = !!(options.cdpEndpoint || options.wsEndpoint);
     const existing = attached ? browser.contexts()[0] : undefined;
-    if (existing && Object.values(contextOptions).some(value => value !== undefined)) {
+    if (existing && Object.values(userContextOptions).some(value => value !== undefined)) {
       throw new BrowserError(
         'CONFIG',
         'contextOptions and storageState cannot be applied to an existing browser context reached through cdpEndpoint or wsEndpoint. Remove them, or launch a new browser.',
