@@ -2,6 +2,8 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { Client, InMemoryTransport } from '@modelcontextprotocol/client';
 import { JevBrowser, redactSecrets, redactString } from '../dist/index.js';
+import { commandSchemas, parseCommand } from '../dist/commands.js';
+import { nativeSchemas, parseNative } from '../dist/native-schemas.js';
 import { createMcpServer } from '../dist/mcp.js';
 import { fixtureBrowser } from './helpers.mjs';
 
@@ -208,4 +210,123 @@ test('Adaptive MCP Tool Catalog profiles (full, compact, minimal) slash tool cou
   assert.notEqual(exec.isError, true);
   const queried = await minimal.client.callTool({ name: 'browser_query', arguments: { command: 'assert', args: { target: '#b', property: 'text', expected: 'Clicked' } } });
   assert.notEqual(queried.isError, true);
+
+  // Default browser_tools omits inputSchema to stay compact
+  const defaultCatalog = await minimal.client.callTool({ name: 'browser_tools', arguments: {} });
+  assert.notEqual(defaultCatalog.isError, true);
+  assert.equal(defaultCatalog.structuredContent.tools.every(item => item.inputSchema === undefined), true);
+
+  // On-demand schema lookup via exact command (with or without browser_ prefix) and query + includeSchema
+  const fullByName = new Map(full.tools.map(tool => [tool.name, tool.inputSchema]));
+  for (const lookup of [{ command: 'select_option' }, { command: 'browser_select_option' }]) {
+    const res = await minimal.client.callTool({ name: 'browser_tools', arguments: lookup });
+    assert.notEqual(res.isError, true);
+    assert.equal(res.structuredContent.total, 1);
+    assert.equal(res.structuredContent.tools[0].command, 'select_option');
+    assert.deepEqual(res.structuredContent.tools[0].inputSchema, fullByName.get('browser_select_option'));
+  }
+
+  const screenLookup = await minimal.client.callTool({ name: 'browser_tools', arguments: { command: 'screen' } });
+  assert.notEqual(screenLookup.isError, true);
+  assert.equal(screenLookup.structuredContent.total, 1);
+  assert.deepEqual(screenLookup.structuredContent.tools[0].inputSchema, fullByName.get('browser_screen'));
+  for (const combinator of ['oneOf', 'anyOf', 'allOf']) {
+    assert.equal(screenLookup.structuredContent.tools[0].inputSchema[combinator], undefined);
+  }
+
+  const webmcpLookup = await minimal.client.callTool({ name: 'browser_tools', arguments: { query: 'webmcp', includeSchema: true } });
+  assert.notEqual(webmcpLookup.isError, true);
+  assert.equal(webmcpLookup.structuredContent.total, 1);
+  assert.deepEqual(webmcpLookup.structuredContent.tools[0].inputSchema, fullByName.get('browser_webmcp'));
+
+  // Active --caps restrictions prevent disabled commands from being exposed via command lookup or schema projection
+  const restricted = await connectMcp(t, core, { toolProfile: 'minimal', capabilities: [] });
+  for (const args of [{ command: 'webmcp' }, { command: 'evaluate' }, { query: 'webmcp', includeSchema: true }]) {
+    const res = await restricted.client.callTool({ name: 'browser_tools', arguments: args });
+    assert.notEqual(res.isError, true);
+    assert.equal(res.structuredContent.total, 0);
+    assert.deepEqual(res.structuredContent.tools, []);
+  }
+});
+
+test('Unified validation diagnostics cover gateway calls, batch_execute steps, and all 60 commands', async t => {
+  const browser = await fixtureBrowser();
+  const context = await browser.newContext();
+  const page = await context.newPage();
+  const core = new JevBrowser({ page });
+  t.after(async () => { await core.close(); await context.close(); await browser.close(); });
+  await page.setContent('<button id="b">Tap</button>');
+  const { client } = await connectMcp(t, core, { toolProfile: 'minimal' });
+
+  const parseError = res => {
+    assert.equal(res.isError, true);
+    return JSON.parse(res.content[0].text).error;
+  };
+
+  // Malformed gateway arguments return INVALID_ARGUMENT with details.issues, never OPERATION_FAILED
+  for (const [name, args] of [
+    ['browser_tools', { unknownProp: 1 }],
+    ['browser_tools', { category: 'bogus' }],
+    ['browser_query', { command: 'snapshot', extraKey: true }],
+    ['browser_query', { command: 42 }],
+    ['browser_execute', { command: 42 }],
+    ['browser_execute', {}],
+  ]) {
+    const err = parseError(await client.callTool({ name, arguments: args }));
+    assert.equal(err.code, 'INVALID_ARGUMENT', `${name} ${JSON.stringify(args)} must return INVALID_ARGUMENT`);
+    assert.ok(Array.isArray(err.details?.issues) && err.details.issues.length > 0, `${name} must return details.issues`);
+  }
+
+  // Invalid command args via browser_query, browser_execute (including .refine()), and batch_execute
+  const badQuery = parseError(await client.callTool({ name: 'browser_query', arguments: { command: 'assert', args: { target: '#b' } } }));
+  assert.equal(badQuery.code, 'INVALID_ARGUMENT');
+  assert.ok(badQuery.details.issues.some(i => i.path === 'property'));
+
+  const badRefine = parseError(await client.callTool({ name: 'browser_execute', arguments: { command: 'webmcp', args: { action: 'call' } } }));
+  assert.equal(badRefine.code, 'INVALID_ARGUMENT');
+  assert.ok(badRefine.details.issues.some(i => i.message.includes('webmcp call requires a tool name')));
+
+  const badBatch = await client.callTool({
+    name: 'browser_execute',
+    arguments: {
+      command: 'batch_execute',
+      args: {
+        steps: [
+          { command: 'snapshot', args: {} },
+          { command: 'select_option', args: {} },
+        ],
+      },
+    },
+  });
+  assert.notEqual(badBatch.isError, true);
+  assert.equal(badBatch.structuredContent.status, 'partial');
+  assert.equal(badBatch.structuredContent.results[1].ok, false);
+  assert.equal(badBatch.structuredContent.results[1].error.code, 'INVALID_ARGUMENT');
+  assert.ok(badBatch.structuredContent.results[1].error.details.issues.length > 0);
+
+  // Every one of the 60 commands returns INVALID_ARGUMENT with structured details.issues on parseCommand
+  const allNames = Object.keys(commandSchemas);
+  assert.equal(allNames.length, 60);
+  for (const name of allNames) {
+    let caught;
+    try { parseCommand({ command: name, __invalid_probe_field__: 1 }); } catch (err) { caught = err; }
+    assert.ok(caught, `parseCommand(${name}) must throw on invalid args`);
+    assert.equal(caught.code, 'INVALID_ARGUMENT', `${name} must throw INVALID_ARGUMENT`);
+    assert.ok(Array.isArray(caught.details?.issues) && caught.details.issues.length > 0, `${name} must include details.issues`);
+    for (const issue of caught.details.issues) {
+      assert.equal(typeof issue.path, 'string');
+      assert.ok(issue.path.length > 0);
+      assert.equal(typeof issue.message, 'string');
+      assert.ok(issue.message.length > 0);
+    }
+  }
+
+  // Every native command returns INVALID_ARGUMENT with structured details.issues on parseNative
+  for (const name of Object.keys(nativeSchemas)) {
+    let caught;
+    try { parseNative({ command: name, __invalid_probe_field__: 1 }); } catch (err) { caught = err; }
+    assert.ok(caught, `parseNative(${name}) must throw on invalid args`);
+    assert.equal(caught.code, 'INVALID_ARGUMENT', `parseNative(${name}) must throw INVALID_ARGUMENT`);
+    assert.ok(Array.isArray(caught.details?.issues) && caught.details.issues.length > 0, `parseNative(${name}) must include details.issues`);
+  }
 });

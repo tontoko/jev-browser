@@ -10,6 +10,10 @@ import { SystemOneScreenJudge, judgeFromScreen } from '../dist/screen-judge.js';
 import { CachedDecisionEngine, MemoryDecisionCache } from '../dist/cache-key.js';
 import { verifyReadback } from '../dist/completion.js';
 import { flattenInputs, } from '../dist/bindings.js';
+import { z } from 'zod';
+import { commandSchemas, parseCommand } from '../dist/commands.js';
+import { browserError } from '../dist/errors.js';
+import { nativeSchemas, parseNative } from '../dist/native-schemas.js';
 
 function createRng(seed) {
   let state = seed >>> 0;
@@ -388,6 +392,57 @@ describe('Deterministic property-based rails (PBT)', () => {
       const publicCdn = `https://cdn-${randomAlphaNum(rng, 3, 6).toLowerCase()}.example.net/${randomAlphaNum(rng, 3, 8)}.js`;
       assert.equal(policyDenies(policy, { url: publicCdn, method: 'GET', isNavigation: false }), undefined);
       assert.ok(policyDenies(strictPolicy, { url: publicCdn, method: 'GET', isNavigation: false }));
+    }
+  });
+
+  test('PBT: validation errors across parseCommand, parseNative, and browserError always populate details.issues and never leak secrets (150 cases)', () => {
+    const rng = createRng(0x56414c49);
+    const allCommands = Object.keys(commandSchemas);
+    const allNative = Object.keys(nativeSchemas);
+    const makeSecret = () => pick(rng, [
+      () => `sk_live_${randomAlphaNum(rng, 20, 28)}`,
+      () => `Bearer ${randomAlphaNum(rng, 20, 32)}`,
+      () => `ghp_${randomAlphaNum(rng, 24, 32)}`,
+      () => `AKIA${randomAlphaNum(rng, 16, 16).toUpperCase()}`,
+      () => `eyJ${randomAlphaNum(rng, 12, 18)}.${randomAlphaNum(rng, 12, 18)}.${randomAlphaNum(rng, 12, 18)}`,
+    ])();
+    const strictProbe = z.object({ count: z.number().int().min(1), mode: z.enum(['a', 'b']) }).strict();
+
+    for (let i = 0; i < 150; i += 1) {
+      const secret = makeSecret();
+      const cmd = pick(rng, allCommands);
+      let err;
+      try {
+        parseCommand({ command: cmd, url: secret, text: secret, unknownField: secret, [secret]: secret });
+      } catch (caught) {
+        err = caught;
+      }
+      assert.ok(err, `iteration ${i}: parseCommand(${cmd}) must reject invalid payload`);
+      assert.equal(err.code, 'INVALID_ARGUMENT', `iteration ${i}: expected INVALID_ARGUMENT`);
+      assert.ok(Array.isArray(err.details?.issues) && err.details.issues.length > 0, `iteration ${i}: details.issues must be populated`);
+      const serialized = JSON.stringify({ message: err.message, details: err.details });
+      assert.equal(serialized.includes(secret), false, `iteration ${i}: secret leaked in parseCommand(${cmd}) error`);
+
+      const nativeCmd = pick(rng, allNative);
+      let nativeErr;
+      try {
+        parseNative({ command: nativeCmd, unknownField: secret, [secret]: secret });
+      } catch (caught) {
+        nativeErr = caught;
+      }
+      assert.ok(nativeErr && nativeErr.code === 'INVALID_ARGUMENT' && nativeErr.details?.issues?.length > 0);
+      assert.equal(JSON.stringify({ message: nativeErr.message, details: nativeErr.details }).includes(secret), false);
+
+      let rawZod;
+      try {
+        strictProbe.parse({ count: secret, mode: secret, [secret]: secret });
+      } catch (caught) {
+        rawZod = caught;
+      }
+      const mapped = browserError(rawZod);
+      assert.equal(mapped.code, 'INVALID_ARGUMENT', `iteration ${i}: browserError must classify ZodError as INVALID_ARGUMENT`);
+      assert.ok(Array.isArray(mapped.details?.issues) && mapped.details.issues.length > 0);
+      assert.equal(JSON.stringify({ message: mapped.message, details: mapped.details }).includes(secret), false);
     }
   });
 

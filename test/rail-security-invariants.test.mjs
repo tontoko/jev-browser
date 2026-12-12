@@ -17,6 +17,12 @@ import {
 } from '../dist/safety-policy.js';
 import { SqliteDecisionCache, SqliteTrajectoryStore } from '../dist/sqlite-store.js';
 import { extractTrajectory } from '../dist/trajectory.js';
+import { Client, InMemoryTransport } from '@modelcontextprotocol/client';
+import { z } from 'zod';
+import { parseCommand } from '../dist/commands.js';
+import { browserError } from '../dist/errors.js';
+import { createMcpServer } from '../dist/mcp.js';
+import { parseNative } from '../dist/native-schemas.js';
 
 describe('Security & fail-closed invariant rails', () => {
   test('SafetyPolicy fails closed on disallowed origins, uppercase schemes, userinfo tricks, and dangerous schemes', () => {
@@ -450,6 +456,62 @@ describe('Security & fail-closed invariant rails', () => {
     assert.equal(policyDenies(redirectPolicy, { url: 'https://cdn.example.net/app.css', method: 'GET', isNavigation: false }), undefined);
     assert.ok(evaluateSafetyPolicy(strictPolicy, { url: 'https://cdn.example.net/app.css', isNavigation: false }));
     assert.equal(evaluateSafetyPolicy({ allowedOrigins: ['127.0.0.1'] }, { url: 'http://127.0.0.1:3000/api', isNavigation: false }), undefined);
+  });
+
+  test('validation errors across parseCommand, parseNative, browserError, and MCP gateway never echo raw values or secret tokens', async t => {
+    const secrets = [
+      'sk_live_51AbCdEfGhIjKlMnOpQrStUv',
+      'Bearer supersecrettoken1234567890',
+      'ghp_1234567890abcdefghij1234567890',
+      'LITERAL_PRIVATE_USER_VALUE_998877',
+    ];
+    const checkNoLeak = (payload, label) => {
+      const text = typeof payload === 'string' ? payload : JSON.stringify(payload);
+      for (const secret of secrets) {
+        assert.equal(text.includes(secret), false, `${label} leaked secret/value: ${secret}`);
+      }
+    };
+
+    for (const secret of secrets) {
+      let cmdErr;
+      try { parseCommand({ command: 'goto', url: secret }); } catch (err) { cmdErr = err; }
+      assert.equal(cmdErr.code, 'INVALID_ARGUMENT');
+      assert.ok(cmdErr.details?.issues?.length > 0);
+      checkNoLeak({ message: cmdErr.message, details: cmdErr.details }, 'parseCommand');
+
+      let nativeErr;
+      try { parseNative({ command: 'resize', width: secret, height: -1 }); } catch (err) { nativeErr = err; }
+      assert.equal(nativeErr.code, 'INVALID_ARGUMENT');
+      assert.ok(nativeErr.details?.issues?.length > 0);
+      checkNoLeak({ message: nativeErr.message, details: nativeErr.details }, 'parseNative');
+
+      let zodErr;
+      try { z.object({ n: z.number() }).strict().parse({ n: secret, [secrets[0]]: secret }); } catch (err) { zodErr = err; }
+      const mapped = browserError(zodErr);
+      assert.equal(mapped.code, 'INVALID_ARGUMENT');
+      assert.ok(mapped.details?.issues?.length > 0);
+      checkNoLeak({ message: mapped.message, details: mapped.details }, 'browserError(ZodError)');
+    }
+
+    const server = createMcpServer(async () => { throw new Error('Unexpected browser startup'); }, { toolProfile: 'minimal' });
+    const client = new Client({ name: 'sec-val-rail', version: '1' });
+    const [ct, st] = InMemoryTransport.createLinkedPair();
+    t.after(async () => { await client.close(); await server.close(); });
+    await server.connect(st);
+    await client.connect(ct);
+
+    for (const [name, args] of [
+      ['browser_tools', { category: secrets[3], [secrets[0]]: secrets[1] }],
+      ['browser_query', { command: 'assert', args: { property: secrets[3], expected: secrets[2] } }],
+      ['browser_execute', { command: 'goto', args: { url: secrets[1] } }],
+    ]) {
+      const res = await client.callTool({ name, arguments: args });
+      assert.equal(res.isError, true);
+      const parsed = JSON.parse(res.content[0].text).error;
+      assert.equal(parsed.code, 'INVALID_ARGUMENT');
+      assert.ok(Array.isArray(parsed.details?.issues) && parsed.details.issues.length > 0);
+      checkNoLeak(res.content[0].text, `MCP ${name}`);
+    }
   });
 
 });

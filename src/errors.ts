@@ -1,4 +1,25 @@
+import { redactString } from './redact.js';
 import type { RunResult, SemanticFailure } from './types.js';
+
+export interface ValidationIssue { path: string; message: string }
+export interface RawValidationIssue { path: readonly PropertyKey[]; message: string }
+
+/** Format Zod-like issues into sanitized { path, message } entries without echoing supplied values. */
+export function sanitizeValidationIssues(issues: readonly RawValidationIssue[]): ValidationIssue[] {
+  if (issues.length === 0) return [{ path: 'request', message: 'Invalid arguments.' }];
+  return issues.map(issue => ({
+    path: redactString(issue.path.map(String).join('.') || 'request'),
+    message: redactString(issue.message),
+  }));
+}
+
+export function formatValidationSummary(issues: readonly ValidationIssue[]): string {
+  return issues.map(issue => `${issue.path}: ${issue.message.replace(/\.$/, '')}`).join('; ');
+}
+
+function isZodError(error: unknown): error is Error & { issues: readonly RawValidationIssue[] } {
+  return error instanceof Error && error.name === 'ZodError' && 'issues' in error && Array.isArray((error as { issues?: unknown }).issues);
+}
 
 /** Codes this package emits. They are never renamed or removed; new codes are additive. */
 export type BrowserErrorCode =
@@ -65,6 +86,12 @@ export function obscuredTarget(error: unknown): BrowserError | undefined {
 /** Map an unexpected local failure to a stable code. The original error remains available as `cause`. */
 export function browserError(error: unknown): BrowserError {
   if (error instanceof BrowserError) return error;
+  if (isZodError(error)) {
+    const issues = sanitizeValidationIssues(error.issues);
+    const mapped = new BrowserError('INVALID_ARGUMENT', `Invalid arguments: ${formatValidationSummary(issues)}.`, { cause: error });
+    mapped.details = { issues };
+    return mapped;
+  }
   const name = error instanceof Error ? error.name : '', message = error instanceof Error ? error.message : '', first = message.split('\n', 1)[0]!;
   const obscured = obscuredTarget(error); if (obscured) return obscured;
   if (/Timeout/.test(name)) return new BrowserError('TIMEOUT', `The operation timed out.${detail(error)}`, { cause: error });

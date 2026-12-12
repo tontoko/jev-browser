@@ -8,6 +8,7 @@ import { capabilityEnabled, requireCapability, type Capability } from './capabil
 import type { ScreenResult } from './screen.js';
 import { screenToolSchema } from './screen-tool.js';
 import { redactSecrets } from './redact.js';
+import { parseWithSchema } from './validation.js';
 
 export type ToolProfile = 'full' | 'compact' | 'minimal';
 
@@ -29,12 +30,30 @@ const MINIMAL_CORE_TOOLS: readonly CommandName[] = ['close'];
 const toolsCatalogSchema = z.object({
   query: z.string().min(1).optional().describe('Optional case-insensitive filter matched against command name or description.'),
   category: z.enum(['all', 'read', 'write']).optional().describe('Filter by all, read (read-only), or write (mutating) commands (default all).'),
+  command: z.string().trim().min(1).optional().describe('Optional exact command name (with or without the browser_ prefix) to look up and return its JSON inputSchema.'),
+  includeSchema: z.boolean().default(false).describe('Include JSON Schema inputSchema on each returned tool entry (default false; automatically true when command is specified).'),
 }).strict();
 
 const gatewayCallSchema = z.object({
   command: z.string().min(1).describe('Browser command name without the browser_ prefix, e.g. snapshot, click, navigate, tabs.'),
   args: z.record(z.string(), z.unknown()).optional().describe('Arguments object for the command.'),
 }).strict();
+
+/** Expose exact JSON Schema for MCP discovery while delegating runtime validation to our structured error formatter. */
+function passthroughToolSchema<T extends z.ZodType>(schema: T): T {
+  const std = schema['~standard'];
+  return {
+    '~standard': {
+      ...std,
+      validate: (value: unknown) => ({ value }),
+    },
+  } as unknown as T;
+}
+
+function projectCommandInputSchema(name: CommandName): Record<string, unknown> {
+  const schema: z.ZodType = name === 'screen' ? screenToolSchema : commandSchemas[name];
+  return z.toJSONSchema(schema, { io: 'input' }) as Record<string, unknown>;
+}
 
 /**
  * The caller owns the borrowed core, or its lazy factory's lifetime. Tool calls run one at a time, in arrival order.
@@ -173,23 +192,29 @@ export function createMcpServer(
 
   if (toolProfile !== 'full') {
     server.registerTool('browser_tools', {
-      description: 'List or search all enabled browser commands available through browser_query (read-only) and browser_execute (all commands). Use this to discover commands omitted from compact/minimal startup profiles.',
-      inputSchema: toolsCatalogSchema,
+      description: 'List or search all enabled browser commands available through browser_query (read-only) and browser_execute (all commands). Pass command or includeSchema: true to inspect exact JSON inputSchema definitions on demand.',
+      inputSchema: passthroughToolSchema(toolsCatalogSchema),
       annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
     }, async (args) => {
       try {
-        const parsed = toolsCatalogSchema.parse(args);
+        const parsed = parseWithSchema('browser_tools', toolsCatalogSchema, args ?? {});
         const q = parsed.query?.trim().toLowerCase();
         const category = parsed.category ?? 'all';
+        const requestedCommand = parsed.command
+          ? (parsed.command.startsWith('browser_') ? parsed.command.slice('browser_'.length) : parsed.command)
+          : undefined;
+        const includeSchema = parsed.includeSchema === true || requestedCommand !== undefined;
         const tools = enabledNames
+          .filter(name => !requestedCommand || name === requestedCommand)
+          .filter(name => category === 'all' || (category === 'read' ? commandReadOnly(name) : !commandReadOnly(name)))
+          .filter(name => !q || name.toLowerCase().includes(q) || commandDescriptions[name].toLowerCase().includes(q))
           .map(name => ({
             command: name,
             readOnly: commandReadOnly(name),
             directTool: directNames.includes(name) ? `browser_${name}` : undefined,
             description: commandDescriptions[name],
-          }))
-          .filter(item => category === 'all' || (category === 'read' ? item.readOnly : !item.readOnly))
-          .filter(item => !q || item.command.toLowerCase().includes(q) || item.description.toLowerCase().includes(q));
+            ...(includeSchema ? { inputSchema: projectCommandInputSchema(name) } : {}),
+          }));
         const payload = { profile: toolProfile, total: tools.length, tools };
         return { content: [{ type: 'text' as const, text: JSON.stringify(payload) }], structuredContent: payload };
       } catch (error) {
@@ -199,11 +224,11 @@ export function createMcpServer(
 
     server.registerTool('browser_query', {
       description: 'Invoke any enabled read-only browser command by name (e.g. snapshot, snapshot_diff, find_elements, diagnose, console_messages, network_requests, frames, assert, extract). Rejects mutating commands.',
-      inputSchema: gatewayCallSchema,
+      inputSchema: passthroughToolSchema(gatewayCallSchema),
       annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: true },
     }, async (args, context) => {
       try {
-        const parsed = gatewayCallSchema.parse(args);
+        const parsed = parseWithSchema('browser_query', gatewayCallSchema, args ?? {});
         const normalized = (parsed.command.startsWith('browser_') ? parsed.command.slice('browser_'.length) : parsed.command) as CommandName;
         if (!Object.hasOwn(commandSchemas, normalized)) {
           throw new BrowserError('INVALID_ARGUMENT', `Unknown browser command: ${parsed.command}. Call browser_tools to list available commands.`);
@@ -219,11 +244,11 @@ export function createMcpServer(
 
     server.registerTool('browser_execute', {
       description: 'Invoke any enabled browser command by name (mutating or read-only, e.g. click, type, fill_form, tabs, select_option, batch_execute, take_screenshot). Respects --caps restrictions.',
-      inputSchema: gatewayCallSchema,
+      inputSchema: passthroughToolSchema(gatewayCallSchema),
       annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true },
     }, async (args, context) => {
       try {
-        const parsed = gatewayCallSchema.parse(args);
+        const parsed = parseWithSchema('browser_execute', gatewayCallSchema, args ?? {});
         const normalized = (parsed.command.startsWith('browser_') ? parsed.command.slice('browser_'.length) : parsed.command) as CommandName;
         if (!Object.hasOwn(commandSchemas, normalized)) {
           throw new BrowserError('INVALID_ARGUMENT', `Unknown browser command: ${parsed.command}. Call browser_tools to list available commands.`);
