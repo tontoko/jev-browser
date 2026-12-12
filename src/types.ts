@@ -320,8 +320,33 @@ export interface ReadPageResult {
   truncated: boolean;
 }
 
+export interface WebMcpToolAnnotations {
+  readOnlyHint?: boolean;
+  destructiveHint?: boolean;
+  idempotentHint?: boolean;
+  openWorldHint?: boolean;
+  title?: string;
+}
+
 export interface WebMcpToolInfo {
   name: string;
   description?: string;
   inputSchema?: unknown;
+  annotations?: WebMcpToolAnnotations;
+  frame?: number;
+  frameUrl?: string;
+}
+
+export interface WebMcpRequest {
+  action: 'list' | 'call';
+  name?: string;
+  args?: Record<string, unknown>;
+  frame?: number;
+}
+
+export interface WebMcpResult {
+  supported: boolean;
+  untrusted: true;
+  tools?: WebMcpToolInfo[];
+  result?: unknown;
 }

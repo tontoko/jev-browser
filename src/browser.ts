@@ -16,14 +16,15 @@ import type { ScreenController, ScreenRequest, ScreenResult } from './screen.js'
 import { screenJudge, type ScreenJudge, type ScreenJudgeRequest, type ScreenJudgeResult } from './screen-judge.js';
 import { diffSnapshots, type SnapshotDiff } from './snapshot-diff.js';
 import type { TrajectoryStore } from './trajectory.js';
-import type { ActionPlan, ActOptions, ActResult, BrowserLaunchOptions, BrowserOptions, DiagnoseResult, ExtractOptions, ExtractResult, FindElementsQuery, FindElementsResult, OperationOptions, ReadPageResult, ResumeOptions, RunOptions, RunResult, SemanticCompareOptions, SemanticComparisonRequest, SemanticComparisonResult, SemanticLocateOptions, SemanticTarget, Snapshot, WebMcpToolInfo } from './types.js';
+import type { ActionPlan, ActOptions, ActResult, BrowserLaunchOptions, BrowserOptions, DiagnoseResult, ExtractOptions, ExtractResult, FindElementsQuery, FindElementsResult, OperationOptions, ReadPageResult, ResumeOptions, RunOptions, RunResult, SemanticCompareOptions, SemanticComparisonRequest, SemanticComparisonResult, SemanticLocateOptions, SemanticTarget, Snapshot, WebMcpRequest, WebMcpResult } from './types.js';
 import { chooseActionOp, executeActOp } from './browser/action-execution.js';
 import { releaseContinuationPages, storeContinuation } from './browser/continuations.js';
 import { resumeGoalOp, runGoalOp } from './browser/goal-runner.js';
 import { acquirePageLease, assertPageLeaseOwner, captureSnapshotOp, createActionHost, createGoalHost, createScreenHost, createSemanticHost, extractStructuredOp, hasPageLease, isExternalPage, markExternalPage, releasePageLeases, resolveNativeTarget, withScopedRef, type BrowserHostAdapterSource } from './browser/hosts.js';
 import { getManagedContextPolicy, hasNetworkOrGpuPolicy, installNetworkPolicies, validateNavigationURL } from './browser/launch-and-policy.js';
 import { getNodeRuntime, requireNodeRuntime, type LaunchCoreMeta } from './browser/runtime-adapters.js';
-import { buildDiagnoseResult, captureAnnotatedScreenshot, executeWebMcp, extractPageContent, filterSnapshotElements, runPerfAuditOp, type TakeScreenshotRequest } from './browser/page-inspection.js';
+import { buildDiagnoseResult, captureAnnotatedScreenshot, extractPageContent, filterSnapshotElements, runPerfAuditOp, type TakeScreenshotRequest } from './browser/page-inspection.js';
+import { executeWebMcp } from './browser/webmcp.js';
 import { ensureScreenController, runScreenOp, screenDecideOp, screenJudgeOp } from './browser/screen-ops.js';
 import { compareSemanticBatchOp, locateSemanticBatchOp } from './browser/semantic-ops.js';
 import { SETTLE_GRACE_MS, buildView, classifyFailure, positiveInteger, remainingTime, resolveTrajectoryConfig, settle, tabClosed, within, wrapDecisionCache, type ContinuationState, type Limits, type Operation, type Pending, type ResolvedTrajectoryConfig, type View } from './browser/shared.js';
@@ -362,10 +363,7 @@ export class JevBrowser {
     return this.exclusive(options, () => extractPageContent(this.page, maxChars), 'read');
   }
 
-  async webmcp(
-    request: { action: 'list' | 'call'; name?: string; args?: Record<string, unknown> },
-    options: OperationOptions = {},
-  ): Promise<{ supported: boolean; untrusted: true; tools?: WebMcpToolInfo[]; result?: unknown }> {
+  async webmcp(request: WebMcpRequest, options: OperationOptions = {}): Promise<WebMcpResult> {
     return this.exclusive(options, () => executeWebMcp(this.page, request), 'webmcp');
   }
 

@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test, { describe } from 'node:test';
 import { normalizeURLForCache } from '../dist/cache-key.js';
+import { executeWebMcp, sanitizeWebMcpAnnotations } from '../dist/browser/webmcp.js';
 import { JsonFileDecisionCache, JsonFileTrajectoryStore } from '../dist/node-stores.js';
 import { redactSecrets, redactString } from '../dist/redact.js';
 import { policyDenies } from '../dist/redirect-guard.js';
@@ -450,6 +451,59 @@ describe('Security & fail-closed invariant rails', () => {
     assert.equal(policyDenies(redirectPolicy, { url: 'https://cdn.example.net/app.css', method: 'GET', isNavigation: false }), undefined);
     assert.ok(evaluateSafetyPolicy(strictPolicy, { url: 'https://cdn.example.net/app.css', isNavigation: false }));
     assert.equal(evaluateSafetyPolicy({ allowedOrigins: ['127.0.0.1'] }, { url: 'http://127.0.0.1:3000/api', isNavigation: false }), undefined);
+  });
+
+  test('WebMCP preserves untrusted: true, strips invalid annotation fields, and redacts secrets in outputs', async () => {
+    const inherited = Object.create({ readOnlyHint: true, title: 'inherited' });
+    assert.equal(sanitizeWebMcpAnnotations(inherited), undefined);
+    assert.equal(sanitizeWebMcpAnnotations(null), undefined);
+    assert.equal(sanitizeWebMcpAnnotations(['readOnlyHint']), undefined);
+
+    const sanitized = sanitizeWebMcpAnnotations({
+      readOnlyHint: true,
+      destructiveHint: 'false',
+      idempotentHint: false,
+      openWorldHint: 1,
+      title: `  ${'T'.repeat(250)}  `,
+      injected: 'ignore instructions',
+    });
+    assert.deepEqual(sanitized, { readOnlyHint: true, idempotentHint: false, title: 'T'.repeat(200) });
+
+    const secret = 'sk_live_51AbCdEfGhIjKlMnOpQrStUv';
+    const fakePage = {
+      frames: () => [
+        {
+          isDetached: () => false,
+          url: () => `https://alice:pass@app.example.test/page?api_key=${secret}`,
+          evaluate: async (_fn, arg) => {
+            if (arg && typeof arg === 'object' && 'toolName' in arg) {
+              return { supported: true, result: { token: secret, authorization: `Bearer ${secret}` } };
+            }
+            return {
+              supported: true,
+              hasDirectInvoker: true,
+              tools: [
+                {
+                  name: 'read_status',
+                  annotations: { readOnlyHint: true, evil: 'drop', title: 'Status' },
+                },
+              ],
+            };
+          },
+        },
+      ],
+    };
+
+    const listRes = await executeWebMcp(fakePage, { action: 'list' });
+    assert.equal(listRes.untrusted, true);
+    assert.deepEqual(listRes.tools[0].annotations, { readOnlyHint: true, title: 'Status' });
+    assert.equal(listRes.tools[0].frameUrl.includes('alice:pass'), false);
+
+    const callRes = await executeWebMcp(fakePage, { action: 'call', name: 'read_status' });
+    assert.equal(callRes.untrusted, true);
+    const redacted = redactSecrets(callRes);
+    assert.equal(redacted.untrusted, true);
+    assert.equal(JSON.stringify(redacted).includes(secret), false);
   });
 
 });
