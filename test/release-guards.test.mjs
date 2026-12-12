@@ -3,9 +3,10 @@ import assert from 'node:assert/strict';
 import { mkdtemp, writeFile, symlink, rm, mkdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { chromium } from 'playwright-core';
+import { chromium, firefox, webkit } from 'playwright-core';
 import { JevBrowser } from '../dist/index.js';
 import { fixtureBrowser, select } from './helpers.mjs';
+const browserType = { chromium, firefox, webkit }[process.env.JEV_BROWSER ?? 'chromium'];
 let browser;
 before(async () => { browser = await fixtureBrowser(); });
 after(async () => { await browser?.close(); });
@@ -62,8 +63,8 @@ test('file input symlinks cannot widen the permitted read root', { skip: process
  assert.equal(await page.locator('input').evaluate(e => e.files.length), 0);
 });
 test('closing a WebSocket attachment preserves pre-existing remote contexts', async t => {
- const server = await chromium.launchServer({ headless: true }); t.after(() => server.close());
- const owner = await chromium.connect(server.wsEndpoint()); const page = await owner.newPage(); await page.setContent('<h1>Remote owned</h1>');
+ const server = await browserType.launchServer({ headless: true }); t.after(() => server.close());
+ const owner = await browserType.connect(server.wsEndpoint()); const page = await owner.newPage(); await page.setContent('<h1>Remote owned</h1>');
  t.after(() => owner.close());
  const attached = await JevBrowser.launch({ wsEndpoint: server.wsEndpoint() });
  await attached.close();
