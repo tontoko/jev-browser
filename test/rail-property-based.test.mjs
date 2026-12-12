@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test, { describe } from 'node:test';
-import { formatCompactSnapshot } from '../dist/compact.js';
+import { formatCompactDiff, formatCompactSnapshot } from '../dist/compact.js';
+import { diffSnapshots } from '../dist/snapshot-diff.js';
 import { redactSecrets, redactString } from '../dist/redact.js';
 import { policyDenies } from '../dist/redirect-guard.js';
 import { evaluateSafetyPolicy, globToRegExp, matchesAllowedDomain } from '../dist/safety-policy.js';
@@ -391,4 +392,126 @@ describe('Deterministic property-based rails (PBT)', () => {
     }
   });
 
+  test('PBT: diffSnapshots + formatCompactDiff never emit empty brackets and report accurate truncation markers (100 cases)', () => {
+    const rng = createRng(0x44494646);
+    const makeOption = (index, label, selected, disabled) => ({
+      index,
+      label,
+      value: label.toLowerCase(),
+      selected,
+      disabled,
+    });
+    for (let i = 0; i < 100; i += 1) {
+      const optCount = 2 + Math.floor(rng() * 7);
+      const beforeSel = Math.floor(rng() * optCount);
+      const afterSel = (beforeSel + 1 + Math.floor(rng() * (optCount - 1))) % optCount;
+      const beforeOpts = Array.from({ length: optCount }, (_, idx) => makeOption(idx, `Choice${idx}`, idx === beforeSel, false));
+      const afterOpts = Array.from({ length: optCount }, (_, idx) => makeOption(idx, `Choice${idx}`, idx === afterSel, idx === 0 && rng() < 0.5));
+      const beforeReadOnly = rng() < 0.5;
+      const afterReadOnly = !beforeReadOnly;
+      const beforeDisabled = rng() < 0.5;
+      const afterDisabled = rng() < 0.5 ? !beforeDisabled : beforeDisabled;
+
+      const textCount = 55 + Math.floor(rng() * 20);
+      const beforeTexts = Array.from({ length: textCount }, (_, idx) => ({
+        id: `t${idx}`,
+        frame: 0,
+        role: 'paragraph',
+        text: `Line ${idx % 10} ${randomAlphaNum(rng, 2, 5)}`,
+        context: '',
+      }));
+      const addedCount = Math.floor(rng() * 45);
+      const removedCount = Math.min(textCount, Math.floor(rng() * 30));
+      const afterTexts = [
+        ...beforeTexts.slice(removedCount),
+        ...Array.from({ length: addedCount }, (_, idx) => ({
+          id: `nt${idx}`,
+          frame: 0,
+          role: 'paragraph',
+          text: `Added ${idx} ${randomAlphaNum(rng, 2, 5)}`,
+          context: '',
+        })),
+      ];
+
+      const beforeSnap = {
+        id: `b${i}`,
+        url: `https://example.test/p/${i}`,
+        title: `Page ${i}`,
+        truncated: false,
+        truncatedElements: false,
+        truncatedTexts: false,
+        scroll: { y: 0, maxY: 0, height: 600 },
+        elements: [
+          {
+            id: 'e1',
+            frame: 0,
+            role: 'textbox',
+            name: 'Email',
+            context: 'Profile',
+            tag: 'input',
+            inputType: 'email',
+            disabled: beforeDisabled,
+            readOnly: beforeReadOnly,
+            fillable: true,
+          },
+          {
+            id: 'e2',
+            frame: 0,
+            role: 'combobox',
+            name: 'Country',
+            context: 'Profile',
+            tag: 'select',
+            inputType: '',
+            disabled: false,
+            readOnly: false,
+            fillable: false,
+            options: beforeOpts,
+          },
+        ],
+        texts: beforeTexts,
+      };
+      const afterSnap = {
+        ...beforeSnap,
+        id: `a${i}`,
+        elements: [
+          { ...beforeSnap.elements[0], disabled: afterDisabled, readOnly: afterReadOnly },
+          { ...beforeSnap.elements[1], options: afterOpts },
+        ],
+        texts: afterTexts,
+      };
+
+      const snapA = formatCompactSnapshot(beforeSnap);
+      const snapB = formatCompactSnapshot(beforeSnap);
+      assert.deepEqual(snapA, snapB, `iteration ${i}: formatCompactSnapshot must be deterministic`);
+      assert.equal(snapA.truncated, textCount > 60, `iteration ${i}: snapshot truncated flag mismatch`);
+      assert.equal(
+        snapA.compact.includes(`... (+${textCount - 60} more text items)`),
+        textCount > 60,
+        `iteration ${i}: snapshot omitted-count marker mismatch`,
+      );
+
+      const diff = diffSnapshots(beforeSnap, afterSnap);
+      assert.equal(diff.changedElements.length, 2, `iteration ${i}: both readOnly and select options must be detected`);
+      const compactDiffA = formatCompactDiff(diff);
+      const compactDiffB = formatCompactDiff(diff);
+      assert.deepEqual(compactDiffA, compactDiffB, `iteration ${i}: formatCompactDiff must be deterministic`);
+      const changeLines = compactDiffA.compact.split('\n').filter(line => line.startsWith('~ '));
+      assert.equal(changeLines.length, 2);
+      for (const line of changeLines) {
+        assert.equal(line.endsWith('[]'), false, `iteration ${i}: empty brackets in change line: ${line}`);
+        assert.match(line, /\[[^\]]+\]$/, `iteration ${i}: change line must end with non-empty bracket delta`);
+      }
+      assert.equal(
+        compactDiffA.truncated,
+        diff.addedTexts.length > 30 || diff.removedTexts.length > 20,
+        `iteration ${i}: compact diff truncated flag mismatch`,
+      );
+      if (diff.addedTexts.length > 30) {
+        assert.ok(compactDiffA.compact.includes(`... (+${diff.addedTexts.length - 30} more added text items)`));
+      }
+      if (diff.removedTexts.length > 20) {
+        assert.ok(compactDiffA.compact.includes(`... (+${diff.removedTexts.length - 20} more removed text items)`));
+      }
+    }
+  });
 });

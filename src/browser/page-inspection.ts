@@ -52,7 +52,7 @@ export function filterSnapshotElements(snap: Snapshot, query: FindElementsQuery)
 export async function captureAnnotatedScreenshot(
   host: {
     page: () => Page;
-    snapshot: (options: OperationOptions) => Promise<Snapshot>;
+    snapshot: (options: OperationOptions, updateBaseline?: boolean) => Promise<Snapshot>;
     snapshotCapture: () => Captured | undefined;
     native: (command: NativeCommand, options: OperationOptions) => Promise<Record<string, unknown>>;
     getLastHash: () => string | undefined;
@@ -64,7 +64,7 @@ export async function captureAnnotatedScreenshot(
   const { annotate, ifChanged, ...nativeArgs } = request;
   let annotations: Array<{ index: number; ref: string; role: string; name: string }> | undefined;
   if (annotate) {
-    const snap = await host.snapshot(options);
+    const snap = await host.snapshot(options, false);
     const boxes: Array<{ index: number; ref: string; role: string; name: string; x: number; y: number }> = [];
     let idx = 1;
     for (const el of snap.elements) {
@@ -289,14 +289,14 @@ async function collectDomDiagnostics(page: Page) {
 export async function buildDiagnoseResult(
   host: {
     page: () => Page;
-    snapshot: (options: OperationOptions) => Promise<Snapshot>;
+    snapshot: (options: OperationOptions, updateBaseline?: boolean) => Promise<Snapshot>;
     exclusive: <T>(options: OperationOptions, fn: () => Promise<T>, command?: string) => Promise<T>;
     native: (command: NativeCommand, options: OperationOptions) => Promise<Record<string, unknown>>;
   },
   options: OperationOptions,
 ): Promise<DiagnoseResult> {
   const started = performance.now();
-  const snap = await host.snapshot(options);
+  const snap = await host.snapshot(options, false);
   const domInfo = await host.exclusive(options, () => collectDomDiagnostics(host.page()), 'diagnose');
   const consoleRes = await host.native({ command: 'console_messages', level: 'warning' }, options);
   const messages = (consoleRes.messages as Array<{ type?: string }> | undefined) ?? [];

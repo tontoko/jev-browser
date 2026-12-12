@@ -142,7 +142,7 @@ export interface BrowserHostAdapterSource {
   resolveTrajectory: (override?: RunOptions['trajectory']) => ResolvedTrajectoryConfig | undefined;
   exclusive: <T>(options: OperationOptions, fn: (operation: Operation) => Promise<T>, command?: string) => Promise<T>;
   scoped: <T>(scope: string | undefined, operation: Operation, fn: (scope: Scope | undefined) => Promise<T>) => Promise<T>;
-  snapshot: (options: OperationOptions) => Promise<Snapshot>;
+  snapshot: (options: OperationOptions, updateBaseline?: boolean) => Promise<Snapshot>;
   native: (command: NativeCommand, options?: OperationOptions) => Promise<Record<string, unknown>>;
   getLastHash: () => string | undefined;
   setLastHash: (hash: string) => void;
@@ -224,7 +224,7 @@ export function createGoalHost(src: BrowserHostAdapterSource): GoalRunnerHost {
 
 export async function captureSnapshotOp(
   src: Pick<BrowserHostAdapterSource, 'page' | 'view' | 'exclusive' | 'scoped' | 'invalidate' | 'setSnapshotCapture'>,
-  setPreviousSnapshot: (snapshot: Snapshot) => void,
+  onBaseline: ((page: Page, snapshot: Snapshot) => void) | undefined,
   options: OperationOptions,
 ): Promise<Snapshot> {
   const view = src.view(options);
@@ -232,7 +232,8 @@ export async function captureSnapshotOp(
     src.scoped(options.scope, operation, async scope => {
       await src.invalidate();
       operation.signal.throwIfAborted();
-      const observed = await capture(src.page(), {
+      const page = src.page();
+      const observed = await capture(page, {
         ...observationOptions(view),
         scope,
         requireScope: true,
@@ -242,7 +243,7 @@ export async function captureSnapshotOp(
       try {
         operation.signal.throwIfAborted();
         src.setSnapshotCapture(observed);
-        setPreviousSnapshot(observed.data);
+        onBaseline?.(page, observed.data);
         return observed.data;
       } catch (error) {
         await observed.dispose();
