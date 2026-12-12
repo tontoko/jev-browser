@@ -4,7 +4,7 @@ import { readFileSync } from 'node:fs';
 import { access, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const repoRoot = fileURLToPath(new URL('..', import.meta.url));
 const { devDependencies } = JSON.parse(readFileSync(join(repoRoot, 'package.json'), 'utf8'));
@@ -173,7 +173,95 @@ export async function checkInstalledTypes(npm, tarball, baseEnv) {
     );
     await writeFile(join(directory, 'consumer.ts'), CONSUMER_FIXTURE);
     await run(directory, baseEnv, [tscBin, '--project', 'tsconfig.json']);
-    return { installedTypesOmitOptional: true };
+
+    const offlineEnv = { ...baseEnv, JEV_API_KEY: '', TYPESAFE_API_KEY: '' };
+    const errorsModuleUrl = pathToFileURL(
+      join(directory, 'node_modules', '@tontoko', 'jev-browser', 'dist', 'errors.js'),
+    ).href;
+    await run(directory, offlineEnv, [
+      '--input-type=module',
+      '-e',
+      `
+        import assert from 'node:assert/strict';
+        import {
+          BrowserError,
+          JevDecisionEngine,
+          TieredDecisionEngine,
+          createDecisionEngine,
+        } from '@tontoko/jev-browser';
+        const { publicError } = await import(${JSON.stringify(errorsModuleUrl)});
+
+        await assert.rejects(
+          () => import('@typesafe-ai/sdk'),
+          { code: 'ERR_MODULE_NOT_FOUND' },
+          '@typesafe-ai/sdk must be absent at runtime under --omit=optional',
+        );
+
+        const request = {
+          state: { screen: 'omit-optional-runtime' },
+          questions: {
+            action: {
+              type: 'choice',
+              instructions: 'Pick one',
+              criteria: { a: 'Submit', __none__: 'No match' },
+            },
+          },
+        };
+
+        const jev = new JevDecisionEngine({ baseURL: 'http://127.0.0.1:8765' });
+        let caught;
+        try {
+          await jev.decide(request);
+          assert.fail('Expected JevDecisionEngine.decide() to reject without @typesafe-ai/sdk');
+        } catch (error) {
+          caught = error;
+        }
+        assert.ok(caught instanceof BrowserError);
+        assert.equal(caught.code, 'CONFIG');
+        assert.equal(caught.retryable, false);
+        assert.match(caught.message, /@typesafe-ai\\/sdk/);
+        assert.match(caught.message, /provider: "openai"/);
+
+        const pub = publicError(caught);
+        assert.equal(pub.code, 'CONFIG');
+        assert.equal(pub.retryable, false);
+        assert.equal(pub.message, caught.message);
+        assert.equal('cause' in pub, false);
+
+        let escalationCalls = 0;
+        const tiered = new TieredDecisionEngine({
+          primary: jev,
+          escalation: {
+            async decide() {
+              escalationCalls++;
+              return { answers: { action: { choice: 'a', confidence: 0.99 } }, model: 'esc' };
+            },
+          },
+        });
+        await assert.rejects(
+          () => tiered.decide(request),
+          error => error instanceof BrowserError && error.code === 'CONFIG' && error.retryable === false,
+        );
+        assert.equal(escalationCalls, 0);
+        assert.equal(tiered.stats.escalatedOnError, 0);
+
+        const openAi = createDecisionEngine({
+          provider: 'openai',
+          baseURL: 'http://127.0.0.1:8765/v1',
+          model: 'offline-test',
+          fetch: async () =>
+            Response.json({
+              model: 'offline-test',
+              choices: [{ message: { content: JSON.stringify({ answers: { action: { choice: 'a', confidence: 0.95 } } }) } }],
+              usage: { prompt_tokens: 5, completion_tokens: 2 },
+            }),
+        });
+        const result = await openAi.decide(request);
+        assert.equal(result.answers.action.choice, 'a');
+        assert.equal(result.model, 'offline-test');
+      `,
+    ]);
+    return { installedTypesOmitOptional: true, installedRuntimeOmitOptional: true };
   } finally {
     await rm(directory, { recursive: true, force: true, maxRetries: 8, retryDelay: 125 });
   }

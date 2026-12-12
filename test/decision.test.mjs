@@ -1,7 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { registerHooks } from 'node:module';
 import * as sdk from '../dist/index.js';
-import { publicError } from '../dist/errors.js';
+import { BrowserError, publicError } from '../dist/errors.js';
 import { workersAiFetch, workersAiModel } from '../dist/decision.js';
 import { apiResult } from './helpers.mjs';
 const request = {state:{screen:'synthetic test'},questions:{action:{type:'choice',instructions:'Choose a button',criteria:{a:'Submit',__none__:'No match'}}}};
@@ -276,7 +277,113 @@ test('workersAiFetch rejects non-string init.body instead of sending an empty ob
     return Response.json({ success: true, result: apiResult(request) });
   });
   for (const init of [undefined, {}, { body: undefined }, { body: new Uint8Array([1, 2, 3]) }, { body: new Blob(['{}']) }]) {
-    await assert.rejects(wrapped(runUrl, init), { code: 'PROVIDER_ERROR' });
+    await assert.rejects(wrapped(runUrl, init), { code: 'PROVIDER_ERROR', retryable: false });
   }
   assert.equal(called, 0);
+});
+
+test('missing @typesafe-ai/sdk surfaces non-retryable CONFIG through JevDecisionEngine, publicError, and TieredDecisionEngine', async () => {
+  await withEnv({ JEV_API_KEY: '', TYPESAFE_API_KEY: '' }, async () => {
+    const hooks = registerHooks({
+      resolve(specifier, context, nextResolve) {
+        if (specifier === '@typesafe-ai/sdk') {
+          const error = new Error("Cannot find package '@typesafe-ai/sdk'");
+          error.code = 'ERR_MODULE_NOT_FOUND';
+          throw error;
+        }
+        return nextResolve(specifier, context);
+      },
+    });
+    try {
+      const primary = new sdk.JevDecisionEngine({ baseURL: 'http://127.0.0.1:8765' });
+      let caught;
+      try {
+        await primary.decide(request);
+        assert.fail('Expected JevDecisionEngine.decide() to reject when @typesafe-ai/sdk is missing');
+      } catch (error) {
+        caught = error;
+      }
+      assert.ok(caught instanceof BrowserError);
+      assert.equal(caught.code, 'CONFIG');
+      assert.equal(caught.retryable, false);
+      assert.match(caught.message, /@typesafe-ai\/sdk/);
+      assert.match(caught.message, /provider: "openai"/);
+
+      const pub = publicError(caught);
+      assert.equal(pub.code, 'CONFIG');
+      assert.equal(pub.retryable, false);
+      assert.equal(pub.message, caught.message);
+      assert.equal('cause' in pub, false);
+
+      let escalationCalls = 0;
+      const escalation = {
+        async decide() {
+          escalationCalls++;
+          return { answers: { action: { choice: 'a', confidence: 0.99 } }, model: 'esc' };
+        },
+      };
+      const tiered = new sdk.TieredDecisionEngine({ primary, escalation });
+      await assert.rejects(
+        () => tiered.decide(request),
+        error => error instanceof BrowserError && error.code === 'CONFIG' && error.retryable === false && /@typesafe-ai\/sdk/.test(error.message),
+      );
+      assert.equal(escalationCalls, 0);
+      assert.equal(tiered.stats.escalatedOnError, 0);
+      assert.equal(tiered.stats.escalations, 0);
+    } finally {
+      hooks.deregister();
+    }
+  });
+});
+
+test('JevDecisionEngine preserves non-retryable BrowserError from workersAiFetch (direct and SDK-wrapped)', async () => {
+  await withEnv({ JEV_API_KEY: '', TYPESAFE_API_KEY: '' }, async () => {
+    // 1. Direct BrowserError thrown by workersAiFetch inside TypeSafeClient.systemOne
+    const stubUrl = 'data:text/javascript,' + encodeURIComponent(`
+      export class TypeSafeClient {
+        constructor(config) { this.config = config; }
+        async systemOne() {
+          await this.config.fetch(this.config.baseURL, { body: new Uint8Array([1, 2, 3]) });
+        }
+      }
+    `);
+    const hooks = registerHooks({
+      resolve(specifier, context, nextResolve) {
+        if (specifier === '@typesafe-ai/sdk') {
+          return { url: stubUrl, shortCircuit: true };
+        }
+        return nextResolve(specifier, context);
+      },
+    });
+    try {
+      const engine = new sdk.JevDecisionEngine({ baseURL: runUrl, apiKey: 'cf-token' });
+      await assert.rejects(
+        () => engine.decide(request),
+        error =>
+          error instanceof BrowserError &&
+          error.code === 'PROVIDER_ERROR' &&
+          error.retryable === false &&
+          /uncompressed JSON string/.test(error.message),
+      );
+    } finally {
+      hooks.deregister();
+    }
+
+    // 2. Real @typesafe-ai/sdk wrapping a non-retryable BrowserError thrown by custom fetch in APIConnectionError
+    const wrappedEngine = new sdk.JevDecisionEngine({
+      baseURL: runUrl,
+      apiKey: 'cf-token',
+      fetch: async () => {
+        throw new BrowserError('PROVIDER_ERROR', 'Non-retryable transport policy failure.', { retryable: false });
+      },
+    });
+    await assert.rejects(
+      () => wrappedEngine.decide(request),
+      error =>
+        error instanceof BrowserError &&
+        error.code === 'PROVIDER_ERROR' &&
+        error.retryable === false &&
+        error.message === 'Non-retryable transport policy failure.',
+    );
+  });
 });
