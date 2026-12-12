@@ -107,6 +107,10 @@ export interface TraceReplayOptions {
   readonly signal?: AbortSignal;
   /** When true, throws a BrowserError on replay failure instead of returning `{ ok: false }`. */
   readonly throwOnFailure?: boolean;
+  /** Explicitly allow replaying without `adapter.observe` or `adapter.verify` (defaults to `false`). */
+  readonly allowUnverified?: boolean;
+  /** Require at least one deterministic oracle (`observe` or `verify`). Defaults to `true` unless `allowUnverified: true`. */
+  readonly requireOracle?: boolean;
 }
 
 export interface TraceReplaySuccess {

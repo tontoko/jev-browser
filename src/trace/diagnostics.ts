@@ -1,5 +1,5 @@
 import { redactSecrets, redactString } from '../redact.js';
-import type { JsonValue, TraceStepKind } from './schema.js';
+import { isPlainObject, MAX_JSON_DEPTH, type JsonValue, type TraceStepKind } from './schema.js';
 
 export type TraceFieldDiffReason = 'missing' | 'unexpected' | 'mismatch';
 
@@ -8,6 +8,13 @@ export interface TraceFieldDiff {
   readonly expected: unknown;
   readonly observed: unknown;
   readonly reason: TraceFieldDiffReason;
+}
+
+export interface TraceStateDiffResult {
+  readonly diffs: readonly TraceFieldDiff[];
+  readonly truncated: boolean;
+  readonly totalDiffs: number;
+  readonly omittedCount: number;
 }
 
 export interface CompletedTraceStep {
@@ -33,17 +40,16 @@ export interface TraceReplayFailure {
   readonly expectedState?: unknown;
   readonly observedState?: unknown;
   readonly diffs: readonly TraceFieldDiff[];
+  readonly diffsTruncated?: boolean;
+  readonly omittedDiffCount?: number;
   readonly completedSteps: readonly CompletedTraceStep[];
   readonly url?: string;
   readonly urls?: Readonly<Record<string, string>>;
 }
 
-const MAX_DIFF_ITEMS = 50;
-const MAX_DIFF_DEPTH = 16;
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
+export const MAX_DIFF_ITEMS = 50;
+const MAX_DIFF_DEPTH = MAX_JSON_DEPTH;
+const MAX_DIFF_COUNT = 10_000;
 
 /** Strips URL credentials, query parameters, and fragments, then redacts secret tokens. */
 export function sanitizeUrl(rawUrl: string): string {
@@ -64,61 +70,149 @@ export function sanitizeUrl(rawUrl: string): string {
   }
 }
 
+interface DiffCollector {
+  readonly out: TraceFieldDiff[];
+  total: number;
+  truncated: boolean;
+}
+
+function recordDiff(collector: DiffCollector, diff: TraceFieldDiff): void {
+  collector.total += 1;
+  if (collector.out.length < MAX_DIFF_ITEMS) {
+    collector.out.push(diff);
+  } else {
+    collector.truncated = true;
+  }
+}
+
 function diffInner(
   expected: unknown,
   observed: unknown,
   path: string,
   depth: number,
-  out: TraceFieldDiff[],
+  collector: DiffCollector,
 ): void {
-  if (out.length >= MAX_DIFF_ITEMS) return;
+  if (collector.total >= MAX_DIFF_COUNT) {
+    collector.truncated = true;
+    return;
+  }
   if (Object.is(expected, observed)) return;
-  if (depth >= MAX_DIFF_DEPTH) {
-    out.push({ path, expected, observed, reason: 'mismatch' });
+  if (depth > MAX_DIFF_DEPTH) {
+    recordDiff(collector, { path, expected, observed, reason: 'mismatch' });
     return;
   }
 
   if (Array.isArray(expected) && Array.isArray(observed)) {
     const maxLen = Math.max(expected.length, observed.length);
-    for (let i = 0; i < maxLen && out.length < MAX_DIFF_ITEMS; i += 1) {
+    for (let i = 0; i < maxLen && collector.total < MAX_DIFF_COUNT; i += 1) {
       const elemPath = `${path}[${i}]`;
       if (i >= expected.length) {
-        out.push({ path: elemPath, expected: undefined, observed: observed[i], reason: 'unexpected' });
+        recordDiff(collector, { path: elemPath, expected: undefined, observed: observed[i], reason: 'unexpected' });
       } else if (i >= observed.length) {
-        out.push({ path: elemPath, expected: expected[i], observed: undefined, reason: 'missing' });
+        recordDiff(collector, { path: elemPath, expected: expected[i], observed: undefined, reason: 'missing' });
       } else {
-        diffInner(expected[i], observed[i], elemPath, depth + 1, out);
+        diffInner(expected[i], observed[i], elemPath, depth + 1, collector);
       }
     }
     return;
   }
 
-  if (isRecord(expected) && isRecord(observed)) {
+  if (isPlainObject(expected) && isPlainObject(observed)) {
     const keys = new Set([...Object.keys(expected), ...Object.keys(observed)]);
     for (const key of [...keys].sort()) {
-      if (out.length >= MAX_DIFF_ITEMS) break;
+      if (collector.total >= MAX_DIFF_COUNT) {
+        collector.truncated = true;
+        break;
+      }
       const fieldPath = path === '$' ? key : `${path}.${key}`;
       const inExpected = Object.hasOwn(expected, key);
       const inObserved = Object.hasOwn(observed, key);
       if (inExpected && !inObserved) {
-        out.push({ path: fieldPath, expected: expected[key], observed: undefined, reason: 'missing' });
+        recordDiff(collector, { path: fieldPath, expected: expected[key], observed: undefined, reason: 'missing' });
       } else if (!inExpected && inObserved) {
-        out.push({ path: fieldPath, expected: undefined, observed: observed[key], reason: 'unexpected' });
+        recordDiff(collector, { path: fieldPath, expected: undefined, observed: observed[key], reason: 'unexpected' });
       } else {
-        diffInner(expected[key], observed[key], fieldPath, depth + 1, out);
+        diffInner(expected[key], observed[key], fieldPath, depth + 1, collector);
       }
     }
     return;
   }
 
-  out.push({ path, expected, observed, reason: 'mismatch' });
+  recordDiff(collector, { path, expected, observed, reason: 'mismatch' });
+}
+
+function redactDiagnosticValue(value: unknown, seen: WeakSet<object>): unknown {
+  if (typeof value === 'string') return redactString(value);
+  if (!value || typeof value !== 'object') return value;
+  if (seen.has(value)) return '[Circular]';
+  if (value instanceof Date) return new Date(value.getTime());
+  if (value instanceof RegExp) {
+    const redactedSource = redactString(value.source);
+    return redactedSource === value.source ? new RegExp(value.source, value.flags) : `[RegExp ${redactString(String(value))}]`;
+  }
+  seen.add(value);
+  try {
+    if (value instanceof Map) {
+      const out = new Map<unknown, unknown>();
+      for (const [k, v] of value.entries()) {
+        out.set(redactDiagnosticValue(k, seen), redactDiagnosticValue(v, seen));
+      }
+      return out;
+    }
+    if (value instanceof Set) {
+      const out = new Set<unknown>();
+      for (const item of value.values()) {
+        out.add(redactDiagnosticValue(item, seen));
+      }
+      return out;
+    }
+    if (Array.isArray(value)) {
+      return value.map(item => redactDiagnosticValue(item, seen));
+    }
+    if (isPlainObject(value)) {
+      const out: Record<string, unknown> = {};
+      for (const [key, entry] of Object.entries(value)) {
+        if (typeof entry === 'string' || (Array.isArray(entry) && entry.every(item => typeof item === 'string'))) {
+          out[key] = redactSecrets({ [key]: entry })[key];
+        } else {
+          out[key] = redactDiagnosticValue(entry, seen);
+        }
+      }
+      return out;
+    }
+    const ctor = (value as { constructor?: { name?: string } }).constructor?.name;
+    return redactString(`[${ctor || 'Object'}]`);
+  } finally {
+    seen.delete(value);
+  }
+}
+
+function sanitizeDiffs(diffs: readonly TraceFieldDiff[]): TraceFieldDiff[] {
+  return diffs.map(d => ({
+    path: redactString(d.path),
+    expected: redactDiagnosticValue(d.expected, new WeakSet()),
+    observed: redactDiagnosticValue(d.observed, new WeakSet()),
+    reason: d.reason,
+  }));
+}
+
+/** Deterministically computes structured field diffs plus truncation metadata between expected and observed state. */
+export function diffStatesWithMeta(expected: unknown, observed: unknown): TraceStateDiffResult {
+  const collector: DiffCollector = { out: [], total: 0, truncated: false };
+  diffInner(expected, observed, '$', 0, collector);
+  const diffs = sanitizeDiffs(collector.out);
+  const omittedCount = Math.max(0, collector.total - diffs.length);
+  return {
+    diffs,
+    truncated: collector.truncated || omittedCount > 0,
+    totalDiffs: collector.total,
+    omittedCount,
+  };
 }
 
 /** Deterministically computes structured field diffs between expected model state and observed browser state. */
 export function diffStates(expected: unknown, observed: unknown): TraceFieldDiff[] {
-  const diffs: TraceFieldDiff[] = [];
-  diffInner(expected, observed, '$', 0, diffs);
-  return redactSecrets(diffs);
+  return [...diffStatesWithMeta(expected, observed).diffs];
 }
 
 /** Recursively redacts secrets and sanitizes URLs across a TraceReplayFailure payload. */
@@ -145,24 +239,71 @@ export function sanitizeFailure(failure: TraceReplayFailure): TraceReplayFailure
     ...(failure.param !== undefined ? { param: redactSecrets(failure.param) } : {}),
     ...(failure.actor !== undefined ? { actor: redactString(failure.actor) } : {}),
     message: redactString(failure.message),
-    ...(failure.expectedState !== undefined ? { expectedState: redactSecrets(failure.expectedState) } : {}),
-    ...(failure.observedState !== undefined ? { observedState: redactSecrets(failure.observedState) } : {}),
-    diffs: redactSecrets(failure.diffs.map(d => ({
-      path: redactString(d.path),
-      expected: d.expected,
-      observed: d.observed,
-      reason: d.reason,
-    }))),
+    ...(failure.expectedState !== undefined ? { expectedState: redactDiagnosticValue(failure.expectedState, new WeakSet()) } : {}),
+    ...(failure.observedState !== undefined ? { observedState: redactDiagnosticValue(failure.observedState, new WeakSet()) } : {}),
+    diffs: sanitizeDiffs(failure.diffs),
+    ...(failure.diffsTruncated ? { diffsTruncated: true } : {}),
+    ...(failure.omittedDiffCount !== undefined && failure.omittedDiffCount > 0 ? { omittedDiffCount: failure.omittedDiffCount } : {}),
     completedSteps: sanitizedSteps,
     ...(failure.url !== undefined ? { url: sanitizeUrl(failure.url) } : {}),
     ...(sanitizedUrls !== undefined ? { urls: sanitizedUrls } : {}),
   };
 }
 
-function safeJson(value: unknown): string {
+function formatDiagnosticValue(value: unknown, seen: WeakSet<object>): string {
   if (value === undefined) return 'undefined';
+  if (value === null) return 'null';
+  if (typeof value === 'boolean') return String(value);
+  if (typeof value === 'string') return JSON.stringify(value);
+  if (typeof value === 'number') {
+    if (Object.is(value, -0)) return '-0';
+    if (Number.isNaN(value)) return 'NaN';
+    if (value === Number.POSITIVE_INFINITY) return 'Infinity';
+    if (value === Number.NEGATIVE_INFINITY) return '-Infinity';
+    return String(value);
+  }
+  if (typeof value === 'bigint') return `${value}n`;
+  if (typeof value === 'symbol') return String(value);
+  if (typeof value === 'function') return '[Function]';
+  if (typeof value === 'object') {
+    if (seen.has(value)) return '"[Circular]"';
+    if (value instanceof Date) {
+      return Number.isNaN(value.getTime()) ? 'Date(Invalid Date)' : `Date(${value.toISOString()})`;
+    }
+    if (value instanceof RegExp) return String(value);
+    seen.add(value);
+    try {
+      if (value instanceof Map) {
+        const entries = [...value.entries()]
+          .slice(0, 10)
+          .map(([k, v]) => `${formatDiagnosticValue(k, seen)} => ${formatDiagnosticValue(v, seen)}`);
+        if (value.size > 10) entries.push(`... +${value.size - 10}`);
+        return `Map(${value.size}) {${entries.join(', ')}}`;
+      }
+      if (value instanceof Set) {
+        const items = [...value.values()].slice(0, 10).map(v => formatDiagnosticValue(v, seen));
+        if (value.size > 10) items.push(`... +${value.size - 10}`);
+        return `Set(${value.size}) {${items.join(', ')}}`;
+      }
+      if (Array.isArray(value)) {
+        return `[${value.map(item => formatDiagnosticValue(item, seen)).join(',')}]`;
+      }
+      if (isPlainObject(value)) {
+        const entries = Object.entries(value).map(([k, v]) => `${JSON.stringify(k)}:${formatDiagnosticValue(v, seen)}`);
+        return `{${entries.join(',')}}`;
+      }
+      const ctor = (value as { constructor?: { name?: string } }).constructor?.name;
+      return `[${ctor || 'Object'}]`;
+    } finally {
+      seen.delete(value);
+    }
+  }
+  return '[Unserializable]';
+}
+
+function safeJson(value: unknown): string {
   try {
-    return redactString(JSON.stringify(value));
+    return redactString(formatDiagnosticValue(value, new WeakSet()));
   } catch {
     return '[Unserializable]';
   }
@@ -196,6 +337,14 @@ export function formatTraceFailure(failure: TraceReplayFailure): string {
     lines.push('Diffs:');
     for (const diff of safe.diffs) {
       lines.push(`  - ${diff.path} (${diff.reason}): expected=${safeJson(diff.expected)} observed=${safeJson(diff.observed)}`);
+    }
+    if (safe.diffsTruncated) {
+      const omitted = safe.omittedDiffCount;
+      lines.push(
+        omitted !== undefined && omitted > 0
+          ? `  ... (${omitted} more diff${omitted === 1 ? '' : 's'} truncated at limit ${MAX_DIFF_ITEMS})`
+          : `  ... (additional diffs truncated at limit ${MAX_DIFF_ITEMS})`,
+      );
     }
   }
 
