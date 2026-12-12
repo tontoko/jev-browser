@@ -215,14 +215,16 @@ export async function executeCapturedOp(
   if (action.kind === 'dialog' && (!action.dialog || !host.nativeBrowser.isCurrentDialog(action.dialog))) {
     throw new BrowserError('STALE_DIALOG', 'The observed dialog changed before it could be answered.');
   }
-  if (host.options.allowCommand && (await host.options.allowCommand(structuredClone(parsed), op())) !== true) {
-    throw new BrowserError('ACTION_DENIED', 'The caller policy denied this action.');
+  if (host.options.allowCommand) {
+    if ((await host.options.allowCommand(structuredClone(parsed), op())) !== true) {
+      throw new BrowserError('ACTION_DENIED', 'The caller policy denied this action.');
+    }
+    operation.signal.throwIfAborted();
+    if (host.page() !== captured.page || host.page().url() !== captured.rawURL) {
+      throw new BrowserError('STALE_TARGET', 'The page navigated during authorization. Observe again.');
+    }
+    if (ref) await verifyCapturedTarget(host.page(), captured, ref, operation.signal);
   }
-  operation.signal.throwIfAborted();
-  if (host.page() !== captured.page || host.page().url() !== captured.rawURL) {
-    throw new BrowserError('STALE_TARGET', 'The page navigated during authorization. Observe again.');
-  }
-  if (ref) await verifyCapturedTarget(host.page(), captured, ref, operation.signal);
   if (action.ownerId) {
     const owner = captured.refs.get(action.ownerId);
     if (!owner || !ref) throw new BrowserError('STALE_TARGET', 'The observed option owner is no longer available.');

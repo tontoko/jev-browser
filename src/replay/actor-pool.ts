@@ -275,21 +275,25 @@ export class ActorSessionPool {
       this.pageToActor.clear();
       this.pendingActors.clear();
 
-      for (const record of records) {
-        if (record.owned.browser) {
-          await record.browser.close().catch(() => undefined);
-        }
-        if (record.owned.context) {
-          await record.context.close().catch(() => undefined);
-        } else if (record.owned.page) {
-          await record.page.close().catch(() => undefined);
-        }
-      }
+      await Promise.allSettled(
+        records.map(async record => {
+          if (record.owned.browser) {
+            await record.browser.close().catch(() => undefined);
+          }
+          if (record.owned.context) {
+            await record.context.close().catch(() => undefined);
+          } else if (record.owned.page) {
+            await record.page.close().catch(() => undefined);
+          }
+        }),
+      );
 
       const cleanups = this.sharedPolicyCleanups.splice(0);
-      for (const cleanup of cleanups) {
-        await cleanup().catch(() => undefined);
-      }
+      await Promise.allSettled(
+        cleanups.map(async cleanup => {
+          await cleanup().catch(() => undefined);
+        }),
+      );
     })());
   }
 
