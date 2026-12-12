@@ -10,6 +10,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import {
   checkCommandContracts,
+  checkCommandSafetyContracts,
   checkDomBundlePurity,
   checkLayerBoundaries,
   checkPackageFilesPolicy,
@@ -311,8 +312,10 @@ await check('contract-wiring', async () => {
   }
 
   const { commandSchemas, commandDescriptions } = await import('../dist/commands.js');
+  const { commandSafety } = await import('../dist/command-safety.js');
   commandCount = Object.keys(commandSchemas).length;
   assert.deepEqual(checkCommandContracts(commandSchemas, commandDescriptions), []);
+  assert.deepEqual(checkCommandSafetyContracts(commandSchemas, commandSafety), []);
 
   const dummySchema = { safeParse: () => ({ success: true }) };
   assert.ok(
@@ -325,6 +328,32 @@ await check('contract-wiring', async () => {
       { hover: 'Execute native Playwright hover on the selected browser session. No model call.' },
     ).length > 0,
     'mutation check: contract-wiring must fail on fallback descriptions',
+  );
+  assert.ok(
+    checkCommandSafetyContracts(
+      { a: dummySchema, b: dummySchema },
+      { a: { annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true } } },
+    ).length > 0,
+    'mutation check: contract-wiring must fail when a command is omitted from commandSafety',
+  );
+  assert.ok(
+    checkCommandSafetyContracts(
+      { a: dummySchema },
+      { a: { annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: true } } },
+    ).length > 0,
+    'mutation check: contract-wiring must fail when a safety hint boolean is missing',
+  );
+  assert.ok(
+    checkCommandSafetyContracts(
+      { a: dummySchema },
+      {
+        a: {
+          annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+          isReadOnly: () => true,
+        },
+      },
+    ).length > 0,
+    'mutation check: contract-wiring must fail when a conditional command declares readOnlyHint: true',
   );
 });
 

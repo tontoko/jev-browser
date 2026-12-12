@@ -5,8 +5,9 @@ import { applyPreviewCss, runDesignAudit, type DesignAuditOptions, type DesignAu
 import { BrowserError } from './errors.js';
 import { inspectCanvas, inspectGpuInfo, type CanvasInspectOptions, type CanvasInspectResult, type GpuInfoResult } from './gpu-lab.js';
 import { imageUnderstanding, type ImageUnderstanding, type ScreenDecideRequest, type VisualDecisionResult } from './image-understanding.js';
+import { isReadOnlyCommand } from './command-safety.js';
 import { NativeBrowser } from './native.js';
-import { nativeReadOnly, parseNative, type NativeCommand } from './native-schemas.js';
+import { parseNative, type NativeCommand } from './native-schemas.js';
 import type { Captured, Scope } from './observation.js';
 import { createDecisionEngine } from './openai-decision.js';
 import type { PerfAuditOptions, PerfAuditResult } from './perf-audit.js';
@@ -206,10 +207,7 @@ export class JevBrowser {
         throw new BrowserError('ACTION_DENIED', 'The caller policy denied this native operation.');
       }
       operation.signal.throwIfAborted();
-      const mutates =
-        !nativeReadOnly.has(parsed.command) &&
-        !(parsed.command === 'tabs' && parsed.action === 'list') &&
-        !(parsed.command === 'downloads' && parsed.action === 'list');
+      const mutates = !isReadOnlyCommand(parsed);
       if (mutates) operation.effect = true;
       try {
         return await this.nativeBrowser.execute(parsed, { signal: operation.signal, timeoutMs: remainingTime(operation) });

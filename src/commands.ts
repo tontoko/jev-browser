@@ -4,7 +4,8 @@ import type { DecisionRequest } from './decision.js';
 import { BrowserError, publicError } from './errors.js';
 import { requireCapability, type Capability } from './capabilities.js';
 import { formatCompactDiff, formatCompactFindResults, formatCompactSnapshot } from './compact.js';
-import { nativeSchemas, nativeReadOnly, type NativeCommand, type NativeName } from './native-schemas.js';
+import { nativeSchemas, type NativeCommand } from './native-schemas.js';
+import { commandReadOnly } from './command-safety.js';
 import { captureSchema, invalidScreenRequest, screenSchema } from './screen.js';
 
 // Node timers overflow above 2147483647 ms; the CLI applies the same bound to its integer options.
@@ -207,9 +208,7 @@ export const commandDescriptions: Record<CommandName, string> = {
   mouse: 'Send low-level pointer move, click, down, up, or wheel events at viewport coordinates. No model call.',
   close: 'Close this browser session and its owned resources. Borrowed Page/context are not closed.',
 };
-export function commandReadOnly(name: CommandName): boolean {
-  return ['screen_decide', 'snapshot', 'snapshot_diff', 'find_elements', 'diagnose', 'read', 'gpu_info', 'canvas_inspect', 'design_audit', 'perf_audit', 'observe', 'extract', 'semantic_locate', 'semantic_locate_batch', 'semantic_compare', 'semantic_assert', 'semantic_compare_batch', 'semantic_assert_batch', 'screenshot'].includes(name) || nativeReadOnly.has(name as NativeName);
-}
+export { commandReadOnly };
 export function parseCommand(input: unknown): Command {
   if (typeof input !== 'object' || input === null || !('command' in input) || typeof input.command !== 'string' || !Object.hasOwn(commandSchemas, input.command))
     throw new BrowserError('INVALID_ARGUMENT', 'Unknown or missing browser command.');

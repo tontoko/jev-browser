@@ -36,6 +36,18 @@ export function startMcpStdio(options: BrowserLaunchOptions = {}, initialURL?: s
     if (!options.screenOnly) launching.catch(() => { if (browser === launching) browser = undefined; });
     return launching;
   };
+  const closeSession = async () => {
+    const current = browser;
+    const owned = ownedBrowser;
+    if (!current && !owned) return;
+    if (owned) await owned.close();
+    const launched = current ? await current.catch(() => undefined) : undefined;
+    if (launched && !launched.isClosed) await launched.close();
+    if (!options.screenOnly) {
+      if (browser === current) browser = undefined;
+      if (ownedBrowser === (launched ?? owned)) ownedBrowser = undefined;
+    }
+  };
   const closeBrowser = async () => {
     closing = true;
     await ownedBrowser?.close();
@@ -44,7 +56,13 @@ export function startMcpStdio(options: BrowserLaunchOptions = {}, initialURL?: s
   };
   const report = (error: unknown) => { process.stderr.write(`${JSON.stringify(publicError(error))}\n`); };
   const handle = serveStdio(() => {
-    const server = createMcpServer(getBrowser, { screenOnly: options.screenOnly, capabilities, vision: options.vision !== undefined, toolProfile });
+    const server = createMcpServer(getBrowser, {
+      screenOnly: options.screenOnly,
+      capabilities,
+      vision: options.vision !== undefined,
+      toolProfile,
+      close: closeSession,
+    });
     server.server.onclose = () => { void closeBrowser().catch(report); };
     return server;
   }, { onerror: report });

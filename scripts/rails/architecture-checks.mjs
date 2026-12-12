@@ -9,6 +9,7 @@ export const PURE_LEAF_AND_LAB_MODULES = [
   'src/safety-policy-core.ts',
   'src/redact.ts',
   'src/compact.ts',
+  'src/command-safety.ts',
   'src/cache-key.ts',
   'src/gpu-lab.ts',
   'src/gpu-lab/launch.ts',
@@ -183,6 +184,43 @@ export function checkCommandContracts(schemas, descriptions) {
     }
     if (typeof schemas[name]?.safeParse !== 'function') {
       violations.push(`invalid zod schema for ${name}`);
+    }
+  }
+  return violations;
+}
+
+const SAFETY_HINT_KEYS = ['readOnlyHint', 'destructiveHint', 'idempotentHint', 'openWorldHint'];
+
+export function checkCommandSafetyContracts(schemas, safety) {
+  const violations = [];
+  const schemaNames = Object.keys(schemas).sort();
+  const safetyNames = Object.keys(safety ?? {}).sort();
+  if (JSON.stringify(safetyNames) !== JSON.stringify(schemaNames)) {
+    const missing = schemaNames.filter(n => !Object.hasOwn(safety ?? {}, n));
+    const extra = safetyNames.filter(n => !Object.hasOwn(schemas, n));
+    violations.push(`commandSafety mismatch (missing: [${missing.join(', ')}], extra: [${extra.join(', ')}])`);
+  }
+  for (const name of schemaNames) {
+    const spec = safety?.[name];
+    if (!spec || typeof spec !== 'object' || !spec.annotations || typeof spec.annotations !== 'object') {
+      violations.push(`missing commandSafety annotations for ${name}`);
+      continue;
+    }
+    for (const key of SAFETY_HINT_KEYS) {
+      if (typeof spec.annotations[key] !== 'boolean') {
+        violations.push(`commandSafety.${name}.annotations.${key} must be boolean`);
+      }
+    }
+    if (spec.annotations.readOnlyHint === true && spec.annotations.destructiveHint === true) {
+      violations.push(`commandSafety.${name} cannot be both readOnlyHint and destructiveHint`);
+    }
+    if (spec.isReadOnly !== undefined) {
+      if (typeof spec.isReadOnly !== 'function') {
+        violations.push(`commandSafety.${name}.isReadOnly must be a function`);
+      }
+      if (spec.annotations.readOnlyHint === true) {
+        violations.push(`commandSafety.${name} with isReadOnly predicate must declare readOnlyHint: false`);
+      }
     }
   }
   return violations;
