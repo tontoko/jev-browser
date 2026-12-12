@@ -84,7 +84,10 @@ export async function resolveNativeTarget(
     const captured = snapshotCapture?.refs.has(id) ? snapshotCapture : pending?.captured;
     const ref = captured?.refs.get(id);
     if (!captured || !ref || page.url() !== captured.rawURL) {
-      throw new BrowserError('STALE_TARGET', 'Snapshot reference is expired or from another page. Take a new snapshot.');
+      const reason = captured && ref && page.url() !== captured.rawURL ? 'url_changed' : 'expired';
+      throw new BrowserError('STALE_TARGET', 'Snapshot reference is expired or from another page. Take a new snapshot.', {
+        details: { ref: id, reason },
+      });
     }
     await verifyCapturedTarget(page, captured, ref);
     return ref.handle;
@@ -107,7 +110,10 @@ export async function withScopedRef<T>(
   const captured = snapshotCapture?.refs.has(id) ? snapshotCapture : pending?.captured;
   const ref = captured?.refs.get(id);
   if (!captured || !ref || page.url() !== captured.rawURL) {
-    throw new BrowserError('STALE_TARGET', 'The scope ref is expired or from another page. Take a new snapshot, or locate it again.');
+    const reason = captured && ref && page.url() !== captured.rawURL ? 'url_changed' : 'expired';
+    throw new BrowserError('STALE_TARGET', 'The scope ref is expired or from another page. Take a new snapshot, or locate it again.', {
+      details: { ref: id, scope: true, reason },
+    });
   }
   await verifyCapturedTarget(page, captured, ref, operation.signal);
   const handle = (await ref.handle.evaluateHandle(element => element)) as ElementHandle<Element>;

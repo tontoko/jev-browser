@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test, { describe } from 'node:test';
 import { normalizeURLForCache } from '../dist/cache-key.js';
+import { sanitizeAssertionValue } from '../dist/native.js';
 import { JsonFileDecisionCache, JsonFileTrajectoryStore } from '../dist/node-stores.js';
 import { redactSecrets, redactString } from '../dist/redact.js';
 import { policyDenies } from '../dist/redirect-guard.js';
@@ -450,6 +451,38 @@ describe('Security & fail-closed invariant rails', () => {
     assert.equal(policyDenies(redirectPolicy, { url: 'https://cdn.example.net/app.css', method: 'GET', isNavigation: false }), undefined);
     assert.ok(evaluateSafetyPolicy(strictPolicy, { url: 'https://cdn.example.net/app.css', isNavigation: false }));
     assert.equal(evaluateSafetyPolicy({ allowedOrigins: ['127.0.0.1'] }, { url: 'http://127.0.0.1:3000/api', isNavigation: false }), undefined);
+  });
+
+  test('sanitizeAssertionValue redacts secrets, strips URL queries/fragments, masks passwords, and enforces the 200-char bound', () => {
+    const tokens = [
+      'Bearer eyJhbGciOiJIUzI1NiJ9.abcdef123456.sig789012345',
+      'sk-proj-abc123DEF456ghi789JKL012',
+      'sk_live_51AbCdEfGhIjKlMnOpQrStUv',
+      'AIzaSyDaGmWKa4JsXZ-HjGw7ISLn_3namBGewQe',
+      'ghp_1234567890abcdefghij1234567890',
+      'AKIAIOSFODNN7EXAMPLE',
+      'xoxb-123456789012-123456789012-abcdefghij',
+    ];
+    for (const token of tokens) {
+      for (const prefixLen of [0, 50, 185, 300]) {
+        const raw = `${'a'.repeat(prefixLen)} ${token} ${'z'.repeat(300)}`;
+        const sanitized = sanitizeAssertionValue('text', raw);
+        assert.equal(typeof sanitized, 'string');
+        assert.ok(sanitized.length <= 200, `expected <= 200 chars, got ${sanitized.length}`);
+        assert.equal(sanitized.includes(token), false, `token leaked in assertion details: ${token}`);
+      }
+    }
+
+    const sanitizedUrl = sanitizeAssertionValue('url', 'https://alice:pw@app.example.test/checkout?token=secret123&tab=1#frag-secret');
+    assert.equal(sanitizedUrl, 'https://app.example.test/checkout');
+
+    assert.equal(sanitizeAssertionValue('value', 'super-secret-password', { isPassword: true }), '[REDACTED]');
+    assert.equal(sanitizeAssertionValue('value', '', { isPassword: true }), '[REDACTED]');
+    assert.equal(sanitizeAssertionValue('text', 'a'.repeat(500)).length, 200);
+    assert.ok(sanitizeAssertionValue('text', 'a'.repeat(500)).endsWith('…'));
+    assert.equal(sanitizeAssertionValue('count', 3), 3);
+    assert.equal(sanitizeAssertionValue('visible', false), false);
+    assert.equal(sanitizeAssertionValue('text', undefined), null);
   });
 
 });
