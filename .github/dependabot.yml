@@ -4,7 +4,15 @@ updates:
     directory: /
     schedule:
       interval: weekly
-    open-pull-requests-limit: 3
+    open-pull-requests-limit: 10
+    groups:
+      modelcontextprotocol:
+        patterns:
+          - "@modelcontextprotocol/*"
+      playwright:
+        patterns:
+          - "playwright-core"
+          - "@playwright/test"
     ignore:
       # @types/node must track the oldest supported runtime (engines: node >=22.15).
       # Newer majors describe APIs that Node 22 users do not have; bump this

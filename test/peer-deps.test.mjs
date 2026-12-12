@@ -13,11 +13,19 @@ test('Playwright and zod are peer dependencies the caller shares, not bundled co
   assert.equal(pkg.dependencies?.zod, undefined);
   assert.deepEqual(pkg.peerDependencies, { '@cloudflare/playwright': '^1.3.6', 'playwright-core': '>=1.62.0 <2', zod: '^4.2.0' });
   assert.deepEqual(pkg.peerDependenciesMeta, { '@cloudflare/playwright': { optional: true } });
-  assert.equal(pkg.devDependencies['@cloudflare/playwright'], '1.3.6');
-  assert.equal(pkg.devDependencies['playwright-core'], '1.63.0');
-  assert.equal(pkg.devDependencies['@playwright/test'], '1.63.0');
+  assert.match(pkg.devDependencies['@cloudflare/playwright'], /^\d+\.\d+\.\d+$/);
+  assert.match(pkg.devDependencies['playwright-core'], /^\d+\.\d+\.\d+$/);
+  assert.match(pkg.devDependencies['@playwright/test'], /^\d+\.\d+\.\d+$/);
   assert.match(pkg.devDependencies.zod, /^\d+\.\d+\.\d+$/);
   assert.equal(pkg.devDependencies.playwright, undefined);
+});
+
+test('lockstep dependency pairs stay pinned to identical exact versions', () => {
+  assert.match(pkg.devDependencies['playwright-core'], /^\d+\.\d+\.\d+$/);
+  assert.equal(pkg.devDependencies['playwright-core'], pkg.devDependencies['@playwright/test']);
+  assert.match(pkg.dependencies['@modelcontextprotocol/server'], /^\d+\.\d+\.\d+$/);
+  assert.match(pkg.devDependencies['@modelcontextprotocol/client'], /^\d+\.\d+\.\d+$/);
+  assert.equal(pkg.dependencies['@modelcontextprotocol/server'], pkg.devDependencies['@modelcontextprotocol/client']);
 });
 
 test('source imports playwright-core, never the playwright package', async () => {
