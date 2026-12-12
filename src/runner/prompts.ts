@@ -1,7 +1,7 @@
 import { actionDescription, modelDialog, modelElement, modelElementId, modelTexts } from '../actions.js';
 import { inputMetadata, type InputBinding } from '../bindings.js';
 import type { DecisionRequest } from '../decision.js';
-import type { Captured, RegionIndex } from '../observation.js';
+import { publicURL, type Captured, type RegionIndex } from '../observation.js';
 import type { ActResult, GoalCheckpoint, GroundedAction } from '../types.js';
 
 export type SubmitRefused = { inputs: string[] } | { form: 'invalid' };
@@ -10,11 +10,8 @@ export type StuckHint = { action: ReturnType<typeof actionDescription>; attempts
 export const encodeState = (value: unknown): DecisionRequest['state'] => JSON.parse(JSON.stringify(value));
 
 export const actionAuthorityKey = (action: GroundedAction, rawURL: string): string => {
-  let url = rawURL;
-  try {
-    const parsed = new URL(rawURL);
-    url = parsed.origin + parsed.pathname;
-  } catch {}
+  const sanitized = publicURL(rawURL);
+  const url = sanitized === '[unavailable URL]' ? rawURL : sanitized;
   const target = action.target;
   return JSON.stringify({
     url,

@@ -69,19 +69,28 @@ export function trajectoryKeyFor(
   );
 }
 
+export interface RecordedStepContext {
+  url?: string;
+  fingerprint?: string;
+}
+
 export function extractTrajectory(
   key: string,
   instruction: string,
   startURL: string,
   steps: ActResult[],
   normalizeOptions?: CacheNormalizeOptions,
+  stepContexts?: ReadonlyMap<string, RecordedStepContext>,
 ): TrajectoryRecord {
   const recorded: TrajectoryStep[] = [];
   for (const step of steps) {
     const action = step.plan.action;
     const target = action.target;
+    const ctx = stepContexts?.get(step.plan.id);
+    const stepURL = ctx?.url ?? step.url;
     recorded.push({
-      route: normalizeURLForCache(step.url, normalizeOptions),
+      route: normalizeURLForCache(stepURL, normalizeOptions),
+      ...(ctx?.fingerprint ? { fingerprint: ctx.fingerprint } : {}),
       kind: action.kind,
       ...(target
         ? {
@@ -214,6 +223,16 @@ export type ReplayAttemptResult =
   | (ReplayAttemptBase & { status: 'unverified' })
   | (ReplayAttemptBase & { status: 'failed'; failedStepIndex: number });
 
+function matchesStepPage(
+  snapshot: Snapshot,
+  step: TrajectoryStep,
+  normalizeOptions?: CacheNormalizeOptions,
+): boolean {
+  if (step.route && normalizeURLForCache(snapshot.url, normalizeOptions) !== step.route) return false;
+  if (step.fingerprint && pageFingerprint(snapshot, normalizeOptions) !== step.fingerprint) return false;
+  return true;
+}
+
 /**
  * Replays a recorded semantic trajectory with zero LLM calls.
  * Stops cleanly at the first step whose semantic target cannot be uniquely resolved or executed,
@@ -252,8 +271,7 @@ export async function attemptTrajectoryReplay(
 
       // Fast-path: reuse previous snapshot across consecutive form-input steps on the same route (10 fields -> 1 DOM scan).
       if (reusableCapture && step.locator && formInputKinds.has(step.kind)) {
-        const cachedRoute = normalizeURLForCache(reusableCapture.data.url, normalizeOptions);
-        if (!step.route || cachedRoute === step.route) {
+        if (matchesStepPage(reusableCapture.data, step, normalizeOptions)) {
           const hit = matchSemanticElement(reusableCapture.data, step.locator, normalizeOptions);
           if (hit) {
             captured = reusableCapture;
@@ -262,15 +280,15 @@ export async function attemptTrajectoryReplay(
         }
       }
 
+      let pageMatched = Boolean(captured);
       if (!captured) {
         for (let pollAttempt = 0; ; pollAttempt++) {
           host.operation().signal.throwIfAborted();
           captured = await host.capture();
           captures.add(captured);
-          if (!step.locator) break;
-          const currentRoute = normalizeURLForCache(captured.data.url, normalizeOptions);
-          const routeMatches = !step.route || currentRoute === step.route;
-          if (routeMatches) {
+          pageMatched = matchesStepPage(captured.data, step, normalizeOptions);
+          if (pageMatched) {
+            if (!step.locator) break;
             target = matchSemanticElement(captured.data, step.locator, normalizeOptions);
             if (target) break;
           }
@@ -280,7 +298,7 @@ export async function attemptTrajectoryReplay(
         }
       }
 
-      if (!captured) return fail(i);
+      if (!captured || !pageMatched) return fail(i);
       let stepConfidence = 1;
       let stepModel = 'trajectory-replay';
       if (step.locator && !target && repair?.engine) {

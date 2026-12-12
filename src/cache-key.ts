@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { wireDecisionRequest, type DecisionEngine, type DecisionRequest, type DecisionResult } from './decision.js';
 import { redactString } from './redact.js';
+import { parseHashRoute, redactHashRoutePath } from './url-fragment.js';
 
 export interface CacheNormalizer {
   pattern: RegExp;
@@ -16,13 +17,15 @@ export interface CacheNormalizeOptions {
   normalizeTokens?: boolean;
   /** Normalize ISO timestamps, YYYY-MM-DD / YYYY/MM/DD / Japanese dates, and HH:MM(:SS) times (default true). */
   normalizeDates?: boolean;
+  /** Preserve and normalize SPA hash routes starting with `#/` or `#!/` (default true). */
+  preserveHashRoutes?: boolean;
   /** Caller-supplied additional normalizers applied after built-ins. */
   extraNormalizers?: CacheNormalizer[];
 }
 
 const VOLATILE_QUERY_PARAMS = new Set([
-  'csrf', 'csrf_token', '_csrf', 'xsrf', 'nonce', 'token', 'state', 't', 'ts', '_', 'timestamp', 'cb', 'cachebust', 'v',
-  'api_key', 'apikey', 'access_token', 'auth_token', 'client_secret', 'password', 'passwd', 'secret', 'session_id', 'sig', 'signature', 'x-api-key',
+  'csrf', 'csrf_token', '_csrf', 'xsrf', 'nonce', 'token', 'state', 'code', 't', 'ts', '_', 'timestamp', 'cb', 'cachebust', 'v',
+  'api_key', 'apikey', 'access_token', 'id_token', 'refresh_token', 'auth_token', 'client_secret', 'password', 'passwd', 'secret', 'session_id', 'sig', 'signature', 'x-api-key',
 ]);
 
 const JWT_RE = /\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g;
@@ -36,24 +39,56 @@ const JP_DATE_RE = /\d{4}年\d{1,2}月\d{1,2}日/g;
 const TIME_RE = /\b(?:[01]?\d|2[0-3]):[0-5]\d(?::[0-5]\d)?\b/g;
 const LOCALHOST_PORT_RE = /(https?:\/\/(?:localhost|127\.\d+\.\d+\.\d+|\[::1\])):\d+/gi;
 
+const ENCODED_PLACEHOLDER_RE = /%3C(uuid|ulid|jwt|token|timestamp|date)%3E/gi;
+
+function normalizePathText(
+  path: string,
+  { normalizeUUIDs, normalizeTokens, normalizeDates }: { normalizeUUIDs: boolean; normalizeTokens: boolean; normalizeDates: boolean },
+): string {
+  let out = path.replace(ENCODED_PLACEHOLDER_RE, (_, tag: string) => `<${tag.toLowerCase()}>`);
+  if (normalizeUUIDs) out = out.replace(UUID_RE, '<uuid>').replace(ULID_RE, '<ulid>');
+  if (normalizeTokens) out = out.replace(JWT_RE, '<jwt>').replace(LONG_HEX_RE, '<token>');
+  if (normalizeDates) out = out.replace(ISO_TS_RE, '<timestamp>').replace(DATE_RE, '<date>');
+  return out;
+}
+
+function normalizeQueryString(params: URLSearchParams, options: CacheNormalizeOptions): string {
+  const kept: string[] = [];
+  for (const [key, val] of [...params.entries()].sort(([a], [b]) => a.localeCompare(b))) {
+    if (VOLATILE_QUERY_PARAMS.has(key.toLowerCase())) continue;
+    kept.push(`${key}=${redactString(normalizeTextForCache(val, options))}`);
+  }
+  return kept.length ? `?${kept.join('&')}` : '';
+}
+
 export function normalizeURLForCache(rawURL: string, options: CacheNormalizeOptions = {}): string {
-  const { normalizePorts = true, normalizeUUIDs = true, normalizeTokens = true, normalizeDates = true, extraNormalizers } = options;
+  const {
+    normalizePorts = true,
+    normalizeUUIDs = true,
+    normalizeTokens = true,
+    normalizeDates = true,
+    preserveHashRoutes = true,
+    extraNormalizers,
+  } = options;
   try {
     const parsed = new URL(rawURL);
     parsed.username = '';
     parsed.password = '';
     const isLocal = parsed.hostname === 'localhost' || parsed.hostname === '[::1]' || /^127\.\d+\.\d+\.\d+$/.test(parsed.hostname);
     const hostPart = isLocal && normalizePorts && parsed.port ? `${parsed.hostname}:<port>` : parsed.host;
-    let pathname = parsed.pathname;
-    if (normalizeUUIDs) pathname = pathname.replace(UUID_RE, '<uuid>').replace(ULID_RE, '<ulid>');
-    if (normalizeTokens) pathname = pathname.replace(JWT_RE, '<jwt>').replace(LONG_HEX_RE, '<token>');
-    if (normalizeDates) pathname = pathname.replace(ISO_TS_RE, '<timestamp>').replace(DATE_RE, '<date>');
-    const keptParams: string[] = [];
-    for (const [key, val] of [...parsed.searchParams.entries()].sort(([a], [b]) => a.localeCompare(b))) {
-      if (VOLATILE_QUERY_PARAMS.has(key.toLowerCase())) continue;
-      keptParams.push(`${key}=${redactString(normalizeTextForCache(val, options))}`);
+    const pathFlags = { normalizeUUIDs, normalizeTokens, normalizeDates };
+    const pathname = redactString(normalizePathText(parsed.pathname, pathFlags));
+    const queryPart = normalizeQueryString(parsed.searchParams, options);
+    let hashPart = '';
+    if (preserveHashRoutes) {
+      const hashRoute = parseHashRoute(parsed.hash);
+      if (hashRoute) {
+        const hashPath = redactHashRoutePath(normalizePathText(hashRoute.path, pathFlags));
+        const hashQuery = hashRoute.query ? normalizeQueryString(new URLSearchParams(hashRoute.query), options) : '';
+        hashPart = `${hashRoute.prefix}${hashPath}${hashQuery}`;
+      }
     }
-    let out = `${parsed.protocol}//${hostPart}${redactString(pathname)}${keptParams.length ? `?${keptParams.join('&')}` : ''}`;
+    let out = `${parsed.protocol}//${hostPart}${pathname}${queryPart}${hashPart}`;
     if (extraNormalizers) for (const { pattern, replacement } of extraNormalizers) out = out.replace(pattern, replacement);
     return out;
   } catch {

@@ -26,7 +26,13 @@ import {
   type Captured,
   type Scope,
 } from '../observation.js';
-import { actTrajectoryKeyFor, attemptTrajectoryReplay, extractTrajectory } from '../trajectory.js';
+import {
+  actTrajectoryKeyFor,
+  attemptTrajectoryReplay,
+  extractTrajectory,
+  pageFingerprint,
+  type RecordedStepContext,
+} from '../trajectory.js';
 import type { ActionPlan, ActOptions, ActResult, BrowserOptions, OperationOptions, RunOptions } from '../types.js';
 import {
   json,
@@ -302,6 +308,7 @@ export async function executeActOp(
     traj && typeof instructionOrPlan === 'string'
       ? actTrajectoryKeyFor(instructionOrPlan, startURL, Object.keys(options.values ?? {}), traj.normalize)
       : undefined;
+  const stepContexts = new Map<string, RecordedStepContext>();
   if (traj && actKey && typeof instructionOrPlan === 'string') {
     const saved = await traj.store.get(actKey);
     if (saved && saved.steps.length === 1) {
@@ -316,8 +323,10 @@ export async function executeActOp(
             deadline: operation.deadline,
           }),
         operation: () => ({ signal: operation.signal, timeoutMs: remainingTime(operation) }),
-        perform: (plan: ActionPlan, observed: Captured, values: Record<string, string>, started: () => void) =>
-          executeCapturedOp(host, plan, observed, values, operation, started),
+        perform: (plan: ActionPlan, observed: Captured, values: Record<string, string>, started: () => void) => {
+          stepContexts.set(plan.id, { url: observed.data.url, fingerprint: pageFingerprint(observed.data, traj.normalize) });
+          return executeCapturedOp(host, plan, observed, values, operation, started);
+        },
         assert: async () => undefined,
       };
       const attempt = await attemptTrajectoryReplay(
@@ -330,7 +339,7 @@ export async function executeActOp(
       );
       if ((attempt.status === 'verified' || attempt.status === 'unverified') && attempt.steps[0]) {
         if (attempt.repairedSteps > 0 && traj.record) {
-          await traj.store.set(actKey, extractTrajectory(actKey, instructionOrPlan, startURL, attempt.steps, traj.normalize));
+          await traj.store.set(actKey, extractTrajectory(actKey, instructionOrPlan, startURL, attempt.steps, traj.normalize, stepContexts));
         }
         return attempt.steps[0];
       }
@@ -343,9 +352,18 @@ export async function executeActOp(
   if (!plan || plan === 'done') {
     throw new BrowserError('NO_MATCH', 'No observed action matches the instruction. Nothing was executed.');
   }
+  if (traj && actKey && typeof instructionOrPlan === 'string') {
+    const pending = host.getPending();
+    if (pending && pending.plan.id === plan.id) {
+      stepContexts.set(plan.id, {
+        url: pending.captured.data.url,
+        fingerprint: pageFingerprint(pending.captured.data, traj.normalize),
+      });
+    }
+  }
   const executed = await executePlanOp(host, plan.id, operation);
   if (traj && actKey && typeof instructionOrPlan === 'string' && traj.record && executed.status === 'executed') {
-    await traj.store.set(actKey, extractTrajectory(actKey, instructionOrPlan, startURL, [executed], traj.normalize));
+    await traj.store.set(actKey, extractTrajectory(actKey, instructionOrPlan, startURL, [executed], traj.normalize, stepContexts));
   }
   return executed;
 }
