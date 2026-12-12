@@ -127,9 +127,19 @@ export function exerciseEntrypoints(page: Page, locator: Locator, binding: unkno
   const pool = new ActorSessionPool({ mode: 'single', browser });
   const faultScope: FaultScope = createFaultScope();
   const parsedTrace: Trace = parseTrace({ init: { ok: true }, steps: [] });
-  const traceReplay: Promise<TraceReplayResult> = replayTrace(parsedTrace, { actorPool: pool, actions: {} });
+  const traceReplay: Promise<TraceReplayResult> = replayTrace(parsedTrace, {
+    actorPool: pool,
+    actions: {},
+    verify: () => undefined,
+  });
+  const unverifiedReplay: Promise<TraceReplayResult> = replayTrace(
+    parsedTrace,
+    { actorPool: pool, actions: {} },
+    { allowUnverifiedReplay: true },
+  );
   void faultScope;
   void traceReplay;
+  void unverifiedReplay;
   return { engineA, engineB, engineC, mcpProfile, matcherOpts, workerOpts, workerSession, workerBrowser, request, result };
 }
 `;

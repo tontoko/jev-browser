@@ -215,6 +215,7 @@ describe('@tontoko/jev-browser/trace diagnostics, pool, and fail-closed checks',
     const protoAction = await replayTrace(
       { init: {}, steps: [{ action: 'toString', kind: 'action' }] },
       { browser: /** @type {any} */ ({ page: { url: () => 'about:blank' } }), actions: {} },
+      { allowUnverifiedReplay: true },
     );
     assert.equal(protoAction.ok, false);
     assert.equal(protoAction.failure.phase, 'action');
@@ -223,6 +224,7 @@ describe('@tontoko/jev-browser/trace diagnostics, pool, and fail-closed checks',
     const protoEnv = await replayTrace(
       { init: {}, steps: [{ action: 'valueOf', kind: 'environment' }] },
       { actions: {}, environment: {} },
+      { allowUnverifiedReplay: true },
     );
     assert.equal(protoEnv.ok, false);
     assert.equal(protoEnv.failure.phase, 'environment');
@@ -231,6 +233,7 @@ describe('@tontoko/jev-browser/trace diagnostics, pool, and fail-closed checks',
     const protoFault = await replayTrace(
       { init: {}, fault: 'toString', steps: [] },
       { actions: {}, faults: {} },
+      { allowUnverifiedReplay: true },
     );
     assert.equal(protoFault.ok, false);
     assert.equal(protoFault.failure.phase, 'fault');
@@ -245,6 +248,7 @@ describe('@tontoko/jev-browser/trace diagnostics, pool, and fail-closed checks',
           throw new Error('boom sk-proj-abc123DEF456ghi789JKL012');
         },
       },
+      { allowUnverifiedReplay: true },
     );
     assert.equal(initFailure.ok, false);
     assert.equal(initFailure.failure.phase, 'init');
@@ -258,5 +262,191 @@ describe('@tontoko/jev-browser/trace diagnostics, pool, and fail-closed checks',
     assert.equal(missingFieldFailure.formattedFailure.includes('[Unserializable]'), false);
     assert.match(missingFieldFailure.formattedFailure, /b \(missing\): expected=2 observed=undefined/);
     assert.match(missingFieldFailure.formattedFailure, /c \(unexpected\): expected=undefined observed=3/);
+  });
+
+  test('Flow 7: missing oracles reject by default and require explicit allowUnverifiedReplay opt-out', async () => {
+    const trace = parseTrace({ init: { count: 0 }, steps: [] });
+
+    await assert.rejects(
+      () => replayTrace(trace, /** @type {any} */ ({ actions: {} })),
+      err =>
+        err instanceof BrowserError &&
+        err.code === 'INVALID_ARGUMENT' &&
+        /observe.*verify/i.test(err.message) &&
+        /allowUnverifiedReplay/.test(err.message),
+    );
+
+    await assert.rejects(
+      () => replayTrace(trace, /** @type {any} */ ({ actions: {} }), { allowUnverifiedReplay: false }),
+      err => err instanceof BrowserError && err.code === 'INVALID_ARGUMENT',
+    );
+
+    await assert.rejects(
+      () => replayTrace(trace, /** @type {any} */ ({ actions: {}, observe: 'not-a-fn' })),
+      err => err instanceof BrowserError && err.code === 'INVALID_ARGUMENT',
+    );
+
+    await assert.rejects(
+      () => replayTrace(trace, /** @type {any} */ ({ actions: {}, verify: 123 })),
+      err => err instanceof BrowserError && err.code === 'INVALID_ARGUMENT',
+    );
+
+    const optedOut = await replayTrace(trace, { actions: {} }, { allowUnverifiedReplay: true });
+    assert.equal(optedOut.ok, true);
+  });
+
+  test('Flow 8: non-boolean or malformed verify verdicts and observe-only unverified steps fail closed', async () => {
+    const trace = parseTrace({ init: { count: 0 }, steps: [] });
+    const badVerdicts = [{ ok: 0 }, { ok: null }, { ok: 'false' }, {}, null, false, 0, 'ok', []];
+
+    for (const badVerdict of badVerdicts) {
+      const res = await replayTrace(trace, {
+        actions: {},
+        verify: () => /** @type {any} */ (badVerdict),
+      });
+      assert.equal(res.ok, false, `expected failure for verdict ${JSON.stringify(badVerdict)}`);
+      assert.equal(res.failure.phase, 'oracle');
+      assert.match(res.failure.message, /invalid verdict/i);
+    }
+
+    const okVoid = await replayTrace(trace, {
+      actions: {},
+      verify: () => undefined,
+    });
+    assert.equal(okVoid.ok, true);
+
+    const okBool = await replayTrace(trace, {
+      actions: {},
+      verify: () => ({ ok: true }),
+    });
+    assert.equal(okBool.ok, true);
+
+    const missingStateTrace = parseTrace({
+      init: { count: 0 },
+      steps: [{ action: 'noop', kind: 'environment' }],
+    });
+
+    const observeOnlyFail = await replayTrace(missingStateTrace, {
+      actions: {},
+      environment: { noop: () => undefined },
+      observe: () => ({ count: 0 }),
+    });
+    assert.equal(observeOnlyFail.ok, false);
+    assert.equal(observeOnlyFail.failure.phase, 'oracle');
+    assert.equal(observeOnlyFail.failure.stepIndex, 0);
+    assert.match(observeOnlyFail.failure.message, /step\.state/);
+
+    const observeWithVerifyPass = await replayTrace(missingStateTrace, {
+      actions: {},
+      environment: { noop: () => undefined },
+      observe: () => ({ count: 0 }),
+      verify: () => ({ ok: true }),
+    });
+    assert.equal(observeWithVerifyPass.ok, true);
+
+    const observeOptOutPass = await replayTrace(
+      missingStateTrace,
+      {
+        actions: {},
+        environment: { noop: () => undefined },
+        observe: () => ({ count: 0 }),
+      },
+      { allowUnverifiedReplay: true },
+    );
+    assert.equal(observeOptOutPass.ok, true);
+  });
+
+  test('Flow 9: single-browser mode rejects mismatched named actors and preserves secret redaction on local Playwright fixture', async () => {
+    const site = await httpServer((_req, res) => {
+      res.setHeader('content-type', 'text/html; charset=utf-8');
+      res.end(makeSinglePageHtml());
+    });
+    let browser;
+    let jev;
+    try {
+      browser = await fixtureBrowser();
+      const page = await browser.newPage();
+      jev = new JevBrowser({ page });
+
+      const multiActorTrace = parseTrace({
+        init: { count: 0 },
+        steps: [
+          { action: 'increment', kind: 'action', actor: 'alice', state: { count: 1 } },
+          { action: 'increment', kind: 'action', actor: 'bob', state: { count: 2 } },
+        ],
+      });
+
+      const observeCount = async ({ page: p }) => ({
+        count: Number(await p.locator('#count').textContent()),
+      });
+      const actions = {
+        increment: async ({ page: p }) => {
+          await p.locator('#inc').click();
+        },
+      };
+
+      // Without defaultActor, even the first named actor fails closed
+      const noDefaultRes = await replayTrace(multiActorTrace, {
+        browser: jev,
+        setup: async ({ browser: b }) => {
+          await b.native({ command: 'navigate', url: site.url });
+        },
+        actions,
+        observe: observeCount,
+      });
+      assert.equal(noDefaultRes.ok, false);
+      assert.equal(noDefaultRes.failure.phase, 'action');
+      assert.equal(noDefaultRes.failure.stepIndex, 0);
+      assert.equal(noDefaultRes.failure.actor, 'alice');
+      assert.match(noDefaultRes.failure.message, /Actor "alice" is not registered/);
+      assert.match(noDefaultRes.failure.message, /actors.*actorPool.*actorResolver/);
+
+      // With defaultActor: 'alice', step 0 (alice) succeeds and step 1 (bob) fails closed
+      const mismatchRes = await replayTrace(multiActorTrace, {
+        browser: jev,
+        defaultActor: 'alice',
+        setup: async ({ browser: b }) => {
+          await b.native({ command: 'navigate', url: site.url });
+        },
+        actions,
+        observe: observeCount,
+      });
+      assert.equal(mismatchRes.ok, false);
+      assert.equal(mismatchRes.failure.phase, 'action');
+      assert.equal(mismatchRes.failure.stepIndex, 1);
+      assert.equal(mismatchRes.failure.actor, 'bob');
+      assert.equal(mismatchRes.completedSteps.length, 1);
+      assert.equal(mismatchRes.completedSteps[0]?.actor, 'alice');
+      assert.match(mismatchRes.failure.message, /Actor "bob" is not registered/);
+      assert.match(mismatchRes.failure.message, /defaultActor "alice"/);
+      assert.match(mismatchRes.failure.message, /actors.*actorPool.*actorResolver/);
+
+      // Environment steps with a mismatched actor also fail closed and redact secrets in actor names
+      const secretActor = 'sk-proj-abc123DEF456ghi789JKL012';
+      const envMismatchRes = await replayTrace(
+        parseTrace({
+          init: { count: 0 },
+          steps: [{ action: 'toggle', kind: 'environment', actor: secretActor, state: { count: 0 } }],
+        }),
+        {
+          browser: jev,
+          defaultActor: 'alice',
+          setup: async ({ browser: b }) => {
+            await b.native({ command: 'navigate', url: site.url });
+          },
+          actions,
+          environment: { toggle: () => undefined },
+          observe: observeCount,
+        },
+      );
+      assert.equal(envMismatchRes.ok, false);
+      assert.equal(envMismatchRes.failure.phase, 'environment');
+      assert.equal(envMismatchRes.formattedFailure.includes(secretActor), false);
+      assert.equal(JSON.stringify(envMismatchRes).includes(secretActor), false);
+    } finally {
+      await jev?.close();
+      await browser?.close();
+      await site.close();
+    }
   });
 });
