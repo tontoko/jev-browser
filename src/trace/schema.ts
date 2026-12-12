@@ -32,9 +32,9 @@ export interface ParseTraceOptions {
 }
 
 export const DEFAULT_MAX_TRACE_STEPS = 1000;
-const MAX_JSON_DEPTH = 32;
+export const MAX_JSON_DEPTH = 32;
 
-function isPlainObject(value: unknown): value is Record<string, unknown> {
+export function isPlainObject(value: unknown): value is Record<string, unknown> {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
   const proto = Object.getPrototypeOf(value);
   return proto === Object.prototype || proto === null;

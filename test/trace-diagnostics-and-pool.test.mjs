@@ -215,6 +215,7 @@ describe('@tontoko/jev-browser/trace diagnostics, pool, and fail-closed checks',
     const protoAction = await replayTrace(
       { init: {}, steps: [{ action: 'toString', kind: 'action' }] },
       { browser: /** @type {any} */ ({ page: { url: () => 'about:blank' } }), actions: {} },
+      { allowUnverified: true },
     );
     assert.equal(protoAction.ok, false);
     assert.equal(protoAction.failure.phase, 'action');
@@ -223,6 +224,7 @@ describe('@tontoko/jev-browser/trace diagnostics, pool, and fail-closed checks',
     const protoEnv = await replayTrace(
       { init: {}, steps: [{ action: 'valueOf', kind: 'environment' }] },
       { actions: {}, environment: {} },
+      { allowUnverified: true },
     );
     assert.equal(protoEnv.ok, false);
     assert.equal(protoEnv.failure.phase, 'environment');
@@ -231,6 +233,7 @@ describe('@tontoko/jev-browser/trace diagnostics, pool, and fail-closed checks',
     const protoFault = await replayTrace(
       { init: {}, fault: 'toString', steps: [] },
       { actions: {}, faults: {} },
+      { allowUnverified: true },
     );
     assert.equal(protoFault.ok, false);
     assert.equal(protoFault.failure.phase, 'fault');
@@ -245,6 +248,7 @@ describe('@tontoko/jev-browser/trace diagnostics, pool, and fail-closed checks',
           throw new Error('boom sk-proj-abc123DEF456ghi789JKL012');
         },
       },
+      { allowUnverified: true },
     );
     assert.equal(initFailure.ok, false);
     assert.equal(initFailure.failure.phase, 'init');
