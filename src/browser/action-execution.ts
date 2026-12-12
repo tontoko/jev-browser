@@ -26,8 +26,8 @@ import {
   type Captured,
   type Scope,
 } from '../observation.js';
-import { actTrajectoryKeyFor, attemptTrajectoryReplay, extractTrajectory } from '../trajectory.js';
-import type { ActionPlan, ActOptions, ActResult, BrowserOptions, OperationOptions, RunOptions } from '../types.js';
+import { actTrajectoryKeyFor, attemptTrajectoryReplay, extractTrajectory, isQuotedBoundStep } from '../trajectory.js';
+import type { ActionPlan, ActOptions, ActResult, BrowserOptions, OperationOptions, RunOptions, Snapshot } from '../types.js';
 import {
   json,
   observationOptions,
@@ -298,12 +298,24 @@ export async function executeActOp(
 ): Promise<ActResult> {
   const traj = typeof instructionOrPlan === 'string' ? host.resolveTrajectory(options.trajectory) : undefined;
   const startURL = host.page().url();
-  const actKey =
+  const valueKeys = Object.keys(options.values ?? {});
+  const exactKey =
     traj && typeof instructionOrPlan === 'string'
-      ? actTrajectoryKeyFor(instructionOrPlan, startURL, Object.keys(options.values ?? {}), traj.normalize)
+      ? actTrajectoryKeyFor(instructionOrPlan, startURL, valueKeys, traj.normalize, { parameterizeQuotes: false })
       : undefined;
-  if (traj && actKey && typeof instructionOrPlan === 'string') {
-    const saved = await traj.store.get(actKey);
+  const paramKey =
+    traj && typeof instructionOrPlan === 'string'
+      ? actTrajectoryKeyFor(instructionOrPlan, startURL, valueKeys, traj.normalize, { parameterizeQuotes: true })
+      : undefined;
+  const stepSnapshots = new Map<string, Snapshot>();
+  if (traj && exactKey && paramKey && typeof instructionOrPlan === 'string') {
+    let saved = await traj.store.get(exactKey);
+    if (!saved && paramKey !== exactKey) {
+      const candidate = await traj.store.get(paramKey);
+      if (candidate && candidate.steps.length === 1 && isQuotedBoundStep(candidate.steps[0], instructionOrPlan)) {
+        saved = candidate;
+      }
+    }
     if (saved && saved.steps.length === 1) {
       const observation = observationOptions(view);
       const hostBase = {
@@ -316,8 +328,10 @@ export async function executeActOp(
             deadline: operation.deadline,
           }),
         operation: () => ({ signal: operation.signal, timeoutMs: remainingTime(operation) }),
-        perform: (plan: ActionPlan, observed: Captured, values: Record<string, string>, started: () => void) =>
-          executeCapturedOp(host, plan, observed, values, operation, started),
+        perform: (plan: ActionPlan, observed: Captured, values: Record<string, string>, started: () => void) => {
+          stepSnapshots.set(plan.snapshotId, observed.data);
+          return executeCapturedOp(host, plan, observed, values, operation, started);
+        },
         assert: async () => undefined,
       };
       const attempt = await attemptTrajectoryReplay(
@@ -330,7 +344,9 @@ export async function executeActOp(
       );
       if ((attempt.status === 'verified' || attempt.status === 'unverified') && attempt.steps[0]) {
         if (attempt.repairedSteps > 0 && traj.record) {
-          await traj.store.set(actKey, extractTrajectory(actKey, instructionOrPlan, startURL, attempt.steps, traj.normalize));
+          const provisional = extractTrajectory(exactKey, instructionOrPlan, startURL, attempt.steps, traj.normalize, stepSnapshots);
+          const saveKey = isQuotedBoundStep(provisional.steps[0], instructionOrPlan) ? paramKey : exactKey;
+          await traj.store.set(saveKey, { ...provisional, key: saveKey });
         }
         return attempt.steps[0];
       }
@@ -343,9 +359,15 @@ export async function executeActOp(
   if (!plan || plan === 'done') {
     throw new BrowserError('NO_MATCH', 'No observed action matches the instruction. Nothing was executed.');
   }
+  const pending = host.getPending();
+  if (pending && pending.plan.id === plan.id) {
+    stepSnapshots.set(pending.plan.snapshotId, pending.captured.data);
+  }
   const executed = await executePlanOp(host, plan.id, operation);
-  if (traj && actKey && typeof instructionOrPlan === 'string' && traj.record && executed.status === 'executed') {
-    await traj.store.set(actKey, extractTrajectory(actKey, instructionOrPlan, startURL, [executed], traj.normalize));
+  if (traj && exactKey && paramKey && typeof instructionOrPlan === 'string' && traj.record && executed.status === 'executed') {
+    const provisional = extractTrajectory(exactKey, instructionOrPlan, startURL, [executed], traj.normalize, stepSnapshots);
+    const saveKey = isQuotedBoundStep(provisional.steps[0], instructionOrPlan) ? paramKey : exactKey;
+    await traj.store.set(saveKey, { ...provisional, key: saveKey });
   }
   return executed;
 }

@@ -16,6 +16,12 @@ export interface CacheNormalizeOptions {
   normalizeTokens?: boolean;
   /** Normalize ISO timestamps, YYYY-MM-DD / YYYY/MM/DD / Japanese dates, and HH:MM(:SS) times (default true). */
   normalizeDates?: boolean;
+  /** Normalize purely numeric URL path segments to `<id>` (default true). */
+  normalizeNumericPathSegments?: boolean;
+  /** Strip common tracking query parameters (utm_*, fbclid, gclid, mc_cid, mc_eid) (default true). */
+  stripTrackingParams?: boolean;
+  /** Trim and collapse internal whitespace runs to a single space in normalized text (default true). */
+  normalizeWhitespace?: boolean;
   /** Caller-supplied additional normalizers applied after built-ins. */
   extraNormalizers?: CacheNormalizer[];
 }
@@ -24,6 +30,14 @@ const VOLATILE_QUERY_PARAMS = new Set([
   'csrf', 'csrf_token', '_csrf', 'xsrf', 'nonce', 'token', 'state', 't', 'ts', '_', 'timestamp', 'cb', 'cachebust', 'v',
   'api_key', 'apikey', 'access_token', 'auth_token', 'client_secret', 'password', 'passwd', 'secret', 'session_id', 'sig', 'signature', 'x-api-key',
 ]);
+
+const TRACKING_QUERY_PARAMS = new Set([
+  'fbclid', 'gclid', 'mc_cid', 'mc_eid',
+]);
+
+function isTrackingQueryParam(lowerKey: string): boolean {
+  return lowerKey.startsWith('utm_') || TRACKING_QUERY_PARAMS.has(lowerKey);
+}
 
 const JWT_RE = /\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g;
 const UUID_RE = /\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi;
@@ -35,22 +49,35 @@ const DATE_RE = /\b\d{4}[-/.]\d{1,2}[-/.]\d{1,2}\b/g;
 const JP_DATE_RE = /\d{4}年\d{1,2}月\d{1,2}日/g;
 const TIME_RE = /\b(?:[01]?\d|2[0-3]):[0-5]\d(?::[0-5]\d)?\b/g;
 const LOCALHOST_PORT_RE = /(https?:\/\/(?:localhost|127\.\d+\.\d+\.\d+|\[::1\])):\d+/gi;
+const NUMERIC_PATH_SEGMENT_RE = /\/\d+(?=\/|$)/g;
+const ENCODED_PLACEHOLDER_RE = /%3C(id|uuid|ulid|jwt|token|timestamp|date)%3E/gi;
 
 export function normalizeURLForCache(rawURL: string, options: CacheNormalizeOptions = {}): string {
-  const { normalizePorts = true, normalizeUUIDs = true, normalizeTokens = true, normalizeDates = true, extraNormalizers } = options;
+  const {
+    normalizePorts = true,
+    normalizeUUIDs = true,
+    normalizeTokens = true,
+    normalizeDates = true,
+    normalizeNumericPathSegments = true,
+    stripTrackingParams = true,
+    extraNormalizers,
+  } = options;
   try {
     const parsed = new URL(rawURL);
     parsed.username = '';
     parsed.password = '';
     const isLocal = parsed.hostname === 'localhost' || parsed.hostname === '[::1]' || /^127\.\d+\.\d+\.\d+$/.test(parsed.hostname);
     const hostPart = isLocal && normalizePorts && parsed.port ? `${parsed.hostname}:<port>` : parsed.host;
-    let pathname = parsed.pathname;
+    let pathname = parsed.pathname.replace(ENCODED_PLACEHOLDER_RE, (_, tag: string) => `<${tag.toLowerCase()}>`);
     if (normalizeUUIDs) pathname = pathname.replace(UUID_RE, '<uuid>').replace(ULID_RE, '<ulid>');
     if (normalizeTokens) pathname = pathname.replace(JWT_RE, '<jwt>').replace(LONG_HEX_RE, '<token>');
     if (normalizeDates) pathname = pathname.replace(ISO_TS_RE, '<timestamp>').replace(DATE_RE, '<date>');
+    if (normalizeNumericPathSegments) pathname = pathname.replace(NUMERIC_PATH_SEGMENT_RE, '/<id>');
     const keptParams: string[] = [];
     for (const [key, val] of [...parsed.searchParams.entries()].sort(([a], [b]) => a.localeCompare(b))) {
-      if (VOLATILE_QUERY_PARAMS.has(key.toLowerCase())) continue;
+      const lowerKey = key.toLowerCase();
+      if (VOLATILE_QUERY_PARAMS.has(lowerKey)) continue;
+      if (stripTrackingParams && isTrackingQueryParam(lowerKey)) continue;
       keptParams.push(`${key}=${redactString(normalizeTextForCache(val, options))}`);
     }
     let out = `${parsed.protocol}//${hostPart}${redactString(pathname)}${keptParams.length ? `?${keptParams.join('&')}` : ''}`;
@@ -62,8 +89,16 @@ export function normalizeURLForCache(rawURL: string, options: CacheNormalizeOpti
 }
 
 export function normalizeTextForCache(text: string, options: CacheNormalizeOptions = {}): string {
-  const { normalizePorts = true, normalizeUUIDs = true, normalizeTokens = true, normalizeDates = true, extraNormalizers } = options;
+  const {
+    normalizePorts = true,
+    normalizeUUIDs = true,
+    normalizeTokens = true,
+    normalizeDates = true,
+    normalizeWhitespace = true,
+    extraNormalizers,
+  } = options;
   let out = text;
+  if (normalizeWhitespace) out = out.trim().replace(/\s+/g, ' ');
   if (normalizePorts) out = out.replace(LOCALHOST_PORT_RE, '$1:<port>');
   if (normalizeTokens) {
     out = out.replace(JWT_RE, '<jwt>');

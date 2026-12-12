@@ -132,3 +132,63 @@ test('CachedDecisionEngine bypasses cache for semantic compare_* and source_* re
   assert.equal(store.size, 0);
   assert.equal(innerCalls, pairs.length * 2 + 4);
 });
+
+test('normalizeURLForCache and normalizeTextForCache canonicalize numeric path segments, tracking params, and whitespace with opt-out flags', () => {
+  const urlA = 'https://app.example/customers/1042/edit?utm_source=a&UTM_MEDIUM=email&fbclid=1&tab=info&page=2';
+  const urlB = 'https://app.example/customers/9876/edit?gclid=2&mc_cid=3&mc_eid=4&tab=info&page=2';
+  assert.equal(normalizeURLForCache(urlA), normalizeURLForCache(urlB));
+  assert.equal(normalizeURLForCache(urlA), 'https://app.example/customers/<id>/edit?page=2&tab=info');
+  // Idempotent on normalized output
+  assert.equal(normalizeURLForCache(normalizeURLForCache(urlA)), normalizeURLForCache(urlA));
+
+  // Preserve non-numeric version segments and numeric query parameter values
+  assert.notEqual(
+    normalizeURLForCache('https://app.example/v2/customers/1042'),
+    normalizeURLForCache('https://app.example/v3/customers/1042'),
+  );
+  assert.equal(normalizeURLForCache('https://app.example/v2/customers/1042'), 'https://app.example/v2/customers/<id>');
+  assert.notEqual(
+    normalizeURLForCache('https://app.example/customers/1042?page=2'),
+    normalizeURLForCache('https://app.example/customers/1042?page=3'),
+  );
+
+  // Opt-out flags
+  assert.equal(
+    normalizeURLForCache('https://app.example/customers/1042/edit', { normalizeNumericPathSegments: false }),
+    'https://app.example/customers/1042/edit',
+  );
+  assert.equal(
+    normalizeURLForCache('https://app.example/customers/1042/edit?utm_source=mail&fbclid=1', { stripTrackingParams: false }),
+    'https://app.example/customers/<id>/edit?fbclid=1&utm_source=mail',
+  );
+
+  // Whitespace normalization and opt-out
+  assert.equal(
+    normalizeTextForCache('Fill  the student name and submit.'),
+    normalizeTextForCache('  Fill the student name and submit. '),
+  );
+  assert.equal(
+    normalizeTextForCache('  Fill  the student name and submit. ', { normalizeWhitespace: false }),
+    '  Fill  the student name and submit. ',
+  );
+});
+
+test('CachedDecisionEngine hits cache across numeric path IDs and tracking query parameters', async () => {
+  let innerCalls = 0;
+  const inner = {
+    async decide(req) {
+      innerCalls++;
+      const firstKey = Object.keys(req.questions.action.criteria)[0];
+      return { answers: { action: { choice: firstKey, confidence: 0.95 } }, model: 'test-model' };
+    },
+  };
+  const cached = new CachedDecisionEngine(inner, { store: new MemoryDecisionCache() });
+  const makeReq = (url, task) => ({
+    state: { task, page: { url, title: 'Edit Customer', texts: [] } },
+    questions: { action: { type: 'choice', instructions: task, criteria: { a0: 'Save' } } },
+  });
+  await cached.decide(makeReq('https://app.example/customers/1042/edit?utm_source=email&fbclid=abc&tab=info', 'Save  customer'));
+  await cached.decide(makeReq('https://app.example/customers/9876/edit?gclid=xyz&mc_cid=123&mc_eid=456&tab=info', '  Save customer '));
+  assert.equal(innerCalls, 1);
+  assert.equal(cached.stats.hits, 1);
+});

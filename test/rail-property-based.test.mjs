@@ -4,10 +4,10 @@ import { formatCompactSnapshot } from '../dist/compact.js';
 import { redactSecrets, redactString } from '../dist/redact.js';
 import { policyDenies } from '../dist/redirect-guard.js';
 import { evaluateSafetyPolicy, globToRegExp, matchesAllowedDomain } from '../dist/safety-policy.js';
-import { pageFingerprint } from '../dist/trajectory.js';
+import { attemptTrajectoryReplay, canonicalizeInstructionForTrajectory, pageFingerprint } from '../dist/trajectory.js';
 import { OpenAIDecisionEngine } from '../dist/openai-decision.js';
 import { SystemOneScreenJudge, judgeFromScreen } from '../dist/screen-judge.js';
-import { CachedDecisionEngine, MemoryDecisionCache } from '../dist/cache-key.js';
+import { CachedDecisionEngine, MemoryDecisionCache, normalizeTextForCache, normalizeURLForCache } from '../dist/cache-key.js';
 import { verifyReadback } from '../dist/completion.js';
 import { flattenInputs, } from '../dist/bindings.js';
 
@@ -286,13 +286,13 @@ describe('Deterministic property-based rails (PBT)', () => {
     assert.equal(cached.stats.hits, 0);
     assert.equal(store.size, 0);
 
-    // Volatile action requests still hit the normalized cache
-    const actionReq = (port, day) => ({
-      state: { task: 'Save', page: { url: `http://127.0.0.1:${port}/form`, title: `Day 2026-01-${day}` } },
+    // Volatile action requests still hit the normalized cache across ports, numeric path IDs, and tracking params
+    const actionReq = (port, id, day, tracking) => ({
+      state: { task: 'Save', page: { url: `http://127.0.0.1:${port}/customers/${id}/edit?${tracking}&tab=info`, title: `Day 2026-01-${day}` } },
       questions: { action: { type: 'choice', instructions: 'pick', criteria: { a0: 'Save', a1: 'Cancel' } } },
     });
-    await cached.decide(actionReq(41000, '10'));
-    await cached.decide(actionReq(49999, '25'));
+    await cached.decide(actionReq(41000, 1042, '10', 'utm_source=mail&fbclid=abc'));
+    await cached.decide(actionReq(49999, 9876, '25', 'gclid=xyz&mc_cid=123&mc_eid=456'));
     assert.equal(cached.stats.hits, 1);
     assert.equal(store.size, 1);
   });
@@ -389,6 +389,94 @@ describe('Deterministic property-based rails (PBT)', () => {
       assert.equal(policyDenies(policy, { url: publicCdn, method: 'GET', isNavigation: false }), undefined);
       assert.ok(policyDenies(strictPolicy, { url: publicCdn, method: 'GET', isNavigation: false }));
     }
+  });
+
+  test('PBT: URL, text, and canonical instruction normalizers are idempotent and invariant under benign mutations (150 cases)', () => {
+    const rng = createRng(0x4e4f524d);
+    const utmKeys = ['utm_source', 'UTM_MEDIUM', 'utm_campaign', 'fbclid', 'gclid', 'mc_cid', 'mc_eid'];
+    const spaces = [' ', '  ', '\t', ' \n '];
+    for (let i = 0; i < 150; i += 1) {
+      const idA = Math.floor(rng() * 999999);
+      const idB = Math.floor(rng() * 999999);
+      const tKeyA = pick(rng, utmKeys);
+      const tKeyB = pick(rng, utmKeys);
+      const urlA = `https://app.example/v2/customers/${idA}/orders/${idA + 1}?${tKeyA}=${randomAlphaNum(rng, 3, 8)}&tab=info&page=2`;
+      const urlB = `https://app.example/v2/customers/${idB}/orders/${idB + 2}?tab=info&${tKeyB}=${randomAlphaNum(rng, 3, 8)}&page=2`;
+      const normA = normalizeURLForCache(urlA);
+      const normB = normalizeURLForCache(urlB);
+      assert.equal(normA, normB, `iteration ${i}: numeric IDs and tracking params must normalize identically`);
+      assert.equal(normalizeURLForCache(normA), normA, `iteration ${i}: normalizeURLForCache must be idempotent`);
+      assert.notEqual(normA, normalizeURLForCache(`https://app.example/v3/customers/${idA}/orders/${idA + 1}?tab=info&page=2`));
+      assert.notEqual(normA, normalizeURLForCache(`https://app.example/v2/customers/${idA}/orders/${idA + 1}?tab=info&page=3`));
+
+      const valA = randomAlphaNum(rng, 3, 10);
+      const valB = randomAlphaNum(rng, 3, 10);
+      const textA = `${pick(rng, spaces)}Fill${pick(rng, spaces)}the${pick(rng, spaces)}form${pick(rng, spaces)}`;
+      const textB = 'Fill the form';
+      assert.equal(normalizeTextForCache(textA), normalizeTextForCache(textB));
+      assert.equal(normalizeTextForCache(normalizeTextForCache(textA)), normalizeTextForCache(textA));
+
+      const instA = `${pick(rng, spaces)}Fill "${valA}"${pick(rng, spaces)}into Student name`;
+      const instB = `Fill 「${valB}」 into Student name`;
+      const instC = `Fill “${valA}” into Student name`;
+      const canonA = canonicalizeInstructionForTrajectory(instA);
+      assert.equal(canonA, canonicalizeInstructionForTrajectory(instB));
+      assert.equal(canonA, canonicalizeInstructionForTrajectory(instC));
+      assert.equal(canonicalizeInstructionForTrajectory(canonA), canonA, `iteration ${i}: canonicalizeInstruction must be idempotent`);
+    }
+  });
+
+  test('PBT: attemptTrajectoryReplay aborts before acting on pageFingerprint mismatch and replays legacy fingerprintless steps (50 cases)', async () => {
+    const rng = createRng(0x46504752);
+    const cases = Array.from({ length: 50 }, (_, i) => ({
+      i,
+      idA: 100 + i,
+      idB: 5000 + i,
+      headingA: `Edit Customer ${randomAlphaNum(rng, 4, 8)}`,
+      headingB: `Read Only ${randomAlphaNum(rng, 4, 8)}`,
+    }));
+    await Promise.all(cases.map(async ({ i, idA, idB, headingA, headingB }) => {
+      const buttonEl = {
+        id: 'e1', frame: 0, role: 'button', name: 'Save', context: '', tag: 'button', inputType: '',
+        fieldName: 'save', disabled: false, readOnly: false, fillable: false,
+      };
+      const snapRecorded = {
+        id: `rec-${i}`, url: `https://app.example/customers/${idA}/edit`, title: 'Edit',
+        elements: [buttonEl], texts: [{ id: 'h1', frame: 0, role: 'heading', text: headingA, context: '' }],
+        truncated: false, truncatedElements: false, truncatedTexts: false, scroll: { y: 0, maxY: 0, height: 720 },
+      };
+      const snapDrifted = {
+        ...snapRecorded, id: `drift-${i}`, url: `https://app.example/customers/${idB}/edit`,
+        texts: [{ id: 'h1', frame: 0, role: 'heading', text: headingB, context: '' }],
+      };
+      const controller = new AbortController();
+      let performed = 0;
+      const makeHost = snap => ({
+        page: () => ({}),
+        capture: async () => ({ data: snap, rawURL: snap.url, refs: new Map(), changeKeys: [], dispose: async () => {} }),
+        operation: () => ({ signal: controller.signal, timeoutMs: 2000 }),
+        perform: async plan => { performed += 1; return { status: 'executed', plan, url: snap.url }; },
+        assert: async () => undefined,
+      });
+      const stepBase = {
+        route: 'https://app.example/customers/<id>/edit',
+        kind: 'click',
+        locator: { frame: 0, role: 'button', name: 'Save', tag: 'button', fieldName: 'save' },
+      };
+      const fpRecord = {
+        version: 1, key: `k-${i}`, instruction: 'Save', startRoute: stepBase.route, recordedAt: '2026-12-01T00:00:00Z',
+        steps: [{ ...stepBase, fingerprint: pageFingerprint(snapRecorded) }],
+      };
+      const driftedAttempt = await attemptTrajectoryReplay(makeHost(snapDrifted), fpRecord, 'Save', { until: async () => true, settleTimeoutMs: 500 });
+      assert.equal(driftedAttempt.status, 'failed', `iteration ${i}: mismatched fingerprint must fail closed`);
+      assert.equal(performed, 0, `iteration ${i}: mismatched fingerprint must abort before performing any action`);
+
+      // Legacy step without fingerprint still replays when route and semantic locator match
+      const legacyRecord = { ...fpRecord, steps: [stepBase] };
+      const legacyAttempt = await attemptTrajectoryReplay(makeHost(snapDrifted), legacyRecord, 'Save', { until: async () => true, settleTimeoutMs: 500 });
+      assert.equal(legacyAttempt.status, 'verified', `iteration ${i}: legacy step without fingerprint must remain compatible`);
+      assert.equal(performed, 1);
+    }));
   });
 
 });
