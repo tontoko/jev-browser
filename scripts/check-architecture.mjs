@@ -11,6 +11,7 @@ import path from 'node:path';
 import {
   checkCommandContracts,
   checkDomBundlePurity,
+  checkDomComposedTreeUsage,
   checkLayerBoundaries,
   checkPackageFilesPolicy,
   checkRedactionWiring,
@@ -171,6 +172,29 @@ await check('dom-bundle-purity', () => {
     checkDomBundlePurity(orchestrationLeak).length > 0,
     'mutation check: dom-bundle-purity must catch transitive orchestration imports',
   );
+});
+
+await check('dom-composed-tree-usage', () => {
+  const domSource = readFileSync(path.join(REPO_ROOT, 'src/dom.ts'), 'utf8');
+  assert.deepEqual(checkDomComposedTreeUsage('src/dom.ts', domSource), []);
+
+  const forbiddenSnippets = [
+    ['closest', 'export const f = (el: Element) => el.closest("[inert]");'],
+    ['contains', 'export const f = (a: Element, b: Element) => a.contains(b);'],
+    ['querySelector', 'export const f = (el: Element) => el.querySelector("input");'],
+    ['querySelectorAll', 'export const f = (el: Element) => el.querySelectorAll("*");'],
+    ['document.forms', 'export const f = () => Array.from(document.forms);'],
+    ['parentElement', 'export const f = (el: Element) => el.parentElement;'],
+    ['childNodes', 'export const f = (el: Element) => Array.from(el.childNodes);'],
+    ['shadowRoot', 'export const f = (el: Element) => el.shadowRoot;'],
+    ['assignedSlot', 'export const f = (el: Element) => el.assignedSlot;'],
+  ];
+  for (const [label, snippet] of forbiddenSnippets) {
+    assert.ok(
+      checkDomComposedTreeUsage('src/dom.ts', snippet).length > 0,
+      `mutation check (${label}): dom-composed-tree-usage must reject raw DOM tree-boundary access`,
+    );
+  }
 });
 
 await check('layer-boundaries', () => {

@@ -1,5 +1,12 @@
 import { builtinModules } from 'node:module';
-import { transitiveClosure } from './source-scanner.mjs';
+import {
+  buildLineStarts,
+  lineNumberAt,
+  memberPropertyName,
+  parseSource,
+  transitiveClosure,
+  walkAst,
+} from './source-scanner.mjs';
 
 export const PURE_LEAF_AND_LAB_MODULES = [
   'src/types.ts',
@@ -185,5 +192,54 @@ export function checkCommandContracts(schemas, descriptions) {
       violations.push(`invalid zod schema for ${name}`);
     }
   }
+  return violations;
+}
+
+const FORBIDDEN_RAW_DOM_METHODS = new Set(['closest', 'contains', 'querySelector', 'querySelectorAll']);
+const FORBIDDEN_RAW_DOM_PROPERTIES = new Set([
+  'parentElement',
+  'parentNode',
+  'childNodes',
+  'children',
+  'shadowRoot',
+  'assignedSlot',
+  'assignedElements',
+  'assignedNodes',
+]);
+
+/**
+ * Flags direct non-composed DOM tree-boundary calls/properties in src/dom.ts.
+ * All open ShadowRoot / <slot> traversal must live in src/dom-composed.ts.
+ */
+export function checkDomComposedTreeUsage(file, source) {
+  const parsed = parseSource(file, source);
+  const lineStarts = buildLineStarts(source);
+  const violations = [];
+  walkAst(parsed.program, node => {
+    if (node.type === 'CallExpression') {
+      const callee = node.callee?.type === 'ChainExpression' ? node.callee.expression : node.callee;
+      const prop = memberPropertyName(callee);
+      if (prop && FORBIDDEN_RAW_DOM_METHODS.has(prop)) {
+        violations.push(
+          `${file}:${lineNumberAt(lineStarts, node.start)} raw DOM tree call .${prop}() must use src/dom-composed.ts`,
+        );
+      }
+      return;
+    }
+    if (node.type === 'MemberExpression') {
+      const prop = memberPropertyName(node);
+      if (prop && FORBIDDEN_RAW_DOM_PROPERTIES.has(prop)) {
+        violations.push(
+          `${file}:${lineNumberAt(lineStarts, node.start)} raw DOM tree property .${prop} must use src/dom-composed.ts`,
+        );
+        return;
+      }
+      if (prop === 'forms' && node.object?.type === 'Identifier' && node.object.name === 'document') {
+        violations.push(
+          `${file}:${lineNumberAt(lineStarts, node.start)} raw document.forms access must use composedFormId from src/dom-composed.ts`,
+        );
+      }
+    }
+  });
   return violations;
 }

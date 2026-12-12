@@ -27,7 +27,7 @@ export function parseSource(file, source) {
   return parsed;
 }
 
-function buildLineStarts(source) {
+export function buildLineStarts(source) {
   const starts = [0];
   for (let i = 0; i < source.length; i += 1) {
     if (source.charCodeAt(i) === 10) starts.push(i + 1);
@@ -35,7 +35,7 @@ function buildLineStarts(source) {
   return starts;
 }
 
-function lineNumberAt(lineStarts, offset) {
+export function lineNumberAt(lineStarts, offset) {
   let lo = 0;
   let hi = lineStarts.length - 1;
   while (lo <= hi) {
@@ -46,7 +46,7 @@ function lineNumberAt(lineStarts, offset) {
   return hi + 1;
 }
 
-function walkAst(node, visit) {
+export function walkAst(node, visit) {
   if (!node || typeof node !== 'object') return;
   if (Array.isArray(node)) {
     for (const item of node) walkAst(item, visit);
@@ -91,7 +91,7 @@ function extractStaticString(node) {
   return undefined;
 }
 
-function memberPropertyName(node) {
+export function memberPropertyName(node) {
   if (!node || node.type !== 'MemberExpression') return undefined;
   if (!node.computed && node.property?.type === 'Identifier') return node.property.name;
   if (node.computed) return extractStaticString(node.property);
