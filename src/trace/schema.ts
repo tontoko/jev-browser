@@ -140,6 +140,8 @@ function formatZodIssues(issues: readonly z.core.$ZodIssue[]): string {
  * Validates and normalizes a plain JSON statewalk trace `{ init, steps, fault? }`.
  * Accepts either a parsed plain JS object or a JSON string.
  * Fails closed with `BrowserError('INVALID_ARGUMENT')` on malformed payloads or excessive step counts.
+ * Zero-copy for `init`, `param`, `state`, and `fault`: callers must treat parsed traces and their
+ * underlying input objects as immutable during replay.
  */
 export function parseTrace(input: unknown, options?: ParseTraceOptions): Trace {
   const maxSteps = resolveMaxSteps(options);

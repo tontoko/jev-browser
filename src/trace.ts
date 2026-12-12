@@ -20,6 +20,7 @@ export type {
 export {
   diffStates,
   formatTraceFailure,
+  sanitizeCompletedSteps,
   sanitizeFailure,
   sanitizeUrl,
 } from './trace/diagnostics.js';

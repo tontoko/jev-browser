@@ -4,6 +4,7 @@ import { redactString } from '../redact.js';
 import {
   diffStates,
   formatTraceFailure,
+  sanitizeCompletedSteps,
   sanitizeFailure,
   sanitizeUrl,
   type CompletedTraceStep,
@@ -469,7 +470,7 @@ export async function replayTrace(
       ok: false,
       failure: primaryFailure,
       formattedFailure,
-      completedSteps,
+      completedSteps: sanitizeCompletedSteps(completedSteps),
       stepCount: trace.steps.length,
       durationMs,
       cleanupCount,
@@ -486,7 +487,7 @@ export async function replayTrace(
 
   return {
     ok: true,
-    completedSteps,
+    completedSteps: sanitizeCompletedSteps(completedSteps),
     stepCount: trace.steps.length,
     durationMs: Date.now() - startedAt,
     cleanupCount,

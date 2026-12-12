@@ -65,6 +65,15 @@ export function redactString(input: string): string {
   return out;
 }
 
+function defineOwnProperty(target: Record<string, unknown>, key: string, value: unknown): void {
+  Object.defineProperty(target, key, {
+    value,
+    enumerable: true,
+    writable: true,
+    configurable: true,
+  });
+}
+
 /** Recursively masks known secret token patterns and sensitive object keys in JSON-compatible values. */
 function redactSecretsInner(value: unknown, seen: WeakSet<object>): unknown {
   if (typeof value === 'string') return redactString(value);
@@ -77,15 +86,15 @@ function redactSecretsInner(value: unknown, seen: WeakSet<object>): unknown {
     for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
       if (SENSITIVE_OBJECT_KEYS.has(key.toLowerCase())) {
         if (typeof entry === 'string') {
-          out[key] = '[REDACTED]';
+          defineOwnProperty(out, key, '[REDACTED]');
           continue;
         }
         if (Array.isArray(entry) && entry.every(item => typeof item === 'string')) {
-          out[key] = entry.map(() => '[REDACTED]');
+          defineOwnProperty(out, key, entry.map(() => '[REDACTED]'));
           continue;
         }
       }
-      out[key] = redactSecretsInner(entry, seen);
+      defineOwnProperty(out, key, redactSecretsInner(entry, seen));
     }
     return out;
   } finally {
