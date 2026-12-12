@@ -173,7 +173,33 @@ export async function checkInstalledTypes(npm, tarball, baseEnv) {
     );
     await writeFile(join(directory, 'consumer.ts'), CONSUMER_FIXTURE);
     await run(directory, baseEnv, [tscBin, '--project', 'tsconfig.json']);
-    return { installedTypesOmitOptional: true };
+    const offlineEnv = { ...baseEnv, JEV_API_KEY: '', TYPESAFE_API_KEY: '' };
+    await run(directory, offlineEnv, [
+      '--input-type=module',
+      '-e',
+      `
+        import assert from 'node:assert/strict';
+        import { BrowserError, JevDecisionEngine } from '@tontoko/jev-browser';
+        const engine = new JevDecisionEngine({ baseURL: 'http://127.0.0.1:8765' });
+        const request = {
+          state: { screen: 'omit-optional-runtime-check' },
+          questions: { action: { type: 'choice', criteria: { a: 'Submit', __none__: 'No match' } } },
+        };
+        for (let attempt = 0; attempt < 2; attempt++) {
+          await assert.rejects(
+            engine.decide(request),
+            error =>
+              error instanceof BrowserError &&
+              error.code === 'CONFIG' &&
+              error.retryable === false &&
+              error.message.includes('@typesafe-ai/sdk') &&
+              error.message.includes('provider: "openai"'),
+            'JevDecisionEngine.decide() must reject with non-retryable BrowserError(CONFIG) when @typesafe-ai/sdk is omitted',
+          );
+        }
+      `,
+    ]);
+    return { installedTypesOmitOptional: true, omittedOptionalRuntimeConfigError: true };
   } finally {
     await rm(directory, { recursive: true, force: true, maxRetries: 8, retryDelay: 125 });
   }
