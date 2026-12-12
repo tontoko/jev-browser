@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import type { Page } from 'playwright-core';
+import type { ElementHandle, Page } from 'playwright-core';
 import { BrowserError } from '../errors.js';
 import type { NativeCommand } from '../native-schemas.js';
 import { publicURL, type Captured } from '../observation.js';
@@ -65,37 +65,43 @@ export async function captureAnnotatedScreenshot(
   let annotations: Array<{ index: number; ref: string; role: string; name: string }> | undefined;
   if (annotate) {
     const snap = await host.snapshot(options);
-    const boxes: Array<{ index: number; ref: string; role: string; name: string; x: number; y: number }> = [];
-    let idx = 1;
+    const refs = host.snapshotCapture()?.refs;
+    const handles: ElementHandle<Element>[] = [];
+    const meta: Array<{ ref: string; role: string; name: string }> = [];
     for (const el of snap.elements) {
-      if (el.frame !== 0 || boxes.length >= 60) continue;
-      const entry = host.snapshotCapture()?.refs.get(el.id);
+      if (el.frame !== 0) continue;
+      const entry = refs?.get(el.id);
       if (!entry) continue;
-      const box = await entry.handle.boundingBox().catch(() => null);
-      if (!box || box.width < 2 || box.height < 2) continue;
-      boxes.push({
-        index: idx++,
-        ref: el.id,
-        role: el.role,
-        name: el.name.slice(0, 80),
-        x: Math.max(0, Math.round(box.x)),
-        y: Math.max(0, Math.round(box.y)),
-      });
+      handles.push(entry.handle);
+      meta.push({ ref: el.id, role: el.role, name: el.name.slice(0, 80) });
     }
-    annotations = boxes.map(({ index, ref, role, name }) => ({ index, ref, role, name }));
-    await host.page().evaluate(items => {
-      document.getElementById('__jev_som_overlay')?.remove();
-      const root = document.createElement('div');
-      root.id = '__jev_som_overlay';
-      root.style.cssText = 'position:fixed;inset:0;pointer-events:none;z-index:2147483647;';
-      for (const item of items) {
-        const badge = document.createElement('div');
-        badge.textContent = String(item.index);
-        badge.style.cssText = `position:fixed;left:${item.x}px;top:${item.y}px;background:#111;color:#ffd43b;border:1px solid #ffd43b;font:700 11px/1.2 monospace;padding:1px 4px;border-radius:3px;box-shadow:0 1px 3px rgba(0,0,0,.45);`;
-        root.appendChild(badge);
-      }
-      document.documentElement.appendChild(root);
-    }, boxes);
+    annotations = await host.page().evaluate(
+      ({ elements, items }) => {
+        document.getElementById('__jev_som_overlay')?.remove();
+        const root = document.createElement('div');
+        root.id = '__jev_som_overlay';
+        root.style.cssText = 'position:fixed;inset:0;pointer-events:none;z-index:2147483647;';
+        const placed: Array<{ index: number; ref: string; role: string; name: string }> = [];
+        for (let i = 0; i < elements.length && placed.length < 60; i++) {
+          const el = elements[i];
+          const item = items[i];
+          if (!el || !item || !el.isConnected) continue;
+          const rect = el.getBoundingClientRect();
+          if (rect.width < 2 || rect.height < 2) continue;
+          const index = placed.length + 1;
+          const x = Math.max(0, Math.round(rect.left));
+          const y = Math.max(0, Math.round(rect.top));
+          const badge = document.createElement('div');
+          badge.textContent = String(index);
+          badge.style.cssText = `position:fixed;left:${x}px;top:${y}px;background:#111;color:#ffd43b;border:1px solid #ffd43b;font:700 11px/1.2 monospace;padding:1px 4px;border-radius:3px;box-shadow:0 1px 3px rgba(0,0,0,.45);`;
+          root.appendChild(badge);
+          placed.push({ index, ref: item.ref, role: item.role, name: item.name });
+        }
+        document.documentElement.appendChild(root);
+        return placed;
+      },
+      { elements: handles, items: meta },
+    );
   }
   try {
     const shot = await host.native({ command: 'take_screenshot', ...nativeArgs }, options);

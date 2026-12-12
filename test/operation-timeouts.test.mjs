@@ -36,11 +36,11 @@ test('close force-closes an owned browser while an operation is stuck in a hung 
   const core=await JevBrowser.launch({headless:true,engine:engine(()=>'__none__')});
   const owned=core.page.context().browser();
   try {
-    const page=core.page,title=page.title.bind(page);let entered;const inside=new Promise(resolve=>{entered=resolve;});
-    // Observe when capture reaches the renderer; the real call still runs and never answers.
-    page.title=()=>{entered();return title();};
+    const page=core.page,frame=page.mainFrame(),evaluate=frame.evaluate.bind(frame);let entered;const inside=new Promise(resolve=>{entered=resolve;});
     await page.setContent('<button>Save</button>');
     hang(page);
+    // Observe when capture reaches the renderer; the real call still runs and never answers.
+    frame.evaluate=(...args)=>{entered();return evaluate(...args);};
     const pending=assert.rejects(within(core.snapshot(),30000),{code:'CANCELLED',retryable:false});
     await inside;
     await within(core.close(),20000);

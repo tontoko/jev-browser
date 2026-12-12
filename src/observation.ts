@@ -64,7 +64,7 @@ export interface Captured {
   /** For an owned popup choice: the run observation and control it was opened from, which must still hold as well. */
   anchor?: { capture: Captured; ref: { frame: Frame; handle: ElementHandle<Element> } };
   /** A fresh capture of the same Page, frames and roots with the same options; the caller disposes it. */
-  reread(): Promise<Captured>;
+  reread(options?: { includeHandles?: boolean }): Promise<Captured>;
   data: Snapshot;
   refs: Map<string, ElementRef>;
   textRefs?: Map<string, { frame: Frame; handle: ElementHandle<Element>; kind: DOM.SemanticTextKind }>;
@@ -82,7 +82,14 @@ async function scopeHandles(frame: Frame, scope: Scope): Promise<ElementHandle<E
   if (scope.frame !== frame) return [];
   return [await scope.handle.evaluateHandle(element => element) as ElementHandle<Element>];
 }
-interface CaptureOptions { signal?: AbortSignal; deadline?: number; semanticRefs?: boolean; scope?: Scope; requireScope?: boolean; recordsScope?: string; exclude?: string[]; maxElements: number; maxTexts: number; selection?: {frame:Frame;roots:ElementHandle<Element>[]} }
+interface CaptureOptions { signal?: AbortSignal; deadline?: number; semanticRefs?: boolean; includeHandles?: boolean; scope?: Scope; requireScope?: boolean; recordsScope?: string; exclude?: string[]; maxElements: number; maxTexts: number; selection?: {frame:Frame;roots:ElementHandle<Element>[]} }
+type ObservedPayload = Omit<ReturnType<typeof DOM.observe>, 'nodes' | 'textNodes'>;
+const serializeObserved = (r: ReturnType<typeof DOM.observe> | null): string | null =>
+  r === null ? null : JSON.stringify({
+    elements: r.elements, texts: r.texts, textKinds: r.textKinds, records: r.records,
+    recordInventoryComplete: r.recordInventoryComplete, busy: r.busy, changeKey: r.changeKey,
+    truncatedElements: r.truncatedElements, truncatedTexts: r.truncatedTexts, title: r.title, scroll: r.scroll,
+  });
 // Playwright reports these when a frame is removed, or its document replaced, during an evaluation.
 const detachedFrame = /Frame (?:was|has been) detached/;
 const replacedDocument = (error: unknown) => error instanceof BrowserError ? error.code === 'STALE_SNAPSHOT' : error instanceof Error && /Execution context was destroyed/.test(error.message);
@@ -110,16 +117,13 @@ async function captureOnce(page: Page, options: CaptureOptions): Promise<Capture
   const owned: JSHandle[] = [];
   const dispose = async () => { await Promise.allSettled(owned.splice(0).map(handle => handle.dispose())); refs.clear(); textRefs.clear(); frames.clear(); };
   const rawURL = page.url();
-  const [title, scroll] = await Promise.all([
-    page.title(),
-    page.evaluate(() => ({ y: window.scrollY, maxY: Math.max(0, document.documentElement.scrollHeight - window.innerHeight), height: window.innerHeight })),
-  ]);
   const data: Snapshot = {
-    id: randomUUID(), url: publicURL(rawURL), title, elements: [], texts: [], records: [],
+    id: randomUUID(), url: publicURL(rawURL), title: '', elements: [], texts: [], records: [],
     truncated: false, truncatedElements: false, truncatedTexts: false, recordInventoryComplete:true,
-    scroll,
+    scroll: { y: 0, maxY: 0, height: 0 },
   };
-  let scopeFound = false;
+  let scopeFound = false, mainFrameMetaCaptured = false;
+  const wantHandles = options.includeHandles !== false || Boolean(options.semanticRefs);
   // Selection roots belong to the caller and may be released before this capture is; keep our own handles to the same elements.
   let selection = options.selection;
   try {
@@ -141,49 +145,80 @@ async function captureOnce(page: Page, options: CaptureOptions): Promise<Capture
       const excluded = options.exclude?.length ? (await Promise.all(options.exclude.map(selector => frame.locator(`css=${selector}`).elementHandles()))).flat() as ElementHandle<Element>[] : undefined;
       if (excluded) owned.push(...excluded);
       if (installedFrames.get(frame) !== frameURL) await ensureDom(frame);
-      const observe = domCallOrNull('args', `return JevDOM.observe(${JSON.stringify(frameOptions)}, args.roots, args.recordRoots, args.excluded);`) as (args: { roots?: Element[]; recordRoots?: Element[]; excluded?: Element[] }) => ReturnType<typeof DOM.observe> | null;
-      let result = await frame.evaluateHandle(observe, { roots, recordRoots, excluded });
-      let [observed, nodes, textNodes] = await Promise.all([
-        result.evaluate(r => r === null ? null : ({ elements: r.elements, texts: r.texts, textKinds: r.textKinds, records: r.records, recordInventoryComplete: r.recordInventoryComplete, busy: r.busy, changeKey: r.changeKey, truncatedElements: r.truncatedElements, truncatedTexts: r.truncatedTexts })),
-        result.getProperty('nodes').catch(() => undefined),
-        options.semanticRefs ? result.getProperty('textNodes').catch(() => undefined) : Promise.resolve(undefined),
-      ]);
-      if (observed === null || !nodes) {
-        await Promise.allSettled([result.dispose(), nodes?.dispose(), textNodes?.dispose()]);
-        await installDom(frame);
-        result = await frame.evaluateHandle(observe, { roots, recordRoots, excluded });
-        [observed, nodes, textNodes] = await Promise.all([
-          result.evaluate(r => ({ elements: r!.elements, texts: r!.texts, textKinds: r!.textKinds, records: r!.records, recordInventoryComplete: r!.recordInventoryComplete, busy: r!.busy, changeKey: r!.changeKey, truncatedElements: r!.truncatedElements, truncatedTexts: r!.truncatedTexts })),
-          result.getProperty('nodes'),
-          options.semanticRefs ? result.getProperty('textNodes') : Promise.resolve(undefined),
+      let observed: ObservedPayload;
+      let properties: Map<string, JSHandle> | undefined;
+      let textProperties: Map<string, JSHandle> | undefined;
+      if (!wantHandles) {
+        const observeJson = domCallOrNull('args', `const r = JevDOM.observe(${JSON.stringify(frameOptions)}, args.roots, args.recordRoots, args.excluded); return JSON.stringify({ elements: r.elements, texts: r.texts, textKinds: r.textKinds, records: r.records, recordInventoryComplete: r.recordInventoryComplete, busy: r.busy, changeKey: r.changeKey, truncatedElements: r.truncatedElements, truncatedTexts: r.truncatedTexts, title: r.title, scroll: r.scroll });`) as (args: { roots?: Element[]; recordRoots?: Element[]; excluded?: Element[] }) => string | null;
+        let rawJson = await frame.evaluate(observeJson, { roots, recordRoots, excluded });
+        if (rawJson === null) {
+          await installDom(frame);
+          rawJson = await frame.evaluate(observeJson, { roots, recordRoots, excluded });
+        }
+        if (rawJson === null) throw new BrowserError('STALE_SNAPSHOT', 'Page navigated while it was being observed. Observe again.', { retryable: true });
+        observed = JSON.parse(rawJson) as ObservedPayload;
+      } else {
+        const observe = domCallOrNull('args', `return JevDOM.observe(${JSON.stringify(frameOptions)}, args.roots, args.recordRoots, args.excluded);`) as (args: { roots?: Element[]; recordRoots?: Element[]; excluded?: Element[] }) => ReturnType<typeof DOM.observe> | null;
+        let result = await frame.evaluateHandle(observe, { roots, recordRoots, excluded });
+        let [rawJson, nodes, textNodes] = await Promise.all([
+          result.evaluate(serializeObserved),
+          result.getProperty('nodes').catch(() => undefined),
+          options.semanticRefs ? result.getProperty('textNodes').catch(() => undefined) : Promise.resolve(undefined),
+        ]);
+        if (rawJson === null || !nodes) {
+          await Promise.allSettled([result.dispose(), nodes?.dispose(), textNodes?.dispose()]);
+          await installDom(frame);
+          result = await frame.evaluateHandle(observe, { roots, recordRoots, excluded });
+          [rawJson, nodes, textNodes] = await Promise.all([
+            result.evaluate(serializeObserved),
+            result.getProperty('nodes'),
+            options.semanticRefs ? result.getProperty('textNodes') : Promise.resolve(undefined),
+          ]);
+        }
+        owned.push(result, nodes);
+        if (textNodes) owned.push(textNodes);
+        if (rawJson === null) throw new BrowserError('STALE_SNAPSHOT', 'Page navigated while it was being observed. Observe again.', { retryable: true });
+        observed = JSON.parse(rawJson) as ObservedPayload;
+        [properties, textProperties] = await Promise.all([
+          nodes.getProperties(),
+          textNodes ? textNodes.getProperties() : Promise.resolve(new Map<string, JSHandle>()),
         ]);
       }
-      owned.push(result);
-      owned.push(nodes);
-      if (textNodes) owned.push(textNodes);
-      const [properties, textProperties] = await Promise.all([
-        nodes.getProperties(),
-        textNodes ? textNodes.getProperties() : Promise.resolve(new Map<string, JSHandle>()),
-      ]);
       scopeFound ||= !!roots?.length;
+      if (frame === page.mainFrame()) {
+        data.title = observed.title;
+        data.scroll = observed.scroll;
+        mainFrameMetaCaptured = true;
+      }
       changeKeys[frameIndex] = observed.changeKey;
       // A frame where the scope matched nothing yet is watched whole, so the scope appearing there still counts as progress.
       frames.set(frameIndex, { frame, rawURL: frameURL, ...(roots?.length ? { roots } : {}) });
       data.busy ||= observed.busy;
-      for (const [index, handle] of properties) {
-        owned.push(handle);
-        const description = observed.elements[Number(index)];
-        const element = handle.asElement();
-        if (!element || !description) continue;
-        const id = `r${data.id.replaceAll('-', '').slice(0, 12)}_e${frameIndex}_${index}`;
-        const info = { ...description.info, ...(description.info.formId ? { formId: `${frameIndex}:${description.info.formId}` } : {}), id, frame: frameIndex };
-        data.elements.push(info);
-        refs.set(id, { frame, handle: element as ElementHandle<Element>, signature: description.signature, info });
+      if (properties) {
+        for (const [index, handle] of properties) {
+          owned.push(handle);
+          const description = observed.elements[Number(index)];
+          const element = handle.asElement();
+          if (!element || !description) continue;
+          const id = `r${data.id.replaceAll('-', '').slice(0, 12)}_e${frameIndex}_${index}`;
+          const info = { ...description.info, ...(description.info.formId ? { formId: `${frameIndex}:${description.info.formId}` } : {}), id, frame: frameIndex };
+          data.elements.push(info);
+          refs.set(id, { frame, handle: element as ElementHandle<Element>, signature: description.signature, info });
+        }
+      } else {
+        for (let index = 0; index < observed.elements.length; index++) {
+          const description = observed.elements[index];
+          if (!description) continue;
+          const id = `r${data.id.replaceAll('-', '').slice(0, 12)}_e${frameIndex}_${index}`;
+          data.elements.push({ ...description.info, ...(description.info.formId ? { formId: `${frameIndex}:${description.info.formId}` } : {}), id, frame: frameIndex });
+        }
       }
-      for (const [index, handle] of textProperties) {
-        owned.push(handle);
-        const element = handle.asElement();
-        if (element && observed.texts[Number(index)]) textRefs.set(`t${frameIndex}_${index}`, {frame,handle:element as ElementHandle<Element>,kind:observed.textKinds[Number(index)]!});
+      if (textProperties) {
+        for (const [index, handle] of textProperties) {
+          owned.push(handle);
+          const element = handle.asElement();
+          if (element && observed.texts[Number(index)]) textRefs.set(`t${frameIndex}_${index}`, {frame,handle:element as ElementHandle<Element>,kind:observed.textKinds[Number(index)]!});
+        }
       }
       data.texts.push(...observed.texts.map((text, i) => ({ ...text, id: `t${frameIndex}_${i}`, frame: frameIndex })));
       data.records!.push(...observed.records.map(r => ({ id: `record${frameIndex}_${r.index}`, frame: frameIndex, context: r.context, readOnly: r.readOnly, textIds: r.texts.map(i => `t${frameIndex}_${i}`), ...(r.parent !== undefined ? { parentId: `record${frameIndex}_${r.parent}` } : {}) })));
@@ -201,13 +236,21 @@ async function captureOnce(page: Page, options: CaptureOptions): Promise<Capture
         throw error;
       });
     }
+    if (!mainFrameMetaCaptured) {
+      const [title, scroll] = await Promise.all([
+        page.title(),
+        page.evaluate(() => ({ y: window.scrollY, maxY: Math.max(0, document.documentElement.scrollHeight - window.innerHeight), height: window.innerHeight })),
+      ]);
+      data.title = title;
+      data.scroll = scroll;
+    }
     data.truncated = data.truncatedElements || data.truncatedTexts;
     options.signal?.throwIfAborted();
     if (page.url() !== rawURL) throw new BrowserError('STALE_SNAPSHOT', 'Page navigated while it was being observed. Observe again.', { retryable: true });
     if (options.requireScope && options.scope && !scopeFound) throw new BrowserError('SCOPE_NOT_FOUND', 'The observation scope matched no element. Check the selector, or wait for that region to appear.');
     const retained = selection;
     return { page, frames, data, refs, textRefs, rawURL, changeKeys, dispose,
-      reread: () => capture(page, { ...options, ...(retained ? { selection: retained } : {}), requireScope: false }) };
+      reread: (rereadOptions?: { includeHandles?: boolean }) => capture(page, { ...options, ...(retained ? { selection: retained } : {}), ...(rereadOptions?.includeHandles === false ? { includeHandles: false, semanticRefs: false } : {}), requireScope: false }) };
   } catch (error) { await dispose(); throw error; }
 }
 /** An explicit caller scope that matches nothing in any frame is an error, never an empty observation. */
@@ -284,7 +327,7 @@ export async function readbackIsCurrent(page: Page, captured: Captured, recordId
   if (!before.record || page !== captured.page || page.isClosed() || page.url() !== captured.rawURL) return false;
   let fresh: Captured | undefined;
   try {
-    fresh = await captured.reread();
+    fresh = await captured.reread({ includeHandles: false });
     if (fresh.data.truncatedTexts || page.url() !== captured.rawURL) return false;
     const current = fresh.data;
     if (!isDeepStrictEqual(before.page, readbackFacts(current, '').page)) return false;
