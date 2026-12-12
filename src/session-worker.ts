@@ -8,6 +8,7 @@ installNodeRuntime();
 import { publicURL } from './observation.js';
 import { executeCommand, parseCommand } from './commands.js';
 import { BrowserError, publicError } from './errors.js';
+import { redactSecrets } from './redact.js';
 import type { BrowserLaunchOptions } from './types.js';
 import { requireCapability, type Capability } from './capabilities.js';
 
@@ -31,7 +32,7 @@ process.once('message', async (input: Start) => {
     core = await JevBrowser.launch(input.options);
     if (input.url) await core.goto(input.url);
     server = createServer(async (req, res) => {
-      const respond = (status: number, value: object) => { res.writeHead(status, { 'content-type': 'application/json', 'cache-control': 'no-store' }); res.end(JSON.stringify(value)); };
+      const respond = (status: number, value: object) => { res.writeHead(status, { 'content-type': 'application/json', 'cache-control': 'no-store' }); res.end(JSON.stringify(redactSecrets(value))); };
       if (req.headers.origin) { respond(403, { ok: false, error: { code: 'ORIGIN_DENIED', message: 'Browser-origin requests are not accepted.' } }); return; }
       const supplied = Buffer.from(req.headers.authorization ?? ''), expected = Buffer.from(`Bearer ${token}`);
       if (supplied.length !== expected.length || !timingSafeEqual(supplied, expected)) { respond(401, { ok: false, error: { code: 'UNAUTHORIZED', message: 'A private session token is required.' } }); return; }
@@ -72,7 +73,7 @@ process.once('message', async (input: Start) => {
     touch();
     process.send?.({ ready: true, ...(core.screenOnly ? { screenOnly: true } : { url: publicURL(core.page.url()) }) });
   } catch (error) {
-    process.send?.({ error: publicError(error) });
+    process.send?.({ error: redactSecrets(publicError(error)) });
     await close(); process.exitCode = 1;
     process.disconnect?.();
   }

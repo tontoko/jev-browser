@@ -1,6 +1,6 @@
 import type { JevBrowser } from '../browser.js';
 import { BrowserError } from '../errors.js';
-import { redactString } from '../redact.js';
+import { redactSecrets, redactString } from '../redact.js';
 import {
   diffStates,
   formatTraceFailure,
@@ -439,10 +439,10 @@ export async function replayTrace(
         const stepUrl = safePageUrl(stepBrowser);
         completedSteps.push({
           index: i,
-          action: step.action,
+          action: redactString(step.action),
           kind: step.kind,
-          ...(actor !== undefined ? { actor } : {}),
-          ...(step.param !== undefined ? { param: step.param } : {}),
+          ...(actor !== undefined ? { actor: redactString(actor) } : {}),
+          ...(step.param !== undefined ? { param: redactSecrets(step.param) } : {}),
           ...(stepUrl ? { url: stepUrl } : {}),
           durationMs: Date.now() - stepStart,
         });
@@ -451,7 +451,7 @@ export async function replayTrace(
   } finally {
     const cleanupResult = await faultScope.dispose();
     cleanupCount = cleanupResult.total;
-    cleanupErrors = cleanupResult.errors.map(err => err.message);
+    cleanupErrors = cleanupResult.errors.map(err => redactString(err.message));
   }
 
   if (cleanupErrors.length > 0 && !primaryFailure) {

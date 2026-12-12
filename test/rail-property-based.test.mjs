@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import test, { describe } from 'node:test';
+import { exportPlaywrightCode } from '../dist/codegen.js';
 import { formatCompactSnapshot } from '../dist/compact.js';
+import { BrowserError, publicError } from '../dist/errors.js';
 import { redactSecrets, redactString } from '../dist/redact.js';
 import { policyDenies } from '../dist/redirect-guard.js';
 import { evaluateSafetyPolicy, globToRegExp, matchesAllowedDomain } from '../dist/safety-policy.js';
@@ -60,12 +62,16 @@ describe('Deterministic property-based rails (PBT)', () => {
 
   test('PBT: redactString removes all secret classes and is strictly idempotent over 200 randomized payloads', () => {
     const rng = createRng(0x52454441);
-    const queryKeys = ['api_key', 'apikey', 'access_token', 'auth_token', 'token', 'secret', 'password', 'passwd', 'client_secret', 'session_id', 'sig', 'signature', 'x-api-key'];
+    const queryKeys = ['api_key', 'apikey', 'access_token', 'id_token', 'refresh_token', 'auth_token', 'token', 'secret', 'password', 'passwd', 'client_secret', 'session_id', 'sig', 'signature', 'x-api-key'];
     const stripePrefixes = ['sk_live_', 'sk_test_', 'rk_live_', 'rk_test_', 'whsec_'];
     const generators = [
       () => {
         const val = randomAlphaNum(rng, 16, 40);
         return { payload: `${pick(rng, ['Bearer', 'bearer', 'BEARER'])} ${val}`, secret: val };
+      },
+      () => {
+        const val = randomAlphaNum(rng, 12, 32);
+        return { payload: `${pick(rng, ['Authorization', 'authorization', 'Proxy-Authorization'])}: ${pick(rng, ['Token', 'token'])} ${val}`, secret: val };
       },
       () => {
         const val = randomAlphaNum(rng, 12, 32);
@@ -80,6 +86,11 @@ describe('Deterministic property-based rails (PBT)', () => {
         const key = pick(rng, queryKeys);
         const val = randomAlphaNum(rng, 10, 24);
         return { payload: `https://app.example.test/v1?${key}=${val}&ok=1`, secret: val };
+      },
+      () => {
+        const key = pick(rng, ['access_token', 'id_token', 'refresh_token', 'token']);
+        const val = randomAlphaNum(rng, 10, 24);
+        return { payload: `https://app.example.test/cb#${key}=${val}&state=ok`, secret: val };
       },
       () => {
         const val = `sk-live-${randomAlphaNum(rng, 20, 36)}`;
@@ -128,8 +139,9 @@ describe('Deterministic property-based rails (PBT)', () => {
     const sensitiveKeys = [
       'authorization', 'Authorization', 'proxy-authorization', 'cookie', 'set-cookie',
       'x-api-key', 'api_key', 'apiKey', 'password', 'passwd', 'secret',
-      'client_secret', 'clientSecret', 'access_token', 'accessToken',
-      'refresh_token', 'refreshToken', 'private_key', 'privateKey',
+      'client_secret', 'clientSecret', 'token', 'session_token', 'sessionToken',
+      'id_token', 'idToken', 'auth_token', 'authToken', 'x_csrf_token', 'xCsrfToken', 'x-csrf-token',
+      'access_token', 'accessToken', 'refresh_token', 'refreshToken', 'private_key', 'privateKey',
     ];
     for (let i = 0; i < 200; i += 1) {
       const secret = `sk_live_${randomAlphaNum(rng, 20, 28)}`;
@@ -154,6 +166,47 @@ describe('Deterministic property-based rails (PBT)', () => {
       assert.deepEqual(redacted.meta, original.meta, `iteration ${i}: benign metadata altered`);
       assert.equal(redacted.items[0].safe, benign);
       assert.deepEqual(redactedTwice, redacted, `iteration ${i}: redactSecrets violated idempotency`);
+    }
+  });
+
+  test('PBT: publicError and exportPlaywrightCode emit zero raw secrets and remain idempotent over 100 randomized payloads', () => {
+    const rng = createRng(0x4f555450);
+    const tokenKeys = ['token', 'session_token', 'idToken', 'auth_token', 'xCsrfToken'];
+    for (let i = 0; i < 100; i += 1) {
+      const bearerVal = randomAlphaNum(rng, 16, 28);
+      const apiKey = `sk-live-${randomAlphaNum(rng, 20, 28)}`;
+      const ghPat = `ghp_${randomAlphaNum(rng, 24, 32)}`;
+      const fragVal = randomAlphaNum(rng, 14, 24);
+      const tokHdrVal = randomAlphaNum(rng, 12, 24);
+      const keyName = pick(rng, tokenKeys);
+      const keySecret = `rawtok_${randomAlphaNum(rng, 12, 20)}`;
+
+      const err = new BrowserError('ACTION_FAILED', `Failed with Bearer ${bearerVal} and Authorization: Token ${tokHdrVal}`);
+      err.details = { [keyName]: keySecret, note: `key=${apiKey} pat=${ghPat}` };
+      const pub = publicError(err);
+      const pubJson = JSON.stringify(pub);
+      assert.equal(pub.code, 'ACTION_FAILED');
+      for (const leaked of [bearerVal, apiKey, ghPat, tokHdrVal, keySecret]) {
+        assert.equal(pubJson.includes(leaked), false, `iteration ${i}: publicError leaked ${leaked}`);
+      }
+      assert.deepEqual(redactSecrets(pub), pub, `iteration ${i}: publicError must be idempotent`);
+
+      const code = exportPlaywrightCode({
+        version: 1,
+        key: 'abcdef0123456789',
+        instruction: `Login ${apiKey} and ${ghPat}`,
+        startRoute: `https://app.example.test/cb#access_token=${fragVal}&state=ok`,
+        recordedAt: '2026-12-01T00:00:00Z',
+        steps: [
+          { route: '/', kind: 'click', locator: { frame: 0, role: 'button', name: `Continue Bearer ${bearerVal}`, tag: 'button' } },
+          { route: '/', kind: 'select', option: { label: `Authorization: Token ${tokHdrVal}`, value: '1' }, locator: { frame: 0, role: '', name: '', tag: 'select', fieldName: `field-${ghPat}` } },
+        ],
+      });
+      for (const leaked of [bearerVal, apiKey, ghPat, fragVal, tokHdrVal]) {
+        assert.equal(code.includes(leaked), false, `iteration ${i}: exportPlaywrightCode leaked ${leaked}`);
+      }
+      assert.equal(code.includes('state=ok'), true, `iteration ${i}: non-secret fragment param must be preserved`);
+      assert.equal(redactString(code), code, `iteration ${i}: exportPlaywrightCode output must be idempotent`);
     }
   });
 

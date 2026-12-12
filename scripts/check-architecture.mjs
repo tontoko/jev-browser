@@ -9,6 +9,7 @@ import assert from 'node:assert/strict';
 import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import {
+  REDACTION_REQUIRED_CALLERS,
   checkCommandContracts,
   checkDomBundlePurity,
   checkLayerBoundaries,
@@ -228,15 +229,18 @@ await check('trace-isolation', () => {
 });
 
 await check('redaction-wiring', () => {
+  assert.equal(REDACTION_REQUIRED_CALLERS.length, 11, 'REDACTION_REQUIRED_CALLERS must cover all 11 output/persistence modules');
   assert.deepEqual(checkRedactionWiring(graph), []);
 
-  const missingImport = buildImportGraph(['src/cli.ts', 'src/redact.ts'], file =>
-    file === 'src/cli.ts' ? 'export const run = () => 1;' : 'export const redactString = (s: string) => s;',
-  );
-  assert.ok(
-    checkRedactionWiring(missingImport, ['src/cli.ts']).length > 0,
-    'mutation check: redaction-wiring must fail when a required caller omits src/redact.ts',
-  );
+  for (const caller of REDACTION_REQUIRED_CALLERS) {
+    const missingImport = buildImportGraph([caller, 'src/redact.ts'], file =>
+      file === caller ? 'export const run = () => 1;' : 'export const redactString = (s: string) => s;',
+    );
+    assert.ok(
+      checkRedactionWiring(missingImport, [caller]).length > 0,
+      `mutation check: redaction-wiring must fail when ${caller} omits src/redact.ts`,
+    );
+  }
 
   const impureLeaf = buildImportGraph(['src/cli.ts', 'src/redact.ts'], file =>
     file === 'src/cli.ts'
