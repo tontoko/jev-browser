@@ -128,6 +128,7 @@ export class SystemOneScreenJudge implements ScreenJudge {
       response = await this.#fetch(this.#url, { method: 'POST', signal, headers: { 'content-type': 'application/json', ...(this.#apiKey ? { authorization: `Bearer ${this.#apiKey}` } : {}) }, body: JSON.stringify(body) });
     } catch (cause) {
       options.signal?.throwIfAborted();
+      if (cause instanceof BrowserError) throw cause;
       throw new BrowserError('PROVIDER_ERROR', 'The screen judge request failed.', { cause });
     }
     const text = await response.text();
