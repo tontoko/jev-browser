@@ -5,6 +5,7 @@ import { BrowserError, publicError } from './errors.js';
 import { requireCapability, type Capability } from './capabilities.js';
 import { formatCompactDiff, formatCompactFindResults, formatCompactSnapshot } from './compact.js';
 import { nativeSchemas, nativeReadOnly, type NativeCommand, type NativeName } from './native-schemas.js';
+import { redactString } from './redact.js';
 import { captureSchema, invalidScreenRequest, screenSchema } from './screen.js';
 
 // Node timers overflow above 2147483647 ms; the CLI applies the same bound to its integer options.
@@ -210,13 +211,37 @@ export const commandDescriptions: Record<CommandName, string> = {
 export function commandReadOnly(name: CommandName): boolean {
   return ['screen_decide', 'snapshot', 'snapshot_diff', 'find_elements', 'diagnose', 'read', 'gpu_info', 'canvas_inspect', 'design_audit', 'perf_audit', 'observe', 'extract', 'semantic_locate', 'semantic_locate_batch', 'semantic_compare', 'semantic_assert', 'semantic_compare_batch', 'semantic_assert_batch', 'screenshot'].includes(name) || nativeReadOnly.has(name as NativeName);
 }
+const MAX_VALIDATION_ISSUES = 8;
+const MAX_ISSUE_PATH_CHARS = 120;
+const MAX_ISSUE_MESSAGE_CHARS = 200;
+const MAX_ERROR_MESSAGE_CHARS = 600;
+
+function clip(value: string, maxChars: number): string {
+  return value.length > maxChars ? `${value.slice(0, maxChars - 1)}…` : value;
+}
+
+function invalidCommandArguments(
+  name: CommandName,
+  issues: readonly { path: readonly PropertyKey[]; message: string }[],
+): BrowserError {
+  const bounded = issues.slice(0, MAX_VALIDATION_ISSUES).map(issue => ({
+    path: clip(redactString(issue.path.map(String).join('.') || 'request'), MAX_ISSUE_PATH_CHARS),
+    message: clip(redactString(issue.message.replace(/\s+/g, ' ').trim()), MAX_ISSUE_MESSAGE_CHARS),
+  }));
+  const summary = bounded.map(item => `${item.path}: ${item.message.replace(/\.$/, '')}`).join('; ');
+  const extra = issues.length > bounded.length ? `; +${issues.length - bounded.length} more` : '';
+  const error = new BrowserError('INVALID_ARGUMENT', clip(`Invalid arguments for ${name}: ${summary}${extra}.`, MAX_ERROR_MESSAGE_CHARS));
+  error.details = { command: name, issues: bounded };
+  return error;
+}
+
 export function parseCommand(input: unknown): Command {
   if (typeof input !== 'object' || input === null || !('command' in input) || typeof input.command !== 'string' || !Object.hasOwn(commandSchemas, input.command))
     throw new BrowserError('INVALID_ARGUMENT', 'Unknown or missing browser command.');
   const { command, ...args } = input;
   const name = command as CommandName;
   const parsed = commandSchemas[name].safeParse(args);
-  if (!parsed.success) throw name === 'screen' ? invalidScreenRequest(args, parsed.error.issues) : new BrowserError('INVALID_ARGUMENT', `Invalid arguments for ${name}. See --help or the tool input schema.`);
+  if (!parsed.success) throw name === 'screen' ? invalidScreenRequest(args, parsed.error.issues) : invalidCommandArguments(name, parsed.error.issues);
   return { command: name, ...parsed.data } as Command;
 }
 export async function executeCommand(browser: JevBrowser, request: Command, signal?: AbortSignal, capabilities?: readonly Capability[]): Promise<object> {

@@ -29,6 +29,8 @@ const MINIMAL_CORE_TOOLS: readonly CommandName[] = ['close'];
 const toolsCatalogSchema = z.object({
   query: z.string().min(1).optional().describe('Optional case-insensitive filter matched against command name or description.'),
   category: z.enum(['all', 'read', 'write']).optional().describe('Filter by all, read (read-only), or write (mutating) commands (default all).'),
+  command: z.string().trim().min(1).optional().describe('Optional exact command name (with or without browser_ prefix) to inspect; implies includeSchema: true.'),
+  includeSchema: z.boolean().optional().describe('Include each command\'s JSON Schema inputSchema (default false for list calls; automatically true when command is specified).'),
 }).strict();
 
 const gatewayCallSchema = z.object({
@@ -173,23 +175,31 @@ export function createMcpServer(
 
   if (toolProfile !== 'full') {
     server.registerTool('browser_tools', {
-      description: 'List or search all enabled browser commands available through browser_query (read-only) and browser_execute (all commands). Use this to discover commands omitted from compact/minimal startup profiles.',
+      description: 'List, search, or inspect schemas for enabled browser commands available through browser_query (read-only) and browser_execute (all commands). Pass command (or includeSchema: true) to retrieve input JSON Schemas on demand.',
       inputSchema: toolsCatalogSchema,
       annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
     }, async (args) => {
       try {
         const parsed = toolsCatalogSchema.parse(args);
+        const requestedCommand = parsed.command
+          ? (parsed.command.startsWith('browser_') ? parsed.command.slice('browser_'.length) : parsed.command)
+          : undefined;
+        const includeSchema = parsed.includeSchema ?? Boolean(requestedCommand);
         const q = parsed.query?.trim().toLowerCase();
         const category = parsed.category ?? 'all';
-        const tools = enabledNames
-          .map(name => ({
-            command: name,
-            readOnly: commandReadOnly(name),
-            directTool: directNames.includes(name) ? `browser_${name}` : undefined,
-            description: commandDescriptions[name],
-          }))
-          .filter(item => category === 'all' || (category === 'read' ? item.readOnly : !item.readOnly))
-          .filter(item => !q || item.command.toLowerCase().includes(q) || item.description.toLowerCase().includes(q));
+        const matched = enabledNames
+          .filter(name => !requestedCommand || name === requestedCommand)
+          .filter(name => category === 'all' || (category === 'read' ? commandReadOnly(name) : !commandReadOnly(name)))
+          .filter(name => !q || name.toLowerCase().includes(q) || commandDescriptions[name].toLowerCase().includes(q));
+        const tools = matched.map(name => ({
+          command: name,
+          readOnly: commandReadOnly(name),
+          directTool: directNames.includes(name) ? `browser_${name}` : undefined,
+          description: commandDescriptions[name],
+          ...(includeSchema
+            ? { inputSchema: z.toJSONSchema(name === 'screen' ? screenToolSchema : commandSchemas[name], { io: 'input' }) }
+            : {}),
+        }));
         const payload = { profile: toolProfile, total: tools.length, tools };
         return { content: [{ type: 'text' as const, text: JSON.stringify(payload) }], structuredContent: payload };
       } catch (error) {
