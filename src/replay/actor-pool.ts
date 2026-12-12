@@ -1,8 +1,17 @@
-import type { BrowserContext, BrowserContextOptions, Page } from 'playwright-core';
+import type { BrowserContext, Page } from 'playwright-core';
 import { JevBrowser } from '../browser.js';
 import { hasNetworkOrGpuPolicy, installContextNetworkPolicies } from '../browser/launch-and-policy.js';
 import { BrowserError } from '../errors.js';
 import type { BlockedPolicyEvent } from '../safety-policy.js';
+import {
+  allocatePoolActor,
+  collectSharedFixedActorContexts,
+  extractActorFromParam,
+  isJevBrowser,
+  validateActorId,
+  validateSharedContextActorOptions,
+  type ActorSessionRecord,
+} from './actor-pool-helpers.js';
 import {
   DEFAULT_ACTOR_ID,
   type ActorBrowserOptions,
@@ -34,31 +43,6 @@ export {
   type SharedContextActorPoolOptions,
   type SinglePageActorPoolOptions,
 };
-
-interface ActorSessionRecord extends ActorSession {
-  readonly owned: {
-    readonly browser: boolean;
-    readonly page: boolean;
-    readonly context: boolean;
-  };
-}
-
-function validateActorId(actorId: string): string {
-  if (typeof actorId !== 'string' || actorId.trim().length === 0) {
-    throw new BrowserError('INVALID_ARGUMENT', 'Actor ID must be a non-empty string.');
-  }
-  return actorId;
-}
-
-function isJevBrowser(target: Page | JevBrowser): target is JevBrowser {
-  return target instanceof JevBrowser;
-}
-
-function extractActorFromParam(param: unknown): string | undefined {
-  if (!param || typeof param !== 'object' || Array.isArray(param)) return undefined;
-  const candidate = (param as Record<string, unknown>).actor;
-  return typeof candidate === 'string' && candidate.trim().length > 0 ? candidate : undefined;
-}
 
 /**
  * Per-actor JevBrowser session pool for deterministic single-page and multi-actor replay.
@@ -97,16 +81,7 @@ export class ActorSessionPool {
     }
 
     if (options.mode === 'shared-context') {
-      if (options.actorOptions) {
-        for (const [id, override] of Object.entries(options.actorOptions)) {
-          if (hasNetworkOrGpuPolicy(override)) {
-            throw new BrowserError(
-              'CONFIG',
-              `Actor "${id}" cannot specify per-actor network or GPU policies in shared-context mode; configure shared policies via browserOptions or use isolated-context mode.`,
-            );
-          }
-        }
-      }
+      validateSharedContextActorOptions(options.actorOptions);
       if (hasNetworkOrGpuPolicy(options.browserOptions)) {
         this.installSharedContextPolicy(options.context, options.browserOptions!);
       }
@@ -313,28 +288,7 @@ export class ActorSessionPool {
     browserOptions: ActorBrowserOptions | undefined,
     actorOptions: Readonly<Record<string, ActorBrowserOptions>> | undefined,
   ): void {
-    const wrappedPagesByContext = new Map<BrowserContext, string[]>();
-    for (const [id, target] of entries) {
-      if (isJevBrowser(target)) continue;
-      const context = target.context();
-      const list = wrappedPagesByContext.get(context);
-      if (list) list.push(id);
-      else wrappedPagesByContext.set(context, [id]);
-    }
-    const sharedContexts: BrowserContext[] = [];
-    for (const [context, actorIds] of wrappedPagesByContext) {
-      if (actorIds.length < 2) continue;
-      for (const id of actorIds) {
-        const perActor = actorOptions && Object.hasOwn(actorOptions, id) ? actorOptions[id] : undefined;
-        if (hasNetworkOrGpuPolicy(perActor)) {
-          throw new BrowserError(
-            'CONFIG',
-            `Actor "${id}" shares a BrowserContext with other fixed actors and cannot specify per-actor network or GPU policies; configure shared policies via browserOptions.`,
-          );
-        }
-      }
-      sharedContexts.push(context);
-    }
+    const sharedContexts = collectSharedFixedActorContexts(entries, actorOptions);
     if (hasNetworkOrGpuPolicy(browserOptions)) {
       for (const context of sharedContexts) {
         this.installSharedContextPolicy(context, browserOptions!);
@@ -416,77 +370,17 @@ export class ActorSessionPool {
   }
 
   private async allocateActor(actorId: string): Promise<ActorSessionRecord> {
-    if (this.options.mode === 'shared-context') {
-      const page = await this.options.context.newPage();
-      let browser: JevBrowser | undefined;
-      try {
-        if (this.closed) {
-          throw new BrowserError('CLOSED', 'This actor session pool is closed.');
-        }
-        browser = new JevBrowser({ ...this.mergeBrowserOptions(actorId), page });
-        const record: ActorSessionRecord = {
-          actorId,
-          browser,
-          page,
-          context: this.options.context,
-          owned: { browser: true, page: true, context: false },
-        };
-        if (this.options.onActorCreated) {
-          await this.options.onActorCreated(record);
-        }
-        if (this.closed) {
-          throw new BrowserError('CLOSED', 'This actor session pool is closed.');
-        }
-        this.sessions.set(actorId, record);
-        this.pageToActor.set(page, actorId);
-        return record;
-      } catch (error) {
-        await browser?.close().catch(() => undefined);
-        await page.close().catch(() => undefined);
-        throw error;
-      }
+    if (this.options.mode !== 'shared-context' && this.options.mode !== 'isolated-context') {
+      throw new BrowserError('CONFIG', `Dynamic actor allocation is not supported in "${this.mode}" mode.`);
     }
-
-    if (this.options.mode === 'isolated-context') {
-      const perActorCtx =
-        this.options.actorContextOptions && Object.hasOwn(this.options.actorContextOptions, actorId)
-          ? this.options.actorContextOptions[actorId]
-          : undefined;
-      const contextOptions: BrowserContextOptions = {
-        ...this.options.contextOptions,
-        ...perActorCtx,
-      };
-      const context = await this.options.browser.newContext(contextOptions);
-      let browser: JevBrowser | undefined;
-      try {
-        if (this.closed) {
-          throw new BrowserError('CLOSED', 'This actor session pool is closed.');
-        }
-        const page = await context.newPage();
-        browser = new JevBrowser({ ...this.mergeBrowserOptions(actorId), page });
-        const record: ActorSessionRecord = {
-          actorId,
-          browser,
-          page,
-          context,
-          owned: { browser: true, page: true, context: true },
-        };
-        if (this.options.onActorCreated) {
-          await this.options.onActorCreated(record);
-        }
-        if (this.closed) {
-          throw new BrowserError('CLOSED', 'This actor session pool is closed.');
-        }
-        this.sessions.set(actorId, record);
-        this.pageToActor.set(page, actorId);
-        return record;
-      } catch (error) {
-        await browser?.close().catch(() => undefined);
-        await context.close().catch(() => undefined);
-        throw error;
-      }
-    }
-
-    throw new BrowserError('CONFIG', `Dynamic actor allocation is not supported in "${this.mode}" mode.`);
+    const record = await allocatePoolActor({
+      actorId,
+      options: this.options,
+      browserOptions: this.mergeBrowserOptions(actorId),
+      isClosed: () => this.closed,
+    });
+    this.sessions.set(actorId, record);
+    this.pageToActor.set(record.page, actorId);
+    return record;
   }
 }

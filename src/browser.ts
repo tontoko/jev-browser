@@ -6,7 +6,7 @@ import { BrowserError } from './errors.js';
 import { inspectCanvas, inspectGpuInfo, type CanvasInspectOptions, type CanvasInspectResult, type GpuInfoResult } from './gpu-lab.js';
 import { imageUnderstanding, type ImageUnderstanding, type ScreenDecideRequest, type VisualDecisionResult } from './image-understanding.js';
 import { NativeBrowser } from './native.js';
-import { nativeReadOnly, parseNative, type NativeCommand } from './native-schemas.js';
+import { parseNative, type NativeCommand } from './native-schemas.js';
 import type { Captured, Scope } from './observation.js';
 import { createDecisionEngine } from './openai-decision.js';
 import type { PerfAuditOptions, PerfAuditResult } from './perf-audit.js';
@@ -18,46 +18,18 @@ import { diffSnapshots, type SnapshotDiff } from './snapshot-diff.js';
 import type { TrajectoryStore } from './trajectory.js';
 import type { ActionPlan, ActOptions, ActResult, BrowserLaunchOptions, BrowserOptions, DiagnoseResult, ExtractOptions, ExtractResult, FindElementsQuery, FindElementsResult, OperationOptions, ReadPageResult, ResumeOptions, RunOptions, RunResult, SemanticCompareOptions, SemanticComparisonRequest, SemanticComparisonResult, SemanticLocateOptions, SemanticTarget, Snapshot, WebMcpToolInfo } from './types.js';
 import { chooseActionOp, executeActOp } from './browser/action-execution.js';
-import { releaseContinuationPages, storeContinuation } from './browser/continuations.js';
+import { storeContinuation } from './browser/continuations.js';
 import { resumeGoalOp, runGoalOp } from './browser/goal-runner.js';
-import { acquirePageLease, assertPageLeaseOwner, captureSnapshotOp, createActionHost, createGoalHost, createScreenHost, createSemanticHost, extractStructuredOp, hasPageLease, isExternalPage, markExternalPage, releasePageLeases, resolveNativeTarget, withScopedRef, type BrowserHostAdapterSource } from './browser/hosts.js';
+import { acquirePageLease, assertPageLeaseOwner, captureSnapshotOp, createActionHost, createGoalHost, createScreenHost, createSemanticHost, extractStructuredOp, isExternalPage, markExternalPage, resolveNativeTarget, withScopedRef, type BrowserHostAdapterSource } from './browser/hosts.js';
 import { getManagedContextPolicy, hasNetworkOrGpuPolicy, installNetworkPolicies, validateNavigationURL } from './browser/launch-and-policy.js';
+import { disposeBrowserResources, isMutatingNativeCommand, recordBlockedPolicyEvent, resolveBrowserLimits, runExclusiveOperation, sanitizeBrowserOptions, validateBrowserOptions } from './browser/options.js';
 import { getNodeRuntime, requireNodeRuntime, type LaunchCoreMeta } from './browser/runtime-adapters.js';
 import { buildDiagnoseResult, captureAnnotatedScreenshot, executeWebMcp, extractPageContent, filterSnapshotElements, runPerfAuditOp, type TakeScreenshotRequest } from './browser/page-inspection.js';
 import { ensureScreenController, runScreenOp, screenDecideOp, screenJudgeOp } from './browser/screen-ops.js';
 import { compareSemanticBatchOp, locateSemanticBatchOp } from './browser/semantic-ops.js';
-import { SETTLE_GRACE_MS, buildView, classifyFailure, positiveInteger, remainingTime, resolveTrajectoryConfig, settle, tabClosed, within, wrapDecisionCache, type ContinuationState, type Limits, type Operation, type Pending, type ResolvedTrajectoryConfig, type View } from './browser/shared.js';
+import { buildView, positiveInteger, remainingTime, resolveTrajectoryConfig, wrapDecisionCache, type ContinuationState, type Limits, type Operation, type Pending, type ResolvedTrajectoryConfig, type View } from './browser/shared.js';
 
 const pendingLaunchMeta = new WeakMap<BrowserOptions, LaunchCoreMeta>();
-
-function sanitizeBrowserOptions(options: BrowserOptions): BrowserOptions {
-  const sanitized: BrowserOptions = { page: options.page };
-  if (options.provider !== undefined) sanitized.provider = options.provider;
-  if (options.model !== undefined) sanitized.model = options.model;
-  if (options.timeoutMs !== undefined) sanitized.timeoutMs = options.timeoutMs;
-  if (options.fetch !== undefined) sanitized.fetch = options.fetch;
-  if (options.fileRoots !== undefined) sanitized.fileRoots = [...options.fileRoots];
-  if (options.outputDir !== undefined) sanitized.outputDir = options.outputDir;
-  if (options.allowEvaluate !== undefined) sanitized.allowEvaluate = options.allowEvaluate;
-  if (options.captureDialogs !== undefined) sanitized.captureDialogs = options.captureDialogs;
-  if (options.screenOnly !== undefined) sanitized.screenOnly = options.screenOnly;
-  if (options.screenFollowPopups !== undefined) sanitized.screenFollowPopups = options.screenFollowPopups;
-  if (options.allowCommand !== undefined) sanitized.allowCommand = options.allowCommand;
-  if (options.decisionCacheFile !== undefined) sanitized.decisionCacheFile = options.decisionCacheFile;
-  if (options.trajectoryFile !== undefined) sanitized.trajectoryFile = options.trajectoryFile;
-  if (options.blockResources !== undefined) sanitized.blockResources = [...options.blockResources];
-  if (options.allowedDomains !== undefined) sanitized.allowedDomains = [...options.allowedDomains];
-  if (options.gpu !== undefined) sanitized.gpu = options.gpu;
-  if (options.gpuInspect !== undefined) sanitized.gpuInspect = options.gpuInspect;
-  if (options.storageStateTtlMs !== undefined) sanitized.storageStateTtlMs = options.storageStateTtlMs;
-  if (options.safetyPolicy !== undefined) sanitized.safetyPolicy = options.safetyPolicy;
-  if (options.allowUnverifiedRedirects !== undefined) sanitized.allowUnverifiedRedirects = options.allowUnverifiedRedirects;
-  if (options.maxElements !== undefined) sanitized.maxElements = options.maxElements;
-  if (options.maxTexts !== undefined) sanitized.maxTexts = options.maxTexts;
-  if (options.maxCandidates !== undefined) sanitized.maxCandidates = options.maxCandidates;
-  if (options.allowAction !== undefined) sanitized.allowAction = options.allowAction;
-  return sanitized;
-}
 
 export class JevBrowser {
   private currentPage: Page;
@@ -112,15 +84,9 @@ export class JevBrowser {
     if (options.vision !== undefined) this.#vision = imageUnderstanding(options.vision);
     if (options.judge !== undefined) this.#judge = screenJudge(options.judge);
     if (options.engine) this.engineInstance = wrapDecisionCache(options.engine, this.options, this.ownedStores);
-    if (options.screenFollowPopups && !options.screenOnly) {
-      throw new BrowserError('CONFIG', 'screenFollowPopups requires screenOnly; without it, the tabs tool selects new tabs.');
-    }
+    validateBrowserOptions(options);
     this.timeoutMs = positiveInteger(options.timeoutMs ?? 30_000, 'timeoutMs');
-    this.limits = {
-      maxElements: positiveInteger(options.maxElements ?? 120, 'maxElements'),
-      maxTexts: positiveInteger(options.maxTexts ?? 160, 'maxTexts'),
-      maxCandidates: positiveInteger(options.maxCandidates ?? 250, 'maxCandidates'),
-    };
+    this.limits = resolveBrowserLimits(options);
     this.nativeBrowser = new NativeBrowser(
       {
         page: () => this.page,
@@ -157,8 +123,7 @@ export class JevBrowser {
   }
 
   private recordBlocked(event: BlockedPolicyEvent): void {
-    this.blockedPolicyEvents.push(event);
-    if (this.blockedPolicyEvents.length > 50) this.blockedPolicyEvents.shift();
+    recordBlockedPolicyEvent(this.blockedPolicyEvents, event);
   }
 
   private async ensureNetworkPolicies(): Promise<void> {
@@ -206,10 +171,7 @@ export class JevBrowser {
         throw new BrowserError('ACTION_DENIED', 'The caller policy denied this native operation.');
       }
       operation.signal.throwIfAborted();
-      const mutates =
-        !nativeReadOnly.has(parsed.command) &&
-        !(parsed.command === 'tabs' && parsed.action === 'list') &&
-        !(parsed.command === 'downloads' && parsed.action === 'list');
+      const mutates = isMutatingNativeCommand(parsed);
       if (mutates) operation.effect = true;
       try {
         return await this.nativeBrowser.execute(parsed, { signal: operation.signal, timeoutMs: remainingTime(operation) });
@@ -281,30 +243,15 @@ export class JevBrowser {
   }
 
   private async exclusive<T>(options: OperationOptions, fn: (operation: Operation) => Promise<T>, command?: string): Promise<T> {
-    if (this.closed) throw new BrowserError('CLOSED', 'This browser session is closed.');
-    if (this.active || hasPageLease(this.page)) {
-      throw new BrowserError('BUSY', 'This Page already has an active operation. Await it, or use a separate Page.', { retryable: true });
-    }
-    if (this.page.isClosed() && command !== 'tabs' && command !== 'screen') throw tabClosed();
-    if (!(command === 'screen' && this.screenOnly)) this.nativeBrowser.guard(command);
-    const timeoutMs = positiveInteger(options.timeoutMs ?? this.timeoutMs, 'timeoutMs');
-    const budget = AbortSignal.timeout(timeoutMs);
-    const signal = AbortSignal.any([this.lifetime.signal, budget, ...(options.signal ? [options.signal] : [])]);
-    const operation: Operation = { signal, budget, deadline: performance.now() + timeoutMs, timeoutMs };
-    if (signal.aborted) throw classifyFailure(signal.reason, operation, this.lifetime.signal.reason, this.page.isClosed());
-    acquirePageLease(this.page, this, this.leasedPages);
-    this.nativeBrowser.operate(true);
-    const task = Promise.resolve().then(async () => { await this.policyReady; return fn(operation); });
-    this.active = task;
-    try {
-      return await settle(task, signal);
-    } catch (error) {
-      throw classifyFailure(error, operation, this.lifetime.signal.reason, this.page.isClosed());
-    } finally {
-      this.nativeBrowser.operate(false);
-      if (this.active === task) this.active = undefined;
-      releasePageLeases(this, this.leasedPages);
-    }
+    return runExclusiveOperation(
+      {
+        closed: this.closed, getActive: () => this.active, setActive: task => { this.active = task; },
+        page: this.page, owner: this, leasedPages: this.leasedPages, screenOnly: this.screenOnly,
+        defaultTimeoutMs: this.timeoutMs, lifetimeSignal: this.lifetime.signal, policyReady: this.policyReady,
+        guard: cmd => this.nativeBrowser.guard(cmd), operate: active => this.nativeBrowser.operate(active),
+      },
+      options, fn, command,
+    );
   }
 
   private async invalidatePlan(): Promise<void> {
@@ -471,19 +418,16 @@ export class JevBrowser {
     return (this.closePromise ??= (async () => {
       this.closed = true;
       this.lifetime.abort();
-      await within(
-        (async () => {
-          await this.nativeBrowser.dispose();
-          await this.active?.catch(() => undefined);
-          await this.invalidate();
-        })(),
-        SETTLE_GRACE_MS,
-      );
-      this.continuations.clear();
-      releaseContinuationPages(this.continuations, this.continuationPages, true);
-      await this.policyRouteCleanup?.();
-      this.screenController?.close();
-      await this.ownedCleanup?.();
+      await disposeBrowserResources({
+        disposeNative: () => this.nativeBrowser.dispose(),
+        active: this.active,
+        invalidate: () => this.invalidate(),
+        continuations: this.continuations,
+        continuationPages: this.continuationPages,
+        policyRouteCleanup: this.policyRouteCleanup,
+        closeScreenController: () => this.screenController?.close(),
+        ownedCleanup: this.ownedCleanup,
+      });
     })());
   }
 

@@ -2,19 +2,31 @@ import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { trackedFiles } from './source-scanner.mjs';
 
-export const PROD_MAX_LINES = 500;
+export const PROD_MAX_LINES = 475;
 export const TEST_MAX_LINES = 550;
 
 const CODE_FILE_RE = /^(?:src|test|scripts|examples)\/.*\.[cm]?[jt]s$/;
 const TEST_FILE_RE = /^test\//;
+
+function isPlainObject(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
 
 export function lineLimitForPath(rel, limits = { prod: PROD_MAX_LINES, test: TEST_MAX_LINES }) {
   return TEST_FILE_RE.test(rel) ? limits.test : limits.prod;
 }
 
 export function validateLongFileBaseline(parsed) {
-  const prod = parsed?.limits?.prod ?? PROD_MAX_LINES;
-  const test = parsed?.limits?.test ?? TEST_MAX_LINES;
+  if (!isPlainObject(parsed)) {
+    throw new Error('Invalid long-file baseline: baseline root must be a plain object.');
+  }
+  if (parsed.limits !== undefined && !isPlainObject(parsed.limits)) {
+    throw new Error('Invalid long-file baseline: limits must be a plain object.');
+  }
+  const prod = parsed.limits?.prod ?? PROD_MAX_LINES;
+  const test = parsed.limits?.test ?? TEST_MAX_LINES;
   if (typeof prod !== 'number' || !Number.isSafeInteger(prod) || prod < 1 || prod > PROD_MAX_LINES) {
     throw new Error(
       `Invalid long-file baseline: limits.prod (${String(prod)}) must be an integer between 1 and ${PROD_MAX_LINES}.`,
@@ -25,16 +37,28 @@ export function validateLongFileBaseline(parsed) {
       `Invalid long-file baseline: limits.test (${String(test)}) must be an integer between 1 and ${TEST_MAX_LINES}.`,
     );
   }
-  const longFile = parsed?.longFile && typeof parsed.longFile === 'object' ? parsed.longFile : {};
+  if (!isPlainObject(parsed.longFile)) {
+    throw new Error('Invalid long-file baseline: longFile must be a plain object.');
+  }
+  for (const [file, cap] of Object.entries(parsed.longFile)) {
+    if (file.trim().length === 0) {
+      throw new Error('Invalid long-file baseline: longFile keys must be non-empty file paths.');
+    }
+    if (typeof cap !== 'number' || !Number.isFinite(cap) || !Number.isSafeInteger(cap) || cap < 1) {
+      throw new Error(
+        `Invalid long-file baseline: longFile["${file}"] (${String(cap)}) must be a finite positive safe integer.`,
+      );
+    }
+  }
   return {
     limits: { prod, test },
-    longFile,
+    longFile: parsed.longFile,
   };
 }
 
 export function loadLongFileBaseline(baselinePath) {
   if (!existsSync(baselinePath)) {
-    return { limits: { prod: PROD_MAX_LINES, test: TEST_MAX_LINES }, longFile: {} };
+    throw new Error(`Missing long-file baseline: ${baselinePath}`);
   }
   const parsed = JSON.parse(readFileSync(baselinePath, 'utf8'));
   return validateLongFileBaseline(parsed);
