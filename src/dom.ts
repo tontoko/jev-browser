@@ -115,6 +115,18 @@ function ensureMutationTracker(): void {
   } catch { /* ignore restricted documents */ }
 }
 
+function pushProgressPart(parts: unknown[], el: Element, text: string | undefined): void {
+  if (text !== undefined) parts.push(['evidence', shortened(text)]);
+  if (el.matches('input,textarea,select,button,a,[role="button"],[role="combobox"],[role="option"],[role="checkbox"],[role="switch"],[contenteditable="true"]'))
+    parts.push([el.tagName,el.getAttribute('name'),el.getAttribute('aria-label'),el.matches(':disabled'),checkedState(el),el instanceof HTMLAnchorElement?el.href:null,el instanceof HTMLSelectElement ? Array.from(el.options,o=>[o.value,o.label,o.disabled,o.selected]) : (el as HTMLElement).innerText]);
+  else if (el.matches('h1,h2,h3,[role="status"],[role="alert"],[aria-busy],article,tbody tr,[role="row"]'))
+    parts.push([el.tagName,el.getAttribute('role'),el.getAttribute('aria-busy'),(el as HTMLElement).innerText?.slice(0,1000)]);
+  else if (el.tagName === 'IFRAME') {
+    const srcdoc = el.getAttribute('srcdoc');
+    parts.push(['IFRAME', el.getAttribute('name'), el.getAttribute('src'), srcdoc !== null, srcdoc?.length ?? 0, el.getAttribute('title')]);
+  }
+}
+
 export function progressChanged(previous?: string, scopedRoots?: Element[]): string | boolean {
   ensureMutationTracker();
   // O(1) fast-path: skip full 6000-node scan when no DOM/input mutations occurred since last identical check
@@ -133,13 +145,8 @@ export function progressChanged(previous?: string, scopedRoots?: Element[]): str
     visited.add(el);
     if (++scanned > 6000) break;
     if (el.shadowRoot) roots.push(el.shadowRoot);
-    if (!visible(el)) continue;
-    const evidence = observedText(el,getRole(el) ?? '');
-    if (evidence !== undefined) parts.push(['evidence',shortened(evidence)]);
-    if (el.matches('input,textarea,select,button,a,[role="button"],[role="combobox"],[role="option"],[role="checkbox"],[role="switch"],[contenteditable="true"]'))
-      parts.push([el.tagName,el.getAttribute('name'),el.getAttribute('aria-label'),el.matches(':disabled'),checkedState(el),el instanceof HTMLAnchorElement?el.href:null,el instanceof HTMLSelectElement ? Array.from(el.options,o=>[o.value,o.label,o.disabled,o.selected]) : (el as HTMLElement).innerText]);
-    else if (el.matches('h1,h2,h3,[role="status"],[role="alert"],[aria-busy],article,tbody tr,[role="row"]'))
-      parts.push([el.tagName,el.getAttribute('role'),el.getAttribute('aria-busy'),(el as HTMLElement).innerText?.slice(0,1000)]);
+    if (['SCRIPT','STYLE','NOSCRIPT','TEMPLATE','HEAD','META','TITLE','LINK'].includes(el.tagName) || !visible(el)) continue;
+    pushProgressPart(parts, el, observedText(el, getRole(el) ?? ''));
   }
   const key=JSON.stringify(parts);
   if (previous !== undefined) {
@@ -183,11 +190,7 @@ export function observe(options: { maxElements: number; maxTexts: number; maxHre
       // Eligibility is shared with progress waits; retain original displayed text.
       const text = observedText(el,role);
       if (singlePassChange) {
-        if (text !== undefined) changeParts.push(['evidence', shortened(text)]);
-        if (el.matches('input,textarea,select,button,a,[role="button"],[role="combobox"],[role="option"],[role="checkbox"],[role="switch"],[contenteditable="true"]'))
-          changeParts.push([el.tagName,el.getAttribute('name'),el.getAttribute('aria-label'),el.matches(':disabled'),checkedState(el),el instanceof HTMLAnchorElement?el.href:null,el instanceof HTMLSelectElement ? Array.from(el.options,o=>[o.value,o.label,o.disabled,o.selected]) : (el as HTMLElement).innerText]);
-        else if (el.matches('h1,h2,h3,[role="status"],[role="alert"],[aria-busy],article,tbody tr,[role="row"]'))
-          changeParts.push([el.tagName,el.getAttribute('role'),el.getAttribute('aria-busy'),(el as HTMLElement).innerText?.slice(0,1000)]);
+        pushProgressPart(changeParts, el, text);
       }
       if (text !== undefined) {
         if (displayed >= options.maxTexts) truncatedTexts = true;
@@ -210,7 +213,7 @@ export function observe(options: { maxElements: number; maxTexts: number; maxHre
     const parent = recordNodes.findIndex(other => other !== el && other.contains(el) && !recordNodes.some(between => between !== other && between !== el && other.contains(between) && between.contains(el)));
     return { index, parent: parent < 0 ? undefined : parent, readOnly: !el.matches('form,input,textarea,select,[contenteditable="true"]') && !el.querySelector('input,textarea,select,[contenteditable="true"]'), context: normalize(contextText(el)).slice(0, 1000), texts: textNodes.flatMap((node, i) => el === node || el.contains(node) ? [i] : []) };
   });
-  return { nodes, textNodes, textKinds, elements, texts, records, recordInventoryComplete:scanned<=6000, truncatedElements, truncatedTexts, changeKey: singlePassChange ? JSON.stringify(changeParts) : String(progressChanged(undefined, scopedRoots?.length ? scopedRoots : undefined)), busy: !!document.querySelector('[aria-busy="true"]') };
+  return { title: document.title ?? '', nodes, textNodes, textKinds, elements, texts, records, recordInventoryComplete:scanned<=6000, truncatedElements, truncatedTexts, changeKey: singlePassChange ? JSON.stringify(changeParts) : String(progressChanged(undefined, scopedRoots?.length ? scopedRoots : undefined)), busy: !!document.querySelector('[aria-busy="true"]') };
 }
 
 /** No global text search: options must belong to the popup declared by this control. */

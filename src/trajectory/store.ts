@@ -1,7 +1,9 @@
+import type { FrameDescriptor } from '../frame-identity.js';
 import type { ActionKind } from '../types.js';
 
 export interface SemanticLocatorSpec {
   frame: number;
+  frameDescriptor?: FrameDescriptor;
   role: string;
   name: string;
   tag: string;

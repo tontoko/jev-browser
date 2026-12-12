@@ -11,8 +11,20 @@ export interface PlaywrightCodegenOptions {
 
 const quote = (s: string) => JSON.stringify(s);
 
+function framePrefixExpression(spec: SemanticLocatorSpec): string {
+  const desc = spec.frameDescriptor;
+  if (desc) {
+    if (desc.isMain) return 'page';
+    if (desc.name) return `page.frame({ name: ${quote(desc.name)} })!`;
+    if (desc.url && !desc.srcdoc && desc.url !== 'about:blank' && desc.url !== 'about:srcdoc') {
+      return `page.frame({ url: ${quote(desc.url)} })!`;
+    }
+  }
+  return spec.frame > 0 ? `page.frames()[${spec.frame}]!` : 'page';
+}
+
 function locatorExpression(spec: SemanticLocatorSpec): string {
-  const framePrefix = spec.frame > 0 ? `page.frames()[${spec.frame}]!` : 'page';
+  const framePrefix = framePrefixExpression(spec);
   if (spec.role && spec.name) {
     return `${framePrefix}.getByRole(${quote(spec.role)}, { name: ${quote(spec.name)}, exact: true })`;
   }
