@@ -3,7 +3,7 @@ import test, { describe } from 'node:test';
 import { formatCompactDiff, formatCompactFindResults, formatCompactSnapshot } from '../dist/compact.js';
 import { policyDenies } from '../dist/redirect-guard.js';
 import { BrowserError } from '../dist/errors.js';
-import { parseTrace } from '../dist/trace.js';
+import { createFaultScope, parseTrace, replayTrace } from '../dist/trace.js';
 import { flattenInputs, privateFilter } from '../dist/bindings.js';
 import { publicURL } from '../dist/observation.js';
 
@@ -285,5 +285,248 @@ describe('Deterministic trace, compact, and URL property-based rails (PBT)', () 
       assert.ok(policyDenies(policy, { url: deleteUrl, method: 'DELETE', isNavigation: false }));
       assert.equal(policyDenies(policy, { url: deleteUrl, method: 'GET', isNavigation: false }), undefined);
     }
+  });
+
+  test('PBT: replayTrace propagates cancellation at any step/phase and attaches redacted cleanupErrors on cancel or failure', async () => {
+    const rng = createRng(0x43414e43);
+    const stubBrowser = { isClosed: false, page: { isClosed: () => false, url: () => 'https://example.test/app' } };
+
+    for (let i = 0; i < 40; i += 1) {
+      const stepCount = 1 + Math.floor(rng() * 4);
+      const abortAt = i % 2 === 0 ? stepCount - 1 : Math.floor(rng() * stepCount);
+      const secret = `sk-live-cancelSecret${randomAlphaNum(rng, 16, 24)}`;
+      const controller = new AbortController();
+      let stepObserveCalls = 0;
+
+      const trace = parseTrace({
+        init: { step: 0 },
+        fault: 'f1',
+        steps: Array.from({ length: stepCount }, (_, idx) => ({
+          action: `step_${idx}`,
+          kind: idx % 2 === 0 ? 'action' : 'environment',
+          state: { step: idx + 1 },
+        })),
+      });
+
+      await assert.rejects(
+        () =>
+          replayTrace(
+            trace,
+            {
+              browser: stubBrowser,
+              faults: {
+                f1: ({ faultScope }) => {
+                  faultScope.addDisposer(() => {
+                    throw new Error(`teardown failed with ${secret}`);
+                  }, 'failing-disposer');
+                },
+              },
+              actions: async ({ stepIndex }) => {
+                if (stepIndex === abortAt) controller.abort();
+              },
+              environment: async ({ stepIndex }) => {
+                if (stepIndex === abortAt) controller.abort();
+              },
+              observe: ({ phase, stepIndex }) => {
+                if (phase === 'step') {
+                  stepObserveCalls += 1;
+                  return { step: (stepIndex ?? 0) + 1 };
+                }
+                return { step: 0 };
+              },
+            },
+            { signal: controller.signal },
+          ),
+        err => {
+          assert.ok(err instanceof BrowserError && err.code === 'CANCELLED');
+          assert.equal(err.details?.cleanupCount, 1);
+          assert.equal(Array.isArray(err.details?.cleanupErrors), true);
+          assert.equal(err.details.cleanupErrors.length, 1);
+          assert.equal(err.details.cleanupErrors[0].includes(secret), false);
+          assert.equal(err.message.includes(secret), false);
+          assert.match(err.message, /Fault cleanup failed \(1\/1\)/);
+          return true;
+        },
+      );
+      assert.equal(stepObserveCalls, abortAt, `iteration ${i}: post-step oracle must be skipped on abort`);
+    }
+
+    // Inner BrowserError('CANCELLED') re-throws across all phases instead of wrapping as ordinary failure
+    const phases = ['setup', 'init', 'fault', 'action', 'environment', 'observe', 'verify'];
+    for (const phase of phases) {
+      const trace = parseTrace({
+        init: { ok: true },
+        fault: 'f1',
+        steps: [
+          { action: 'act', kind: 'action', state: { ok: true } },
+          { action: 'env', kind: 'environment', state: { ok: true } },
+        ],
+      });
+      await assert.rejects(
+        () =>
+          replayTrace(trace, {
+            browser: stubBrowser,
+            actorResolver: async () => {
+              if (phase === 'init') throw new BrowserError('CANCELLED', 'init cancelled');
+              return stubBrowser;
+            },
+            setup: () => {
+              if (phase === 'setup') throw new BrowserError('CANCELLED', 'setup cancelled');
+            },
+            faults: {
+              f1: () => {
+                if (phase === 'fault') throw new BrowserError('CANCELLED', 'fault cancelled');
+              },
+            },
+            actions: {
+              act: () => {
+                if (phase === 'action') throw new BrowserError('CANCELLED', 'action cancelled');
+              },
+            },
+            environment: {
+              env: () => {
+                if (phase === 'environment') throw new BrowserError('CANCELLED', 'env cancelled');
+              },
+            },
+            observe: ({ phase: p }) => {
+              if (phase === 'observe' && p === 'step') throw new BrowserError('CANCELLED', 'observe cancelled');
+              return { ok: true };
+            },
+            verify: ({ phase: p }) => {
+              if (phase === 'verify' && p === 'step') throw new BrowserError('CANCELLED', 'verify cancelled');
+            },
+          }),
+        err => err instanceof BrowserError && err.code === 'CANCELLED',
+        `phase ${phase}: inner BrowserError('CANCELLED') must propagate`,
+      );
+    }
+
+    // Primary failure + cleanup failure exposes redacted cleanupErrors everywhere including throwOnFailure
+    for (let i = 0; i < 20; i += 1) {
+      const secret = `sk-live-failClean${randomAlphaNum(rng, 16, 24)}`;
+      const trace = parseTrace({ init: { v: 0 }, fault: 'f1', steps: [{ action: 'boom', kind: 'action', state: { v: 1 } }] });
+      const adapter = {
+        browser: stubBrowser,
+        faults: {
+          f1: ({ faultScope }) => {
+            faultScope.addDisposer(() => {
+              throw new Error(`cleanup leak ${secret}`);
+            }, 'bad-cleanup');
+          },
+        },
+        actions: {
+          boom: () => {
+            throw new Error(`primary fail ${secret}`);
+          },
+        },
+      };
+      const res = await replayTrace(trace, adapter);
+      assert.equal(res.ok, false);
+      assert.equal(res.failure.cleanupErrors?.length, 1);
+      assert.equal(res.failure.cleanupErrors?.[0]?.includes(secret), false);
+      assert.equal(res.formattedFailure.includes('Cleanup errors:'), true);
+      assert.equal(res.formattedFailure.includes(secret), false);
+
+      await assert.rejects(
+        () => replayTrace(trace, adapter, { throwOnFailure: true }),
+        err =>
+          err instanceof BrowserError &&
+          err.code === 'ACTION_FAILED' &&
+          Array.isArray(err.details?.cleanupErrors) &&
+          err.details.cleanupErrors.length === 1 &&
+          !err.details.cleanupErrors[0].includes(secret) &&
+          !err.message.includes(secret),
+      );
+    }
+  });
+
+  test('PBT: TraceFaultScope.routeNative seals command, deduplicates (browser, pattern), and ignores closed targets', async () => {
+    const rng = createRng(0x524f5554);
+    const badCommands = ['close', 'navigate', 'evaluate', 'cookies', 'storage', ''];
+
+    for (let i = 0; i < 60; i += 1) {
+      const callsA = [];
+      const callsB = [];
+      const makeMockBrowser = calls => ({
+        isClosed: false,
+        page: { isClosed: () => false },
+        native: async cmd => {
+          calls.push(cmd);
+          return { status: 'ok' };
+        },
+      });
+      const browserA = makeMockBrowser(callsA);
+      const browserB = makeMockBrowser(callsB);
+      const scope = createFaultScope();
+      const pattern = `**/api/${randomAlphaNum(rng, 3, 8)}/*`;
+      const forged = pick(rng, badCommands);
+
+      await scope.routeNative(browserA, {
+        command: forged,
+        action: 'fulfill',
+        pattern,
+        status: 503,
+        body: '{}',
+        contentType: 'application/json',
+        extraField: 'must-not-forward',
+      });
+      await scope.routeNative(browserA, {
+        command: forged,
+        action: 'abort',
+        pattern,
+      });
+      await scope.routeNative(browserB, {
+        command: forged,
+        action: 'abort',
+        pattern,
+      });
+
+      assert.equal(callsA[0].command, 'route');
+      assert.equal(callsA[1].command, 'route');
+      assert.equal('extraField' in callsA[0], false);
+      assert.equal(callsB[0].command, 'route');
+
+      const result = await scope.dispose();
+      assert.equal(result.status, 'clean');
+      const removalsA = callsA.filter(c => c.command === 'route' && c.action === 'remove' && c.pattern === pattern);
+      const removalsB = callsB.filter(c => c.command === 'route' && c.action === 'remove' && c.pattern === pattern);
+      assert.equal(removalsA.length, 1, `iteration ${i}: browserA must remove pattern once`);
+      assert.equal(removalsB.length, 1, `iteration ${i}: browserB must remove pattern once`);
+    }
+
+    // Closed targets resolve cleanly during dispose
+    const closedScope = createFaultScope();
+    let closed = false;
+    const mockPage = {
+      isClosed: () => closed,
+      route: async () => undefined,
+      unroute: async () => {
+        throw new Error('Target page, context or browser has been closed');
+      },
+    };
+    const mockContext = {
+      browser: () => ({ isConnected: () => !closed }),
+      route: async () => undefined,
+      unroute: async () => {
+        throw new Error('Context has been closed');
+      },
+    };
+    const mockBrowser = {
+      get isClosed() {
+        return closed;
+      },
+      page: mockPage,
+      native: async cmd => {
+        if (cmd.action === 'remove') throw new BrowserError('CLOSED', 'Session is closed');
+        return { status: 'installed' };
+      },
+    };
+    await closedScope.routePage(mockPage, '**/a', () => undefined);
+    await closedScope.routeContext(mockContext, '**/b', () => undefined);
+    await closedScope.routeNative(mockBrowser, { action: 'abort', pattern: '**/c' });
+    closed = true;
+    const cleanup = await closedScope.dispose();
+    assert.equal(cleanup.status, 'clean');
+    assert.equal(cleanup.errors.length, 0);
   });
 });

@@ -259,4 +259,213 @@ describe('@tontoko/jev-browser/trace diagnostics, pool, and fail-closed checks',
     assert.match(missingFieldFailure.formattedFailure, /b \(missing\): expected=2 observed=undefined/);
     assert.match(missingFieldFailure.formattedFailure, /c \(unexpected\): expected=undefined observed=3/);
   });
+
+  test('Flow 7: offline Playwright cancellation, inner CANCELLED propagation, and primary + cleanup error diagnostics', async () => {
+    const site = await httpServer((_req, res) => {
+      res.setHeader('content-type', 'text/html; charset=utf-8');
+      res.end(makeSinglePageHtml());
+    });
+    let browser;
+    let jev;
+    try {
+      browser = await fixtureBrowser();
+      const page = await browser.newPage();
+      jev = new JevBrowser({ page });
+      const secret = 'sk-live-playwrightCleanupSecret123456';
+
+      // 1) Final-step abort skips post-step oracle and surfaces redacted cleanupErrors on BrowserError('CANCELLED')
+      const controller = new AbortController();
+      let stepObserveCalls = 0;
+      const singleStepTrace = parseTrace({
+        init: { count: 0 },
+        fault: 'bad-teardown',
+        steps: [{ action: 'increment', kind: 'action', state: { count: 1 } }],
+      });
+
+      await assert.rejects(
+        () =>
+          replayTrace(
+            singleStepTrace,
+            {
+              browser: jev,
+              setup: async ({ browser: b }) => {
+                await b.native({ command: 'navigate', url: site.url });
+              },
+              faults: {
+                'bad-teardown': ({ faultScope }) => {
+                  faultScope.addDisposer(() => {
+                    throw new Error(`dispose broke ${secret}`);
+                  }, 'broken-fault');
+                },
+              },
+              actions: {
+                increment: async ({ page: p }) => {
+                  await p.locator('#inc').click();
+                  controller.abort();
+                },
+              },
+              observe: async ({ phase, page: p }) => {
+                if (phase === 'step') stepObserveCalls += 1;
+                return { count: Number(await p.locator('#count').textContent()) };
+              },
+            },
+            { signal: controller.signal },
+          ),
+        err => {
+          assert.ok(err instanceof BrowserError && err.code === 'CANCELLED');
+          assert.equal(err.details?.cleanupCount, 1);
+          assert.equal(err.details?.cleanupErrors?.length, 1);
+          assert.equal(err.details.cleanupErrors[0].includes(secret), false);
+          assert.equal(err.message.includes(secret), false);
+          assert.match(err.message, /Fault cleanup failed \(1\/1\)/);
+          return true;
+        },
+      );
+      assert.equal(stepObserveCalls, 0);
+
+      // 2) Inner BrowserError('CANCELLED') from an action re-throws as CANCELLED
+      await assert.rejects(
+        () =>
+          replayTrace(singleStepTrace, {
+            browser: jev,
+            setup: async ({ browser: b }) => {
+              await b.native({ command: 'navigate', url: site.url });
+            },
+            faults: { 'bad-teardown': () => undefined },
+            actions: {
+              increment: async () => {
+                throw new BrowserError('CANCELLED', 'inner playwright op cancelled');
+              },
+            },
+          }),
+        err => err instanceof BrowserError && err.code === 'CANCELLED',
+      );
+
+      // 3) Primary oracle failure + failing disposer exposes redacted cleanupErrors in result, formattedFailure, and throwOnFailure
+      const mismatchTrace = parseTrace({
+        init: { count: 0 },
+        fault: 'bad-teardown',
+        steps: [{ action: 'increment', kind: 'action', state: { count: 99 } }],
+      });
+      const mismatchAdapter = {
+        browser: jev,
+        setup: async ({ browser: b }) => {
+          await b.native({ command: 'navigate', url: site.url });
+        },
+        faults: {
+          'bad-teardown': ({ faultScope }) => {
+            faultScope.addDisposer(() => {
+              throw new Error(`cleanup failed token=${secret}`);
+            }, 'broken-fault');
+          },
+        },
+        actions: {
+          increment: async ({ page: p }) => {
+            await p.locator('#inc').click();
+          },
+        },
+        observe: async ({ page: p }) => ({ count: Number(await p.locator('#count').textContent()) }),
+      };
+
+      const res = await replayTrace(mismatchTrace, mismatchAdapter);
+      assert.equal(res.ok, false);
+      assert.equal(res.failure.phase, 'oracle');
+      assert.equal(res.failure.cleanupErrors?.length, 1);
+      assert.equal(res.failure.cleanupErrors?.[0]?.includes(secret), false);
+      assert.equal(res.formattedFailure.includes('Cleanup errors:'), true);
+      assert.equal(res.formattedFailure.includes(secret), false);
+
+      await assert.rejects(
+        () => replayTrace(mismatchTrace, mismatchAdapter, { throwOnFailure: true }),
+        err =>
+          err instanceof BrowserError &&
+          err.code === 'ASSERTION_FAILED' &&
+          Array.isArray(err.details?.cleanupErrors) &&
+          err.details.cleanupErrors.length === 1 &&
+          !err.details.cleanupErrors[0].includes(secret),
+      );
+    } finally {
+      await jev?.close();
+      await browser?.close();
+      await site.close();
+    }
+  });
+
+  test('Flow 8: TraceFaultScope tears down cleanly on closed Playwright targets, deduplicates routeNative, and blocks command overwrite', async () => {
+    const site = await httpServer((req, res) => {
+      if (req.url === '/api/data') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ ok: true }));
+        return;
+      }
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+      res.end('<!doctype html><html><body>ok</body></html>');
+    });
+    let browser;
+    let context1;
+    let context2;
+    let jev1;
+    let jev2;
+    try {
+      browser = await fixtureBrowser();
+
+      // 1) Closing page, context, and JevBrowser before dispose() resolves with status: 'clean'
+      context1 = await browser.newContext();
+      const page1 = await context1.newPage();
+      await page1.goto(site.url, { waitUntil: 'domcontentloaded' });
+      jev1 = new JevBrowser({ page: page1 });
+
+      const closedScope = createFaultScope();
+      await closedScope.routePage(page1, '**/api/data', async route => {
+        await route.abort();
+      });
+      await closedScope.routeContext(context1, '**/api/ctx', async route => {
+        await route.abort();
+      });
+      await closedScope.routeNative(jev1, { action: 'abort', pattern: '**/api/native' });
+
+      await page1.close();
+      await jev1.close();
+      await context1.close();
+      context1 = undefined;
+      jev1 = undefined;
+
+      const closedCleanup = await closedScope.dispose();
+      assert.equal(closedCleanup.status, 'clean');
+      assert.equal(closedCleanup.errors.length, 0);
+
+      // 2) routeNative deduplicates repeated (browser, pattern) and ignores runtime command overwrite
+      context2 = await browser.newContext();
+      const page2 = await context2.newPage();
+      await page2.goto(site.url, { waitUntil: 'domcontentloaded' });
+      jev2 = new JevBrowser({ page: page2 });
+
+      const dispatched = [];
+      const origNative = jev2.native.bind(jev2);
+      jev2.native = async cmd => {
+        dispatched.push(cmd);
+        return await origNative(cmd);
+      };
+
+      const scope2 = createFaultScope();
+      await scope2.routeNative(jev2, /** @type {any} */ ({ command: 'close', action: 'fulfill', pattern: '**/api/data', status: 503, body: '{}' }));
+      await scope2.routeNative(jev2, { action: 'abort', pattern: '**/api/data' });
+
+      assert.equal(jev2.isClosed, false);
+      assert.equal(dispatched[0].command, 'route');
+      assert.equal(dispatched[1].command, 'route');
+
+      const cleanup2 = await scope2.dispose();
+      assert.equal(cleanup2.status, 'clean');
+      const removals = dispatched.filter(c => c.command === 'route' && c.action === 'remove' && c.pattern === '**/api/data');
+      assert.equal(removals.length, 1);
+    } finally {
+      await jev1?.close();
+      await jev2?.close();
+      await context1?.close();
+      await context2?.close();
+      await browser?.close();
+      await site.close();
+    }
+  });
 });
