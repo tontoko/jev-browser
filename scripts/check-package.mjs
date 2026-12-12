@@ -17,6 +17,7 @@ import { checkInstalledVision } from './check-installed-vision.mjs';
 import { checkInstalledRunner, checkInstalledMinimum } from './check-installed-runner.mjs';
 import { checkInstalledExports } from './check-installed-exports.mjs';
 import { checkInstalledTypes } from './check-installed-types.mjs';
+import { runNpmInstall } from './npm-install.mjs';
 import { StdioClientTransport } from '@modelcontextprotocol/client/stdio';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
@@ -59,7 +60,7 @@ try {
   // Standalone: npm installs the zod peer itself; the full playwright package is not needed. playwright-core is
   // named at the tested pin: left to npm it resolves to the newest release in the peer range, whose browser build
   // this run has not installed.
-  await run([npm, 'install', '--ignore-scripts', '--no-audit', '--no-fund', tarball, `playwright-core@${devDependencies['playwright-core']}`], { cwd: directory, env });
+  await runNpmInstall(args => run(args, { cwd: directory, env }), npm, [tarball, `playwright-core@${devDependencies['playwright-core']}`], { env });
   const pkg = join(directory, 'node_modules', '@tontoko', 'jev-browser');
   const installed = name => JSON.parse(readFileSync(join(directory, 'node_modules', name, 'package.json'), 'utf8')).version;
   assert.equal(installed('playwright-core'), devDependencies['playwright-core']);
@@ -149,7 +150,7 @@ try {
     }
   } finally { await client.close(); }
   // Later checks use the caller's Playwright Test, as a test project would.
-  await run([npm, 'install', '--ignore-scripts', '--no-audit', '--no-fund', `@playwright/test@${devDependencies['@playwright/test']}`], { cwd: directory, env });
+  await runNpmInstall(args => run(args, { cwd: directory, env }), npm, [`@playwright/test@${devDependencies['@playwright/test']}`], { env });
   const goals = await checkInstalledGoal(pkg,directory,env);
   const semantic = await checkInstalledSemantic(pkg,directory,env);
   const resume = await checkInstalledResume(pkg,directory,env);

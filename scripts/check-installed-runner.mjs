@@ -5,6 +5,7 @@ import {createRequire} from 'node:module';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {chromium} from 'playwright-core';
+import {runNpmInstall} from './npm-install.mjs';
 
 // A project's own Playwright Test may pin an older Playwright than this package is developed with.
 // playwright-core is a peer, so the SDK shares the caller's copy, and Playwright Test must never be loaded twice.
@@ -23,7 +24,7 @@ export async function checkInstalledRunner(npm,tarball,baseEnv){
   try{
     await writeFile(join(directory,'package.json'),JSON.stringify({private:true,type:'module'}));
     // npm resolves an unpinned peer to the newest release; pinning playwright-core to the runner's version makes one shared copy.
-    await run([npm,'install','--ignore-scripts','--no-audit','--no-fund',`@playwright/test@${other}`,`playwright-core@${other}`,tarball]);
+    await runNpmInstall(run,npm,[`@playwright/test@${other}`,`playwright-core@${other}`,tarball],{env:baseEnv});
     const core=(...from)=>{const require=createRequire(join(directory,'node_modules',...from,'package.json'));return {path:require.resolve('playwright-core/package.json'),version:require('playwright-core/package.json').version};};
     const host=core('playwright'),sdk=core('@tontoko','jev-browser');
     assert.equal(host.version,other);assert.deepEqual(sdk,host,'The SDK must share the caller\'s playwright-core.');
@@ -60,7 +61,7 @@ export async function checkInstalledMinimum(npm,tarball,baseEnv){
   try{
     await writeFile(join(directory,'package.json'),JSON.stringify({private:true,type:'module'}));
     const zod=JSON.parse(await readFile(new URL('../package.json',import.meta.url),'utf8')).devDependencies.zod;
-    await run([npm,'install','--ignore-scripts','--no-audit','--no-fund','--legacy-peer-deps',`playwright-core@${old}`,`zod@${zod}`,tarball]);
+    await runNpmInstall(run,npm,[`playwright-core@${old}`,`zod@${zod}`,tarball],{extraFlags:['--legacy-peer-deps'],env:baseEnv});
     const output=await run(['--input-type=module','-e',`
       import assert from 'node:assert/strict';
       import {JevBrowser} from '@tontoko/jev-browser';

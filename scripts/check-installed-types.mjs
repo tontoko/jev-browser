@@ -5,6 +5,7 @@ import { access, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { runNpmInstall } from './npm-install.mjs';
 
 const repoRoot = fileURLToPath(new URL('..', import.meta.url));
 const { devDependencies } = JSON.parse(readFileSync(join(repoRoot, 'package.json'), 'utf8'));
@@ -138,17 +139,16 @@ export async function checkInstalledTypes(npm, tarball, baseEnv) {
   const directory = await mkdtemp(join(tmpdir(), 'jev-types-consumer-'));
   try {
     await writeFile(join(directory, 'package.json'), JSON.stringify({ private: true, type: 'module' }));
-    await run(directory, baseEnv, [
+    await runNpmInstall(
+      args => run(directory, baseEnv, args),
       npm,
-      'install',
-      '--omit=optional',
-      '--ignore-scripts',
-      '--no-audit',
-      '--no-fund',
-      tarball,
-      `playwright-core@${devDependencies['playwright-core']}`,
-      `@types/node@${devDependencies['@types/node']}`,
-    ]);
+      [
+        tarball,
+        `playwright-core@${devDependencies['playwright-core']}`,
+        `@types/node@${devDependencies['@types/node']}`,
+      ],
+      { extraFlags: ['--omit=optional'], env: baseEnv },
+    );
     await assert.rejects(
       access(join(directory, 'node_modules', '@typesafe-ai', 'sdk')),
       { code: 'ENOENT' },
