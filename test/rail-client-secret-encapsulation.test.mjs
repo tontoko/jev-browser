@@ -296,18 +296,23 @@ describe('Client endpoint, trace redaction, and secret encapsulation rails', () 
     assertZeroCanaryLeak(openai, 'OpenAIDecisionEngine');
 
     // 6. JevDecisionEngine (#clientConfig, #clientPromise hidden both before and after decide())
+    let jevSeenHeader;
     const jev = new JevDecisionEngine({
       baseURL: canaries.baseURL,
       apiKey: canaries.apiKey,
-      fetch: async () =>
-        Response.json({
+      headers: { 'x-auth': canaries.headerVal },
+      fetch: async (_u, init) => {
+        jevSeenHeader = new Headers(init?.headers).get('x-auth');
+        return Response.json({
           model: 'm',
           answers: { q: { choice: 'a', confidence: 0.9 } },
           usage: { input_tokens: 1, output_tokens: 1 },
-        }),
+        });
+      },
     });
     assertZeroCanaryLeak(jev, 'JevDecisionEngine (before decide)');
     await jev.decide({ state: { s: 1 }, questions: { q: { type: 'choice', criteria: { a: 'A' } } } });
+    assert.equal(jevSeenHeader, canaries.headerVal);
     assertZeroCanaryLeak(jev, 'JevDecisionEngine (after decide)');
 
     // 7. SystemOneScreenJudge (#apiKey, #url hidden)
@@ -327,7 +332,7 @@ describe('Client endpoint, trace redaction, and secret encapsulation rails', () 
     assertZeroCanaryLeak(vision, 'ChatCompletionsImageUnderstanding');
   });
 
-  test('OpenAIDecisionEngine rejects non-loopback plaintext HTTP when apiKey, userinfo, query, or custom headers are present', () => {
+  test('OpenAIDecisionEngine and JevDecisionEngine reject non-loopback plaintext HTTP when apiKey, userinfo, query, or custom headers are present', () => {
     assert.throws(
       () => new OpenAIDecisionEngine({ baseURL: 'http://remote.example/v1', apiKey: 'sk-test', model: 'm' }),
       { code: 'CONFIG' },
@@ -357,6 +362,36 @@ describe('Client endpoint, trace redaction, and secret encapsulation rails', () 
     // Loopback HTTP with custom headers or apiKey and remote HTTPS with custom headers remain allowed.
     assert.doesNotThrow(() => new OpenAIDecisionEngine({ baseURL: 'http://127.0.0.1:8765/v1', headers: { authorization: 'Bearer tok' }, model: 'm' }));
     assert.doesNotThrow(() => new OpenAIDecisionEngine({ baseURL: 'https://remote.example/v1', headers: { authorization: 'Bearer tok' }, model: 'm' }));
+
+    // JevDecisionEngine enforces the same HTTPS/loopback guard for apiKey, userinfo, query, and custom headers.
+    assert.throws(
+      () => new JevDecisionEngine({ baseURL: 'http://remote.example', apiKey: 'sk-test' }),
+      { code: 'CONFIG' },
+      'JevDecisionEngine must reject non-loopback http:// with apiKey',
+    );
+    assert.throws(
+      () => new JevDecisionEngine({ baseURL: 'http://remote.example', headers: { authorization: 'Bearer tok' } }),
+      { code: 'CONFIG' },
+      'JevDecisionEngine must reject non-loopback http:// with custom auth header',
+    );
+    assert.throws(
+      () => new JevDecisionEngine({ baseURL: 'http://remote.example', headers: { 'x-custom': '1' } }),
+      { code: 'CONFIG' },
+      'JevDecisionEngine must reject non-loopback http:// with any custom header',
+    );
+    assert.throws(
+      () => new JevDecisionEngine({ baseURL: 'http://user:pass@remote.example' }),
+      { code: 'CONFIG' },
+      'JevDecisionEngine must reject http:// with URL userinfo',
+    );
+    assert.throws(
+      () => new JevDecisionEngine({ baseURL: 'http://remote.example?key=secret' }),
+      { code: 'CONFIG' },
+      'JevDecisionEngine must reject http:// with URL query parameters',
+    );
+    assert.doesNotThrow(() => new JevDecisionEngine({ baseURL: 'http://127.0.0.1:8765', headers: { authorization: 'Bearer tok' } }));
+    assert.doesNotThrow(() => new JevDecisionEngine({ baseURL: 'https://remote.example', headers: { authorization: 'Bearer tok' } }));
+    assert.doesNotThrow(() => new JevDecisionEngine({ baseURL: 'http://remote.example', headers: {} }));
   });
 
 });

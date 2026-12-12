@@ -280,3 +280,95 @@ test('workersAiFetch rejects non-string init.body instead of sending an empty ob
   }
   assert.equal(called, 0);
 });
+
+test('JevDecisionEngine forwards custom headers across custom, createDecisionEngine, and Workers AI endpoints and isolates caller mutations', async () => {
+  await withEnv({}, async () => {
+    const callerHeaders = { 'x-custom-auth': 'secret-token', 'x-tenant': 'acme', 'x-ignored': undefined };
+    let seenHeaders;
+    const engine = new sdk.JevDecisionEngine({
+      baseURL: 'https://proxy.example.invalid',
+      headers: callerHeaders,
+      fetch: async (_u, init) => {
+        seenHeaders = new Headers(init?.headers);
+        return Response.json(apiResult(JSON.parse(init.body)));
+      },
+    });
+    callerHeaders['x-custom-auth'] = 'mutated-token';
+    callerHeaders['x-late'] = 'should-not-appear';
+
+    const result = await engine.decide(request);
+    assert.equal(result.answers.action.choice, 'a');
+    assert.equal(seenHeaders.get('x-custom-auth'), 'secret-token');
+    assert.equal(seenHeaders.get('x-tenant'), 'acme');
+    assert.equal(seenHeaders.get('x-ignored'), null);
+    assert.equal(seenHeaders.get('x-late'), null);
+    assert.equal(seenHeaders.get('authorization'), 'Bearer local');
+    assert.equal(seenHeaders.get('content-type'), 'application/json');
+
+    let routedHeaders;
+    const routed = sdk.createDecisionEngine({
+      provider: 'jev',
+      baseURL: 'http://127.0.0.1:8765',
+      headers: { 'x-proxy-token': 'via-factory' },
+      fetch: async (_u, init) => {
+        routedHeaders = new Headers(init?.headers);
+        return Response.json(apiResult(JSON.parse(init.body)));
+      },
+    });
+    await routed.decide(request);
+    assert.equal(routedHeaders.get('x-proxy-token'), 'via-factory');
+
+    let workersHeaders;
+    const workers = new sdk.JevDecisionEngine({
+      baseURL: runUrl,
+      apiKey: 'cf-token',
+      headers: { 'cf-aig-authorization': 'Bearer gateway-token', 'x-custom-auth': 'workers-secret' },
+      fetch: async (_u, init) => {
+        workersHeaders = new Headers(init?.headers);
+        return Response.json({
+          result: { ...apiResult(JSON.parse(init.body)), model: 'clef-flash' },
+          success: true,
+          errors: [],
+          messages: [],
+        });
+      },
+    });
+    await workers.decide(request);
+    assert.equal(workersHeaders.get('cf-aig-authorization'), 'Bearer gateway-token');
+    assert.equal(workersHeaders.get('x-custom-auth'), 'workers-secret');
+    assert.equal(workersHeaders.get('authorization'), 'Bearer cf-token');
+  });
+});
+
+test('custom headers are refused over plain HTTP to a non-loopback endpoint while empty headers stay allowed', async () => {
+  await withEnv({}, async () => {
+    for (const options of [
+      { baseURL: 'http://remote.example:8765', headers: { 'x-custom-auth': 'secret' } },
+      { baseURL: 'http://10.0.0.5', headers: { authorization: 'Bearer tok' } },
+    ]) {
+      assert.throws(
+        () => new sdk.JevDecisionEngine({ ...options, fetch: async () => assert.fail('No request may be sent.') }),
+        { code: 'CONFIG', message: /HTTPS or to a loopback/ },
+      );
+    }
+
+    for (const baseURL of ['http://localhost:8765', 'http://127.0.0.1:8765', 'http://[::1]:8765', 'https://remote.example']) {
+      let seen;
+      const engine = new sdk.JevDecisionEngine({
+        baseURL,
+        headers: { 'x-custom-auth': 'ok' },
+        fetch: async (_u, init) => {
+          seen = new Headers(init?.headers).get('x-custom-auth');
+          return Response.json(apiResult(JSON.parse(init.body)));
+        },
+      });
+      await engine.decide(request);
+      assert.equal(seen, 'ok', baseURL);
+    }
+
+    for (const headers of [{}, { 'x-unset': undefined }]) {
+      assert.equal((await sent({ baseURL: 'http://remote.example:8765', headers })).authorization, 'Bearer local');
+    }
+  });
+});
+

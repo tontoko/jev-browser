@@ -117,6 +117,7 @@ export class JevDecisionEngine implements DecisionEngine {
     apiKey: string;
     baseURL: string;
     defaultModel?: string;
+    defaultHeaders?: Record<string, string>;
     timeout: number;
     retry: { maxRetries: number };
     logLevel: 'off';
@@ -134,10 +135,17 @@ export class JevDecisionEngine implements DecisionEngine {
     if (hosted && !apiKey) throw new BrowserError('CONFIG', 'Hosted Jev needs apiKey, JEV_API_KEY or TYPESAFE_API_KEY. A custom System One baseURL or JEV_BASE_URL needs no hosted key.');
     if (workersModel && !apiKey)
       throw new BrowserError('CONFIG', 'A Workers AI run URL needs a Cloudflare API token in apiKey or JEV_ENDPOINT_API_KEY.');
-    if (apiKey) {
+    const defaultHeaders: Record<string, string> = {};
+    if (options.headers) {
+      for (const [key, value] of Object.entries(options.headers)) {
+        if (typeof value === 'string') defaultHeaders[key] = value;
+      }
+    }
+    const hasCustomHeaders = Object.keys(defaultHeaders).length > 0;
+    if (apiKey || hasCustomHeaders) {
       validateEndpointURL(url.href, {
         label: 'decision',
-        insecureMessage: 'An API key is sent only over HTTPS or to a loopback endpoint. Use an https:// decision baseURL.',
+        insecureMessage: 'Credentials and custom headers are sent only over HTTPS or to a loopback endpoint. Use an https:// decision baseURL.',
       });
     }
     const safeFetch = createNoRedirectFetch(options.fetch as typeof globalThis.fetch | undefined);
@@ -146,6 +154,7 @@ export class JevDecisionEngine implements DecisionEngine {
       // Always explicit, so the SDK's own TYPESAFE_BASE_URL cannot redirect a hosted key.
       baseURL: workersModel ? url.origin : url.href,
       defaultModel: workersModel ?? setting(options.model) ?? setting(process.env.JEV_MODEL),
+      ...(hasCustomHeaders ? { defaultHeaders } : {}),
       timeout: options.timeoutMs ?? 15_000,
       retry: { maxRetries: 0 },
       logLevel: 'off',
