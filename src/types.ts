@@ -88,7 +88,7 @@ export interface BrowserDialog { id: number; type: string; message: string; defa
 export interface ActResult { status: 'executed' | 'dialog'; plan: ActionPlan; url: string; dialog?: BrowserDialog }
 export interface OperationOptions {
   signal?: AbortSignal;
-  /** CSS selector, or a current snapshot/semantic_locate ref (`r…_e…_…`, optionally `ref:`-prefixed), bounding observation. run/resume accept CSS only. */
+  /** CSS selector, or a current snapshot/semantic_locate ref (`r…_e…_…`, optionally `ref:`- or `@`-prefixed), bounding observation. run/resume accept CSS only. */
   scope?: string;
   timeoutMs?: number;
   /** Per-call observation limits; they override the core limits for this call and are clamped to 1000 elements, 2000 texts and 2000 candidates. */

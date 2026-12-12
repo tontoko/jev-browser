@@ -24,7 +24,7 @@ import type {
   SemanticLocateOptions,
   SemanticTarget,
 } from '../types.js';
-import { observationOptions, remainingTime, type Operation, type View } from './shared.js';
+import { observationOptions, refId, remainingTime, type Operation, type View } from './shared.js';
 
 export interface SemanticOpsHost {
   page: () => Page;
@@ -133,7 +133,7 @@ async function resolveSemanticActual(
     if (!actual.description.trim()) throw new BrowserError('INVALID_ARGUMENT', 'A semantic actual description is required.');
     return { description: actual.description };
   }
-  const id = actual.ref.startsWith('ref:') ? actual.ref.slice(4) : actual.ref;
+  const id = refId(actual.ref);
   const captured = host.snapshotCapture();
   if (!captured || host.page().url() !== captured.rawURL || ('snapshotId' in actual && actual.snapshotId !== captured.data.id)) {
     throw new BrowserError('STALE_TARGET', 'The semantic target ref is expired or belongs to another observation.');
