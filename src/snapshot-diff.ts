@@ -16,7 +16,7 @@ export interface SnapshotDiff {
   removedElements: Pick<ElementInfo, 'frame' | 'role' | 'name' | 'tag' | 'fieldName'>[];
   changedElements: ElementChange[];
   addedTexts: TextEvidence[];
-  removedTexts: Pick<TextEvidence, 'frame' | 'role' | 'text'>[];
+  removedTexts: Pick<TextEvidence, 'frame' | 'role' | 'text' | 'attribute'>[];
   summary: {
     addedElements: number;
     removedElements: number;
@@ -105,7 +105,12 @@ export function diffSnapshots(previous: Snapshot | undefined, current: Snapshot)
   const addedTexts = current.texts.filter(t => !prevTextSet.has(textKey(t)));
   const removedTexts = previous.texts
     .filter(t => !currTextSet.has(textKey(t)))
-    .map(t => ({ frame: t.frame, role: t.role, text: t.text }));
+    .map(t => ({
+      frame: t.frame,
+      role: t.role,
+      text: t.text,
+      ...(t.attribute !== undefined ? { attribute: t.attribute } : {}),
+    }));
 
   return {
     urlChanged: previous.url !== current.url,

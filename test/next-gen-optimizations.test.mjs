@@ -67,6 +67,79 @@ test('compact format cuts snapshot/diff/find_elements payload size dramatically 
   assert.match(findCompact.structuredContent.compact, /Email Address/);
 });
 
+test('compact snapshot deduplicates control text and matching name= flags; compact diff reports readOnly and skips href URLs', async t => {
+  const browser = await fixtureBrowser();
+  const context = await browser.newContext();
+  const page = await context.newPage();
+  const core = new JevBrowser({ page });
+  t.after(async () => { await core.close(); await context.close(); await browser.close(); });
+  await page.setContent(`
+    <main>
+      <h1>Account Settings</h1>
+      <form>
+        <label for="fn">First Name</label>
+        <input id="fn" name="first_name" type="text" />
+        <label for="aid">Account ID</label>
+        <input id="aid" name="account-id" type="text" value="ACC-42" />
+        <input id="em" name="user_email" type="email" aria-label="Contact Email" />
+        <button id="save" type="button">Save Changes</button>
+      </form>
+      <p id="status">All fields editable.</p>
+      <table>
+        <tbody>
+          <tr><td><a id="link1" href="https://example.test/items/1">Item One</a></td></tr>
+          <tr><td><a id="link2" href="https://example.test/items/2">Item Two</a></td></tr>
+        </tbody>
+      </table>
+    </main>
+  `);
+  const { client } = await connectMcp(t, core);
+
+  // Initial compact snapshot omits matching name= flags and deduplicates control labels from ## Text
+  const snap = await client.callTool({ name: 'browser_snapshot', arguments: { format: 'compact' } });
+  assert.notEqual(snap.isError, true);
+  const compactSnap = snap.structuredContent.compact;
+  assert.match(compactSnap, /@r[a-f0-9]+_e0_\d+ textbox "First Name"/);
+  assert.equal(compactSnap.includes('name=first_name'), false, 'matching name=first_name should be omitted');
+  assert.equal(compactSnap.includes('name=account-id'), false, 'matching name=account-id should be omitted');
+  assert.equal(compactSnap.includes('name=user_email'), true, 'non-matching name=user_email should be kept');
+  const textSection = compactSnap.split('## Text\n')[1] ?? '';
+  assert.ok(textSection.includes('All fields editable.'), 'non-duplicate paragraph must appear in ## Text');
+  assert.equal(textSection.includes('Save Changes'), false, 'button label must not duplicate in ## Text');
+  assert.equal(textSection.includes('Item One'), false, 'link label must not duplicate in ## Text');
+
+  // Initial compact diff emits zero raw href URLs
+  const diffInit = await client.callTool({ name: 'browser_snapshot_diff', arguments: { format: 'compact' } });
+  assert.notEqual(diffInit.isError, true);
+  assert.equal(diffInit.structuredContent.compact.includes('https://example.test/items/'), false, 'initial diff must not leak href URLs');
+
+  // Toggling readOnly on Account ID emits [readonly=true] instead of empty []
+  await page.evaluate(() => { document.getElementById('aid').readOnly = true; });
+  const diffRoTrue = await client.callTool({ name: 'browser_snapshot_diff', arguments: { format: 'compact' } });
+  assert.notEqual(diffRoTrue.isError, true);
+  assert.match(diffRoTrue.structuredContent.compact, /~ @r[a-f0-9]+_e0_\d+ textbox "Account ID" \[readonly=true\]/);
+  assert.equal(diffRoTrue.structuredContent.compact.includes('[]'), false);
+
+  // Toggling readOnly back to false + adding/removing links emits [readonly=false] and zero href URLs
+  await page.evaluate(() => {
+    document.getElementById('aid').readOnly = false;
+    document.getElementById('status').textContent = 'Account ID unlocked.';
+    document.getElementById('link1').closest('tr').remove();
+    const tr = document.createElement('tr');
+    tr.innerHTML = '<td><a id="link3" href="https://example.test/items/3">Item Three</a></td>';
+    document.querySelector('tbody').appendChild(tr);
+  });
+  const diffInc = await client.callTool({ name: 'browser_snapshot_diff', arguments: { format: 'compact' } });
+  assert.notEqual(diffInc.isError, true);
+  const incText = diffInc.structuredContent.compact;
+  assert.match(incText, /~ @r[a-f0-9]+_e0_\d+ textbox "Account ID" \[readonly=false\]/);
+  assert.equal(incText.includes('https://example.test/items/'), false, 'incremental diff must not leak added or removed href URLs');
+  assert.match(incText, /\+ @r[a-f0-9]+_e0_\d+ link "Item Three"/);
+  assert.match(incText, /- link "Item One"/);
+  assert.ok(incText.includes('+text: Account ID unlocked.'));
+  assert.ok(incText.includes('-text: All fields editable.'));
+});
+
 test('take_screenshot annotate overlays Set-of-Marks badges, cleans up DOM, and ifChanged skips duplicate image bytes', async t => {
   const browser = await fixtureBrowser();
   const context = await browser.newContext();

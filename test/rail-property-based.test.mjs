@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test, { describe } from 'node:test';
-import { formatCompactSnapshot } from '../dist/compact.js';
+import { formatCompactDiff, formatCompactSnapshot } from '../dist/compact.js';
+import { diffSnapshots } from '../dist/snapshot-diff.js';
 import { redactSecrets, redactString } from '../dist/redact.js';
 import { policyDenies } from '../dist/redirect-guard.js';
 import { evaluateSafetyPolicy, globToRegExp, matchesAllowedDomain } from '../dist/safety-policy.js';
@@ -388,6 +389,160 @@ describe('Deterministic property-based rails (PBT)', () => {
       const publicCdn = `https://cdn-${randomAlphaNum(rng, 3, 6).toLowerCase()}.example.net/${randomAlphaNum(rng, 3, 8)}.js`;
       assert.equal(policyDenies(policy, { url: publicCdn, method: 'GET', isNavigation: false }), undefined);
       assert.ok(policyDenies(strictPolicy, { url: publicCdn, method: 'GET', isNavigation: false }));
+    }
+  });
+
+  test('PBT: formatCompactDiff never renders empty [] brackets on changedElements and reports readOnly transitions (150 cases)', () => {
+    const rng = createRng(0x52454144 ^ 0x44494646);
+    const makeSnap = (id, elements) => ({
+      id,
+      url: 'https://app.example.test/form',
+      title: 'Form',
+      truncated: false,
+      truncatedElements: false,
+      truncatedTexts: false,
+      scroll: { y: 0, maxY: 0, height: 600 },
+      elements,
+      texts: [],
+    });
+    for (let i = 0; i < 150; i += 1) {
+      const roBefore = i % 2 === 0;
+      const roAfter = !roBefore;
+      const beforeEl = {
+        id: `r000000000001_e0_0`,
+        frame: 0,
+        role: 'textbox',
+        name: `Account ID ${i}`,
+        context: '',
+        tag: 'input',
+        inputType: 'text',
+        disabled: rng() < 0.3,
+        readOnly: roBefore,
+        fillable: true,
+        filled: rng() < 0.3,
+        checked: rng() < 0.2 ? true : undefined,
+        expanded: rng() < 0.2 ? false : undefined,
+      };
+      // Half the iterations toggle ONLY readOnly; the other half toggle readOnly plus random other flags
+      const afterEl = {
+        ...beforeEl,
+        id: `r000000000002_e0_0`,
+        readOnly: roAfter,
+        ...(i % 3 === 0 ? { disabled: !beforeEl.disabled } : {}),
+        ...(i % 5 === 0 ? { filled: !beforeEl.filled } : {}),
+      };
+      const diff = diffSnapshots(makeSnap('s1', [beforeEl]), makeSnap('s2', [afterEl]));
+      assert.equal(diff.changedElements.length, 1);
+      const out = formatCompactDiff(diff);
+      const changeLines = out.compact.split('\n').filter(line => line.startsWith('~ '));
+      assert.equal(changeLines.length, 1, `iteration ${i}: expected 1 change line`);
+      assert.equal(changeLines[0].endsWith(' []'), false, `iteration ${i}: must never emit empty [] brackets`);
+      assert.ok(
+        changeLines[0].includes(`readonly=${roAfter}`),
+        `iteration ${i}: expected readonly=${roAfter} in "${changeLines[0]}"`,
+      );
+    }
+  });
+
+  test('PBT: formatCompactDiff filters href/attribute URLs before slicing and formatCompactSnapshot deduplicates controls and matching name= flags (150 cases)', () => {
+    const rng = createRng(0x48524546);
+    for (let i = 0; i < 150; i += 1) {
+      const slug = randomAlphaNum(rng, 4, 10);
+      const removedHref = `https://app.example.test/old/${slug}`;
+      const addedHref = `https://app.example.test/new/${slug}`;
+      const removedVisible = `Removed status ${slug}`;
+      const addedVisible = `Added status ${slug}`;
+      const fillerHrefs = Array.from({ length: 35 }, (_, idx) => ({
+        id: `h${idx}`,
+        frame: 0,
+        role: 'link',
+        text: `https://app.example.test/filler/${slug}/${idx}`,
+        context: '',
+        attribute: 'href',
+      }));
+      const prevSnap = {
+        id: `p-${i}`,
+        url: 'https://app.example.test/table',
+        title: 'Table',
+        truncated: false,
+        truncatedElements: false,
+        truncatedTexts: false,
+        scroll: { y: 0, maxY: 0, height: 600 },
+        elements: [],
+        texts: [
+          ...fillerHrefs.slice(0, 25),
+          { id: 'hr', frame: 0, role: 'link', text: removedHref, context: '', attribute: 'href' },
+          { id: 'vr', frame: 0, role: 'paragraph', text: removedVisible, context: '' },
+        ],
+      };
+      const currSnap = {
+        ...prevSnap,
+        id: `c-${i}`,
+        elements: [
+          {
+            id: `r00000000000a_e0_0`,
+            frame: 0,
+            role: 'textbox',
+            name: 'First Name',
+            fieldName: pick(rng, ['first_name', 'first-name', 'First Name', 'firstName']),
+            context: '',
+            tag: 'input',
+            inputType: 'text',
+            disabled: false,
+            readOnly: false,
+            fillable: true,
+          },
+          {
+            id: `r00000000000a_e0_1`,
+            frame: 0,
+            role: 'textbox',
+            name: 'Contact Email',
+            fieldName: 'user_email',
+            context: '',
+            tag: 'input',
+            inputType: 'email',
+            disabled: false,
+            readOnly: false,
+            fillable: true,
+          },
+          {
+            id: `r00000000000a_e0_2`,
+            frame: 0,
+            role: 'button',
+            name: `Save ${slug}`,
+            context: '',
+            tag: 'button',
+            inputType: '',
+            disabled: false,
+            readOnly: false,
+            fillable: false,
+          },
+        ],
+        texts: [
+          ...fillerHrefs,
+          { id: 'ha', frame: 0, role: 'link', text: addedHref, context: '', attribute: 'href' },
+          { id: 'dup', frame: 0, role: 'button', text: `  save   ${slug}  `, context: '' },
+          { id: 'va', frame: 0, role: 'paragraph', text: addedVisible, context: '' },
+        ],
+      };
+
+      const initialDiff = formatCompactDiff(diffSnapshots(undefined, currSnap));
+      assert.equal(initialDiff.compact.includes(addedHref), false, `iteration ${i}: initial diff leaked href`);
+      assert.equal(initialDiff.compact.includes('/filler/'), false, `iteration ${i}: initial diff leaked filler href`);
+      assert.ok(initialDiff.compact.includes(`+text: ${addedVisible}`), `iteration ${i}: initial diff dropped visible text behind hrefs`);
+
+      const incDiff = formatCompactDiff(diffSnapshots(prevSnap, currSnap));
+      assert.equal(incDiff.compact.includes(addedHref), false, `iteration ${i}: incremental diff leaked added href`);
+      assert.equal(incDiff.compact.includes(removedHref), false, `iteration ${i}: incremental diff leaked removed href`);
+      assert.ok(incDiff.compact.includes(`+text: ${addedVisible}`), `iteration ${i}: incremental diff missing added visible text`);
+      assert.ok(incDiff.compact.includes(`-text: ${removedVisible}`), `iteration ${i}: incremental diff missing removed visible text`);
+
+      const snapOut = formatCompactSnapshot(currSnap);
+      assert.equal(snapOut.compact.includes('name=first'), false, `iteration ${i}: redundant matching name= flag emitted`);
+      assert.ok(snapOut.compact.includes('name=user_email'), `iteration ${i}: non-matching name= flag must be preserved`);
+      const textSection = snapOut.compact.split('## Text\n')[1] ?? '';
+      assert.equal(textSection.toLowerCase().includes(`save ${slug.toLowerCase()}`), false, `iteration ${i}: duplicate control label leaked into ## Text`);
+      assert.ok(textSection.includes(addedVisible), `iteration ${i}: non-duplicate visible text missing from ## Text`);
     }
   });
 
