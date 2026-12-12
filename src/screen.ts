@@ -8,7 +8,7 @@ import type { BrowserLaunchOptions, OperationContext } from './types.js';
 import { version } from './version.js';
 
 const required = (message: string) => ({ error: (issue: { input?: unknown }) => issue.input === undefined ? message : undefined });
-export const captureSchema = z.object({ frames: z.number().int().min(1).max(10), intervalMs: z.number().int().min(20).max(1000) }).strict();
+export const captureSchema = z.object({ frames: z.number().int().min(1).max(10).describe('Number of chronological viewport frames to capture (1-10).'), intervalMs: z.number().int().min(20).max(1000).describe('Delay in milliseconds between captured frames (20-1000).') }).strict();
 const capture = captureSchema.optional();
 const observationId = z.string(required('Required for this action. Use the observationId from the latest screen result.')).min(1);
 const observed = { observationId, capture };
