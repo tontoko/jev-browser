@@ -46,6 +46,17 @@ export interface TextEvidence {
   truncated?: boolean;
 }
 export interface RecordEvidence { id: string; frame: number; context: string; textIds: string[]; parentId?: string; readOnly?: boolean }
+export interface ScrollContainerInfo {
+  id: string;
+  frame: number;
+  role: string;
+  name: string;
+  context: string;
+  tag?: string;
+  y: number;
+  maxY: number;
+  height: number;
+}
 export interface Snapshot {
   records?: RecordEvidence[];
   recordInventoryComplete?: boolean;
@@ -59,6 +70,7 @@ export interface Snapshot {
   truncatedElements: boolean;
   truncatedTexts: boolean;
   scroll: { y: number; maxY: number; height: number };
+  scrollContainers?: ScrollContainerInfo[];
 }
 export type ActionKind = 'click' | 'fill' | 'check' | 'uncheck' | 'select' | 'deselect' | 'press' | 'scroll' | 'hover' | 'dialog';
 export interface GroundedAction {

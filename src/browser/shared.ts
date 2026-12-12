@@ -77,7 +77,7 @@ const OBSERVATION_HARD_LIMITS: Readonly<Limits> = Object.freeze({
   maxTexts: 2000,
   maxCandidates: 2000,
 });
-export const elementRef = /^r[0-9a-f]+_e[0-9]+_[0-9]+$/;
+export const elementRef = /^r[0-9a-f]+_[es][0-9]+_[0-9]+$/;
 export const viewKeys = ['maxElements', 'maxTexts', 'maxCandidates', 'exclude'] as const;
 
 export const json = (value: object): Record<string, DecisionJson> =>

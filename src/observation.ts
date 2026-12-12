@@ -3,7 +3,7 @@ import { getNodeRuntime } from './browser/runtime-adapters.js';
 import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import type { ElementHandle, JSHandle, Page, Frame, Locator } from 'playwright-core';
-import type { Snapshot, ElementInfo, SemanticEvidence, SemanticLocatorProperty } from './types.js';
+import type { Snapshot, ElementInfo, ScrollContainerInfo, SemanticEvidence, SemanticLocatorProperty } from './types.js';
 import { BrowserError, browserError, sanitizePublicUrl, type BrowserErrorCode } from './errors.js';
 import type * as DOM from './dom.js';
 
@@ -70,6 +70,8 @@ export interface Captured {
   textRefs?: Map<string, { frame: Frame; handle: ElementHandle<Element>; kind: DOM.SemanticTextKind }>;
   rawURL: string;
   changeKeys: Record<number, string>;
+  scoped?: boolean;
+  windowScroll?: Snapshot['scroll'];
   dispose(): Promise<void>;
 }
 /** A resolved caller ref used as an observation root. The handle is owned by the caller and stays valid for the operation. */
@@ -119,6 +121,8 @@ async function captureOnce(page: Page, options: CaptureOptions): Promise<Capture
     truncated: false, truncatedElements: false, truncatedTexts: false, recordInventoryComplete:true,
     scroll,
   };
+  const scrollContainers: ScrollContainerInfo[] = [];
+  let scopeRootScroll: Snapshot['scroll'] | undefined;
   let scopeFound = false;
   // Selection roots belong to the caller and may be released before this capture is; keep our own handles to the same elements.
   let selection = options.selection;
@@ -143,27 +147,31 @@ async function captureOnce(page: Page, options: CaptureOptions): Promise<Capture
       if (installedFrames.get(frame) !== frameURL) await ensureDom(frame);
       const observe = domCallOrNull('args', `return JevDOM.observe(${JSON.stringify(frameOptions)}, args.roots, args.recordRoots, args.excluded);`) as (args: { roots?: Element[]; recordRoots?: Element[]; excluded?: Element[] }) => ReturnType<typeof DOM.observe> | null;
       let result = await frame.evaluateHandle(observe, { roots, recordRoots, excluded });
-      let [observed, nodes, textNodes] = await Promise.all([
-        result.evaluate(r => r === null ? null : ({ elements: r.elements, texts: r.texts, textKinds: r.textKinds, records: r.records, recordInventoryComplete: r.recordInventoryComplete, busy: r.busy, changeKey: r.changeKey, truncatedElements: r.truncatedElements, truncatedTexts: r.truncatedTexts })),
+      let [observed, nodes, textNodes, scrollNodes] = await Promise.all([
+        result.evaluate(r => r === null ? null : ({ elements: r.elements, texts: r.texts, textKinds: r.textKinds, records: r.records, scrollContainers: r.scrollContainers, recordInventoryComplete: r.recordInventoryComplete, busy: r.busy, changeKey: r.changeKey, truncatedElements: r.truncatedElements, truncatedTexts: r.truncatedTexts })),
         result.getProperty('nodes').catch(() => undefined),
         options.semanticRefs ? result.getProperty('textNodes').catch(() => undefined) : Promise.resolve(undefined),
+        result.getProperty('scrollNodes').catch(() => undefined),
       ]);
-      if (observed === null || !nodes) {
-        await Promise.allSettled([result.dispose(), nodes?.dispose(), textNodes?.dispose()]);
+      if (observed === null || !nodes || !scrollNodes) {
+        await Promise.allSettled([result.dispose(), nodes?.dispose(), textNodes?.dispose(), scrollNodes?.dispose()]);
         await installDom(frame);
         result = await frame.evaluateHandle(observe, { roots, recordRoots, excluded });
-        [observed, nodes, textNodes] = await Promise.all([
-          result.evaluate(r => ({ elements: r!.elements, texts: r!.texts, textKinds: r!.textKinds, records: r!.records, recordInventoryComplete: r!.recordInventoryComplete, busy: r!.busy, changeKey: r!.changeKey, truncatedElements: r!.truncatedElements, truncatedTexts: r!.truncatedTexts })),
+        [observed, nodes, textNodes, scrollNodes] = await Promise.all([
+          result.evaluate(r => ({ elements: r!.elements, texts: r!.texts, textKinds: r!.textKinds, records: r!.records, scrollContainers: r!.scrollContainers, recordInventoryComplete: r!.recordInventoryComplete, busy: r!.busy, changeKey: r!.changeKey, truncatedElements: r!.truncatedElements, truncatedTexts: r!.truncatedTexts })),
           result.getProperty('nodes'),
           options.semanticRefs ? result.getProperty('textNodes') : Promise.resolve(undefined),
+          result.getProperty('scrollNodes'),
         ]);
       }
       owned.push(result);
       owned.push(nodes);
+      owned.push(scrollNodes);
       if (textNodes) owned.push(textNodes);
-      const [properties, textProperties] = await Promise.all([
+      const [properties, textProperties, scrollProperties] = await Promise.all([
         nodes.getProperties(),
         textNodes ? textNodes.getProperties() : Promise.resolve(new Map<string, JSHandle>()),
+        scrollNodes.getProperties(),
       ]);
       scopeFound ||= !!roots?.length;
       changeKeys[frameIndex] = observed.changeKey;
@@ -179,6 +187,38 @@ async function captureOnce(page: Page, options: CaptureOptions): Promise<Capture
         const info = { ...description.info, ...(description.info.formId ? { formId: `${frameIndex}:${description.info.formId}` } : {}), id, frame: frameIndex };
         data.elements.push(info);
         refs.set(id, { frame, handle: element as ElementHandle<Element>, signature: description.signature, info });
+      }
+      for (const [index, handle] of scrollProperties) {
+        owned.push(handle);
+        const container = observed.scrollContainers[Number(index)];
+        const element = handle.asElement();
+        if (!element || !container) continue;
+        const id = `r${data.id.replaceAll('-', '').slice(0, 12)}_s${frameIndex}_${index}`;
+        const info: ElementInfo = {
+          ...container.description.info,
+          role: container.role,
+          name: container.name,
+          context: container.context,
+          ...(container.description.info.formId ? { formId: `${frameIndex}:${container.description.info.formId}` } : {}),
+          id,
+          frame: frameIndex,
+        };
+        refs.set(id, { frame, handle: element as ElementHandle<Element>, signature: container.description.signature, info });
+        const summary: ScrollContainerInfo = {
+          id,
+          frame: frameIndex,
+          role: container.role,
+          name: container.name,
+          context: container.context,
+          tag: container.tag,
+          y: container.y,
+          maxY: container.maxY,
+          height: container.height,
+        };
+        scrollContainers.push(summary);
+        if (container.isScopeRoot && !scopeRootScroll) {
+          scopeRootScroll = { y: container.y, maxY: container.maxY, height: container.height };
+        }
       }
       for (const [index, handle] of textProperties) {
         owned.push(handle);
@@ -201,12 +241,20 @@ async function captureOnce(page: Page, options: CaptureOptions): Promise<Capture
         throw error;
       });
     }
+    if (scrollContainers.length) data.scrollContainers = scrollContainers;
+    const isScoped = Boolean(options.scope || options.selection);
+    if (scopeRootScroll) {
+      data.scroll = scopeRootScroll;
+    } else if (scrollContainers.length && (scroll.maxY === 0 || (isScoped && scrollContainers.length === 1))) {
+      const primary = scrollContainers[0]!;
+      data.scroll = { y: primary.y, maxY: primary.maxY, height: primary.height };
+    }
     data.truncated = data.truncatedElements || data.truncatedTexts;
     options.signal?.throwIfAborted();
     if (page.url() !== rawURL) throw new BrowserError('STALE_SNAPSHOT', 'Page navigated while it was being observed. Observe again.', { retryable: true });
     if (options.requireScope && options.scope && !scopeFound) throw new BrowserError('SCOPE_NOT_FOUND', 'The observation scope matched no element. Check the selector, or wait for that region to appear.');
     const retained = selection;
-    return { page, frames, data, refs, textRefs, rawURL, changeKeys, dispose,
+    return { page, frames, data, refs, textRefs, rawURL, changeKeys, scoped: isScoped, windowScroll: scroll, dispose,
       reread: () => capture(page, { ...options, ...(retained ? { selection: retained } : {}), requireScope: false }) };
   } catch (error) { await dispose(); throw error; }
 }

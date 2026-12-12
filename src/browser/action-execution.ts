@@ -5,6 +5,7 @@ import {
   actionDescription,
   inputBindings,
   modelElement,
+  modelScrollContainer,
   modelTexts,
   resolveSelectChoice,
 } from '../actions.js';
@@ -81,7 +82,10 @@ export async function chooseActionOp(
     if (observed.data.truncatedElements) {
       throw new BrowserError('OBSERVATION_LIMIT', 'Action observation was truncated. Narrow scope or raise maxElements.');
     }
-    const actions = actionCandidates(observed.data, values, view.maxCandidates);
+    const actions = actionCandidates(observed.data, values, view.maxCandidates, {
+      scoped: observed.scoped,
+      windowScroll: observed.windowScroll,
+    });
     if (!actions.size && !allowDone) return null;
     const criteria: Record<string, DecisionState> = {};
     for (const [id, action] of actions) criteria[id] = json(actionDescription(action));
@@ -97,6 +101,9 @@ export async function chooseActionOp(
           title: observed.data.title,
           texts: modelTexts(observed.data.texts),
           elements: observed.data.elements.map(modelElement),
+          ...(observed.data.scrollContainers?.length
+            ? { scrollContainers: observed.data.scrollContainers.map(modelScrollContainer) }
+            : {}),
         },
         inputs,
         history,
@@ -170,6 +177,13 @@ export async function executeCapturedOp(
   if (action.target && !ref) throw new BrowserError('STALE_TARGET', 'The observed target is no longer available.');
   if (ref) await verifyCapturedTarget(host.page(), captured, ref, operation.signal);
   const target = action.target ? { ref: action.target.id, element: action.target.name, frame: action.target.frame } : {};
+  const scrollHeight =
+    action.kind === 'scroll'
+      ? action.target
+        ? (captured.data.scrollContainers?.find(c => c.id === action.target!.id)?.height ?? captured.data.scroll.height)
+        : (captured.windowScroll?.height ?? captured.data.scroll.height)
+      : 0;
+  const scrollDeltaY = scrollHeight * (action.direction === 'down' ? 0.8 : -0.8);
   let command: NativeCommand;
   switch (action.kind) {
     case 'click':
@@ -207,7 +221,8 @@ export async function executeCapturedOp(
       command = {
         command: 'mouse',
         action: 'wheel',
-        deltaY: captured.data.scroll.height * (action.direction === 'down' ? 0.8 : -0.8),
+        ...(action.target ? { ref: action.target.id, frame: action.target.frame } : {}),
+        deltaY: scrollDeltaY,
       };
       break;
   }
@@ -240,10 +255,12 @@ export async function executeCapturedOp(
         ? await host.nativeBrowser.execute(parsed, op())
         : action.kind === 'scroll'
           ? await host.nativeBrowser.action(() =>
-              host.page().evaluate(
-                top => window.scrollBy({ top, behavior: 'instant' }),
-                captured.data.scroll.height * (action.direction === 'down' ? 0.8 : -0.8),
-              ),
+              ref
+                ? ref.handle.evaluate((el, top) => el.scrollBy({ top, behavior: 'instant' }), scrollDeltaY)
+                : host.page().evaluate(
+                    top => window.scrollBy({ top, behavior: 'instant' }),
+                    scrollDeltaY,
+                  ),
             )
           : await host.nativeBrowser.executeResolved(parsed, ref!.handle, op());
     if (outcome.status === 'dialog') {
