@@ -230,7 +230,7 @@ export async function attemptTrajectoryReplay(
   const inputs = options.values ? flattenInputs(options.values) : [];
   const inputsMap = new Map(inputs.map(input => [input.path, input]));
   const quoted = inputs.length ? {} : inputBindings(instruction).values;
-  const settleMs = Math.max(500, Math.min(options.settleTimeoutMs ?? 2000, 10_000));
+  const settleMs = Math.max(1, Math.min(options.settleTimeoutMs ?? 2000, 10_000));
   const replayedSteps: ActResult[] = [];
   const appliedInputPaths = new Set<string>();
   let repairedSteps = 0;
@@ -240,6 +240,12 @@ export async function attemptTrajectoryReplay(
   const captures = new Set<Captured>();
 
   let reusableCapture: Captured | undefined;
+  const releaseCapture = async (item: Captured | undefined): Promise<void> => {
+    if (!item || item === reusableCapture) return;
+    if (captures.delete(item)) {
+      await item.dispose().catch(() => undefined);
+    }
+  };
   const formInputKinds = new Set<ActionKind>(['fill', 'check', 'uncheck', 'select', 'deselect']);
   try {
     for (let i = 0; i < record.steps.length; i++) {
@@ -263,8 +269,13 @@ export async function attemptTrajectoryReplay(
       }
 
       if (!captured) {
+        let stableStateKey: string | undefined;
         for (let pollAttempt = 0; ; pollAttempt++) {
           host.operation().signal.throwIfAborted();
+          if (captured) {
+            await releaseCapture(captured);
+            captured = undefined;
+          }
           captured = await host.capture();
           captures.add(captured);
           if (!step.locator) break;
@@ -274,9 +285,17 @@ export async function attemptTrajectoryReplay(
             target = matchSemanticElement(captured.data, step.locator, normalizeOptions);
             if (target) break;
           }
+          const hasChangeKeys = Boolean(captured.changeKeys && Object.keys(captured.changeKeys).length > 0);
+          if (routeMatches && !captured.data.busy && hasChangeKeys) {
+            const stateKey = JSON.stringify({ url: captured.data.url, changeKeys: captured.changeKeys });
+            if (stateKey === stableStateKey) break;
+            stableStateKey = stateKey;
+          } else {
+            stableStateKey = undefined;
+          }
           if (performance.now() >= deadline) break;
           const waitMs = pollIntervals[Math.min(pollAttempt, pollIntervals.length - 1)]!;
-          await delay(Math.min(waitMs, Math.max(10, deadline - performance.now())), undefined, { signal: host.operation().signal });
+          await delay(Math.min(waitMs, Math.max(1, deadline - performance.now())), undefined, { signal: host.operation().signal });
         }
       }
 
@@ -329,7 +348,10 @@ export async function attemptTrajectoryReplay(
       try {
         const result = await host.perform(plan, captured, built.values, () => undefined);
         replayedSteps.push(result);
+        const prevReusable = reusableCapture;
         reusableCapture = formInputKinds.has(step.kind) ? captured : undefined;
+        await releaseCapture(prevReusable);
+        await releaseCapture(captured);
         if (step.valueKey !== undefined && inputsMap.has(step.valueKey)) appliedInputPaths.add(step.valueKey);
         if (result.status === 'dialog') {
           return fail(i);
