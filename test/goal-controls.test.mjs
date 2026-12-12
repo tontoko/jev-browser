@@ -2,6 +2,7 @@ import {test,before,after} from 'node:test';
 import assert from 'node:assert/strict';
 import {fixtureBrowser,select} from './helpers.mjs';
 import {JevBrowser} from '../dist/index.js';
+import {inspectCommitForm} from '../dist/bindings.js';
 import {goalFixture,formEngine} from './goal-fixture.mjs';
 let browser;
 before(async()=>{browser=await fixtureBrowser();});
@@ -120,4 +121,131 @@ test('goal controls: pending primary validation blocks confirmation-field writes
   const result=await core.run('Enter the email, confirm it and Save.',{values:{email:'invalid-confirmation@example.invalid'}});
   assert.equal(result.reason,'validation');assert.equal(attempts.length,0);
   assert.equal(await page.locator('input[name="/emailConfirmation"]').inputValue(),'');
+});
+
+test('goal controls: multi-field required forms batch commit pre-check to O(frames) evaluations',async t=>{
+  async function measureCommitEvals(fieldCount){
+    const fields=Array.from({length:fieldCount},(_,i)=>({path:`/f${i}`,label:`Field ${i}`}));
+    const values=Object.fromEntries(fields.map((_,i)=>[`f${i}`,`val-${i}`]));
+    const {core,page,records,attempts}=await opened(t,fields);
+    const probe=await page.locator('form').elementHandle();
+    let proto=Object.getPrototypeOf(probe);
+    while(proto&&!Object.hasOwn(proto,'evaluate'))proto=Object.getPrototypeOf(proto);
+    const origEvaluate=proto.evaluate;
+    let commitFormEvals=0,readControlEvals=0,pairwiseEvals=0;
+    proto.evaluate=function(...args){
+      const payload=args[1];
+      if(payload&&typeof payload==='object'&&Array.isArray(payload.form)&&Array.isArray(payload.controls)){
+        if(payload.form.length>0)commitFormEvals++;
+        else if(payload.boundCount===0)readControlEvals++;
+      }
+      if(typeof args[0]==='function'&&String(args[0]).includes('node === other'))pairwiseEvals++;
+      return origEvaluate.apply(this,args);
+    };
+    try{
+      const result=await core.run('Fill all fields and Save.',{values});
+      assert.equal(result.status,'complete',JSON.stringify(result));
+      assert.equal(attempts.length,1);
+      for(let i=0;i<fieldCount;i++)assert.equal(records[0][`/f${i}`],`val-${i}`);
+      return {commitFormEvals,readControlEvals,pairwiseEvals};
+    }finally{
+      proto.evaluate=origEvaluate;
+      await probe.dispose();
+    }
+  }
+  const small=await measureCommitEvals(4);
+  const large=await measureCommitEvals(10);
+  assert.equal(small.pairwiseEvals,0);
+  assert.equal(large.pairwiseEvals,0);
+  // Single-frame commit pre-check runs exactly one batched form evaluation regardless of field count,
+  // and skips redundant post-repeat readControl passes (only pre-fill and post-fill readControl run).
+  assert.equal(small.commitFormEvals,1);
+  assert.equal(large.commitFormEvals,1);
+  assert.equal(small.readControlEvals,8);
+  assert.equal(large.readControlEvals,20);
+});
+
+test('goal controls: post-repeat busy form settles and catches ARIA validation error in batched pass',async t=>{
+  const {core,page,attempts}=await opened(t,[email,{path:'/emailConfirmation',label:'Confirm email',type:'email'}],{engine:decisions({reuse:true})});
+  await page.locator('input[name="/emailConfirmation"]').evaluate(input=>input.addEventListener('input',()=>{
+    const primary=input.form.querySelector('input[name="/email"]');
+    input.form.setAttribute('aria-busy','true');
+    setTimeout(()=>{primary.setAttribute('aria-invalid','true');input.form?.removeAttribute('aria-busy');},200);
+  },{once:true}));
+  const result=await core.run('Enter the email, confirm it and Save.',{values:{email:'repeat-invalid@example.invalid'}});
+  assert.equal(result.status,'stopped');assert.equal(result.reason,'validation');assert.equal(attempts.length,0);
+});
+
+test('goal controls: cross-frame required controls are isolated from the main form commit pre-check',async t=>{
+  let askedReuse=false;
+  const base=decisions();
+  const spyEngine={async decide(request,options){
+    if(Object.keys(request.questions).some(key=>key.startsWith('reuse_')))askedReuse=true;
+    return base.decide(request,options);
+  }};
+  const {core,page,records,attempts}=await opened(t,[email],{engine:spyEngine});
+  await page.evaluate(()=>{
+    const iframe=document.createElement('iframe');
+    iframe.srcdoc='<form><label>Other frame<input name="/other" required></label></form>';
+    document.body.append(iframe);
+  });
+  await page.frameLocator('iframe').locator('input[name="/other"]').waitFor();
+  const result=await core.run('Fill the supplied email and Save.',{values:{email:'cross-frame@example.invalid'}});
+  assert.equal(result.status,'complete',JSON.stringify(result));
+  assert.equal(askedReuse,false,'Required controls in another frame must not trigger reuse questions for the main form.');
+  assert.equal(attempts.length,1);
+  assert.equal(records[0]['/email'],'cross-frame@example.invalid');
+});
+
+test('goal controls: inspectCommitForm isolates frames and falls back cleanly on disposed handles',async t=>{
+  const page=await browser.newPage();
+  t.after(async()=>{await page.close();});
+  await page.setContent(`
+    <form id="main">
+      <input id="a" value="alpha" required>
+      <input id="b" value="beta" required>
+      <input id="c" value="" required>
+    </form>
+    <iframe srcdoc='<form id="sub"><input id="sub-bound" value="gamma" required><input id="sub-req" value="" required></form>'></iframe>
+  `);
+  await page.frameLocator('iframe').locator('#sub-bound').waitFor();
+  const mainFrame=page.mainFrame();
+  const childFrame=page.frames().find(frame=>frame!==mainFrame);
+  const toRef=(frame,handle)=>({frame,handle,signature:'',info:{}});
+  const formRef=toRef(mainFrame,await mainFrame.locator('#main').elementHandle());
+  const aRef=toRef(mainFrame,await mainFrame.locator('#a').elementHandle());
+  const bRef=toRef(mainFrame,await mainFrame.locator('#b').elementHandle());
+  const cRef=toRef(mainFrame,await mainFrame.locator('#c').elementHandle());
+  const subBoundRef=toRef(childFrame,await childFrame.locator('#sub-bound').elementHandle());
+  const subReqRef=toRef(childFrame,await childFrame.locator('#sub-req').elementHandle());
+  t.after(async()=>{
+    for(const ref of [formRef,aRef,bRef,cRef,subBoundRef,subReqRef])await ref.handle.dispose().catch(()=>{});
+  });
+
+  const normal=await inspectCommitForm({
+    form:formRef,
+    bound:[aRef,bRef,subBoundRef],
+    required:[aRef,cRef,subReqRef],
+  });
+  assert.equal(normal.formBusy,false);
+  assert.equal(normal.formValid,false);
+  assert.equal(normal.states.get(aRef)?.value,'alpha');
+  assert.equal(normal.states.get(bRef)?.value,'beta');
+  assert.equal(normal.states.get(subBoundRef)?.value,'gamma');
+  // Only #c (index 1) is unbound in main form; #a is bound and #sub-req is in another frame.
+  assert.deepEqual(normal.unboundIndices,[1]);
+
+  // Disposing one handle in the main frame batch falls back safely without losing other controls.
+  await bRef.handle.dispose();
+  const degraded=await inspectCommitForm({
+    form:formRef,
+    bound:[aRef,bRef,subBoundRef],
+    required:[aRef,cRef,subReqRef],
+  });
+  assert.equal(degraded.formBusy,false);
+  assert.equal(degraded.formValid,false);
+  assert.equal(degraded.states.get(aRef)?.value,'alpha');
+  assert.equal(degraded.states.get(bRef),undefined);
+  assert.equal(degraded.states.get(subBoundRef)?.value,'gamma');
+  assert.deepEqual(degraded.unboundIndices,[1]);
 });
