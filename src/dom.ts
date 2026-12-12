@@ -1,5 +1,6 @@
 // Bundled once for evaluation in a frame. It contains no model-generated code.
 import { computeAccessibleName, getRole, isInaccessible } from 'dom-accessibility-api';
+import { detectVirtualization, parsePositiveAriaInt } from './dom-virtual.js';
 
 const normalize = (text: string | null | undefined) => (text ?? '').replace(/\s+/g, ' ').trim();
 function inert(el: Element): boolean {
@@ -208,9 +209,73 @@ export function observe(options: { maxElements: number; maxTexts: number; maxHre
   const recordNodes = (explicitRecords ?? [...visited].filter(el => el.matches('tbody tr,[role="row"],li,[role="listitem"],article'))).filter(el => visited.has(el) && visible(el));
   const records = recordNodes.map((el, index) => {
     const parent = recordNodes.findIndex(other => other !== el && other.contains(el) && !recordNodes.some(between => between !== other && between !== el && other.contains(between) && between.contains(el)));
-    return { index, parent: parent < 0 ? undefined : parent, readOnly: !el.matches('form,input,textarea,select,[contenteditable="true"]') && !el.querySelector('input,textarea,select,[contenteditable="true"]'), context: normalize(contextText(el)).slice(0, 1000), texts: textNodes.flatMap((node, i) => el === node || el.contains(node) ? [i] : []) };
+    const posInSet = parsePositiveAriaInt(el.getAttribute('aria-posinset'));
+    const rowIndex = parsePositiveAriaInt(el.getAttribute('aria-rowindex'));
+    return {
+      index,
+      parent: parent < 0 ? undefined : parent,
+      readOnly: !el.matches('form,input,textarea,select,[contenteditable="true"]') && !el.querySelector('input,textarea,select,[contenteditable="true"]'),
+      context: normalize(contextText(el)).slice(0, 1000),
+      texts: textNodes.flatMap((node, i) => el === node || el.contains(node) ? [i] : []),
+      ...(posInSet !== undefined ? { posInSet } : {}),
+      ...(rowIndex !== undefined ? { rowIndex } : {}),
+    };
   });
-  return { nodes, textNodes, textKinds, elements, texts, records, recordInventoryComplete:scanned<=6000, truncatedElements, truncatedTexts, changeKey: singlePassChange ? JSON.stringify(changeParts) : String(progressChanged(undefined, scopedRoots?.length ? scopedRoots : undefined)), busy: !!document.querySelector('[aria-busy="true"]') };
+  const virtualized = detectVirtualization(visited, recordNodes, textNodes).virtualized;
+  return { nodes, textNodes, textKinds, elements, texts, records, recordInventoryComplete: scanned <= 6000 && !virtualized, truncatedElements, truncatedTexts, changeKey: singlePassChange ? JSON.stringify(changeParts) : String(progressChanged(undefined, scopedRoots?.length ? scopedRoots : undefined)), busy: !!document.querySelector('[aria-busy="true"]') };
+}
+
+/** Return detected virtualized scrollable containers in the current scope for bounded scroll-sweep extraction. */
+export function virtualContainers(scopedRoots?: Element[], explicitRecords?: Element[], excludedRoots?: Element[]) {
+  const roots: (Element | Document | ShadowRoot)[] = scopedRoots ? [...scopedRoots] : [document];
+  const visited = new Set<Element>();
+  const textNodes: Element[] = [];
+  let scanned = 0;
+  for (let r = 0; r < roots.length; r++) {
+    const root = roots[r]!;
+    const candidates = root instanceof Element ? [root, ...root.querySelectorAll('*')] : Array.from(root.querySelectorAll('*'));
+    for (const el of candidates) {
+      if (visited.has(el)) continue;
+      if (excludedRoots?.length && withinSemanticRoots(el, excludedRoots)) continue;
+      visited.add(el);
+      if (++scanned > 6000) break;
+      if (el.shadowRoot) roots.push(el.shadowRoot);
+      if (['SCRIPT','STYLE','NOSCRIPT','TEMPLATE','HEAD','META','TITLE','LINK'].includes(el.tagName) || !visible(el)) continue;
+      if (observedText(el, getRole(el) ?? '') !== undefined) textNodes.push(el);
+    }
+    if (scanned > 6000) break;
+  }
+  const recordNodes = (explicitRecords ?? [...visited].filter(el => el.matches('tbody tr,[role="row"],li,[role="listitem"],article'))).filter(el => visited.has(el) && visible(el));
+  const detected = detectVirtualization(visited, recordNodes, textNodes);
+  return { containers: detected.containers, declaredTotal: detected.declaredTotal };
+}
+
+/** Bounded read-only lookup inside the captured scope for connected visible actionable nodes matching an exact target signature. */
+export function findBySignature(signature: string, scopedRoots?: Element[]): Element[] {
+  if (scopedRoots && !scopedRoots.every(root => root.isConnected)) return [];
+  const roots: (Element | Document | ShadowRoot)[] = scopedRoots?.length ? [...scopedRoots] : [document];
+  const visited = new Set<Element>();
+  const matches: Element[] = [];
+  let scanned = 0;
+  for (let r = 0; r < roots.length; r++) {
+    const root = roots[r]!;
+    const candidates = root instanceof Element ? [root, ...root.querySelectorAll('*')] : Array.from(root.querySelectorAll('*'));
+    for (const el of candidates) {
+      if (visited.has(el)) continue;
+      visited.add(el);
+      if (++scanned > 6000) return matches;
+      if (el.shadowRoot) roots.push(el.shadowRoot);
+      if (['SCRIPT','STYLE','NOSCRIPT','TEMPLATE','HEAD','META','TITLE','LINK'].includes(el.tagName) || !visible(el)) continue;
+      const role = getRole(el) ?? '';
+      if (!actionableRoles.has(role) && !isFillable(el)) continue;
+      const described = describe(el);
+      if (described.connected && described.visible && described.signature === signature) {
+        matches.push(el);
+        if (matches.length > 1) return matches;
+      }
+    }
+  }
+  return matches;
 }
 
 /** No global text search: options must belong to the popup declared by this control. */

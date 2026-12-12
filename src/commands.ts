@@ -122,7 +122,12 @@ export const commandSchemas = {
     instruction: instruction.describe('What to copy from the page.'),
     fields: z.record(z.string().min(1), field).optional().describe('Output field name to scalar type, or {type, description, nullable}. Provide exactly one of fields or schema.'),
     schema: z.record(z.string(), z.unknown()).optional().describe('JSON Schema for nested objects and arrays of observed records. Provide exactly one of fields or schema.'),
-    scope, recordsScope: z.string().min(1).optional().describe('CSS selector matching each repeated record, such as a table row or card.'), ...observation,
+    scope,
+    recordsScope: z.string().min(1).optional().describe('CSS selector matching each repeated record, such as a table row or card.'),
+    collectVirtualized: z.boolean().optional().describe('Sweep scrollable virtualized containers to collect unmounted rows when record inventory is incomplete (default true).'),
+    maxScrollSteps: z.number().int().min(1).max(100).optional().describe('Maximum scroll steps per virtualized container during extraction (default 20, max 100).'),
+    allowPartialInventory: z.boolean().optional().describe('Allow array extraction on incomplete record inventories instead of failing closed with OBSERVATION_LIMIT (default false).'),
+    ...observation,
   }).strict()
     .refine(v => Number(v.fields !== undefined) + Number(v.schema !== undefined) === 1, { message: 'Provide exactly one of fields or schema (JSON Schema).' }),
   semantic_locate: z.object({ description: instruction.describe('The one element to find, in words. Sent to Jev.'), minConfidence, scope, ...observation }).strict(),
@@ -167,7 +172,7 @@ export const commandDescriptions: Record<CommandName, string> = {
   batch_execute: 'Execute an ordered list of up to 50 browser commands sequentially in one round-trip, with stopOnFirstError (default true) or continue-on-error. Respects active --caps restrictions.',
   observe: 'Use Jev to choose one grounded action without executing it. Values are explicit named local inputs. Returns a single-use plan or null.',
   act: 'Use Jev to execute one instruction, or execute a previous planId. Literal input text belongs in named values. No automatic mutation retries.',
-  extract: 'Copy source-grounded data. Use fields for scalar fields or JSON Schema for nested objects and arrays. recordsScope selects repeated DOM rows/cards. Returns data and source evidence.',
+  extract: 'Copy source-grounded data. Use fields for scalar fields or JSON Schema for nested objects and arrays. recordsScope selects repeated DOM rows/cards. Automatically sweeps bounded virtualized containers (collectVirtualized/maxScrollSteps) and fails closed on incomplete array inventories unless allowPartialInventory is true. Returns data and source evidence.',
   semantic_locate: 'Use Jev to bind one caller description to a grounded current element. Returns a short-lived real ref, confidence and evidence; never a model-generated selector.',
   semantic_locate_batch: 'Locate independent targets in one shared observation and decision frontier. Refs remain usable in this same observation until invalidated.',
   semantic_compare: 'Compare grounded actual evidence with caller expected meaning. Exact local equality avoids Jev; semantic outcomes include confidence, threshold and evidence.',
@@ -327,7 +332,13 @@ export async function executeCommand(browser: JevBrowser, request: Command, sign
         }
         schema = z.object(shape);
       }
-      return browser.extract(request.instruction, schema, { ...options, recordsScope: request.recordsScope });
+      return browser.extract(request.instruction, schema, {
+        ...options,
+        recordsScope: request.recordsScope,
+        collectVirtualized: request.collectVirtualized,
+        maxScrollSteps: request.maxScrollSteps,
+        allowPartialInventory: request.allowPartialInventory,
+      });
     }
     case 'screenshot': return { mimeType: 'image/png', data: (await browser.screenshot(options)).toString('base64') };
     case 'close': await browser.close(); return { status: 'closed' };

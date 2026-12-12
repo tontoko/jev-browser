@@ -4,12 +4,13 @@ import type { DesignAuditOptions, DesignAuditResult } from '../design-audit.js';
 import { BrowserError } from '../errors.js';
 import type { NativeBrowser } from '../native.js';
 import type { NativeCommand } from '../native-schemas.js';
-import { capture, verifyCapturedTarget, type Captured, type Scope } from '../observation.js';
+import { capture, scrollAndVerifyCapturedTarget, verifyCapturedTarget, type Captured, type Scope } from '../observation.js';
 import type { PerfAuditResult } from '../perf-audit.js';
 import type { BlockedPolicyEvent } from '../safety-policy.js';
 import type { ScreenController } from '../screen.js';
 import type { ScreenJudgeRequest, ScreenJudgeResult } from '../screen-judge.js';
 import { extractStructured } from '../structured.js';
+import { collectVirtualizedSnapshot } from '../virtual-extract.js';
 import type { z } from 'zod';
 import type {
   BrowserOptions,
@@ -86,8 +87,8 @@ export async function resolveNativeTarget(
     if (!captured || !ref || page.url() !== captured.rawURL) {
       throw new BrowserError('STALE_TARGET', 'Snapshot reference is expired or from another page. Take a new snapshot.');
     }
-    await verifyCapturedTarget(page, captured, ref);
-    return ref.handle;
+    const verified = await scrollAndVerifyCapturedTarget(page, captured, ref);
+    return verified.handle;
   }
   const frame = frameIndex === undefined ? page.mainFrame() : page.frames()[frameIndex];
   if (!frame) throw new BrowserError('INVALID_ARGUMENT', 'Frame index is not present.');
@@ -263,16 +264,29 @@ export async function extractStructuredOp<S extends z.ZodType>(
     src.scoped(options.scope, operation, async scope => {
       await src.invalidate();
       operation.signal.throwIfAborted();
-      const observed = await capture(src.page(), {
+      const captureOptions = {
         ...observationOptions(view),
         scope,
-        requireScope: true,
         recordsScope: options.recordsScope,
+      };
+      const observed = await capture(src.page(), {
+        ...captureOptions,
+        requireScope: true,
         signal: operation.signal,
         deadline: operation.deadline,
       });
       try {
-        return await extractStructured(observed.data, instruction, schema, src.engine, operation.signal, view.maxCandidates);
+        const snapshot = await collectVirtualizedSnapshot(
+          src.page(),
+          observed,
+          captureOptions,
+          options,
+          { maxTexts: view.maxTexts, maxCandidates: view.maxCandidates },
+          { signal: operation.signal, deadline: operation.deadline },
+        );
+        return await extractStructured(snapshot, instruction, schema, src.engine, operation.signal, view.maxCandidates, {
+          allowPartialInventory: options.allowPartialInventory,
+        });
       } finally {
         await observed.dispose();
       }

@@ -20,7 +20,15 @@ function validateSchema(schema: z.ZodType, depth = 0): void {
   try { z.toJSONSchema(inner); } catch { throw new BrowserError('UNSUPPORTED_SCHEMA', 'Schema must describe observed JSON values.'); }
 }
 /** Shapes data without inventing it. Every array item comes from a single observed DOM record. */
-export async function extractStructured<S extends z.ZodType>(snapshot: Snapshot, instruction: string, schema: S, engine: () => DecisionEngine, signal: AbortSignal, limit: number): Promise<ExtractResult<z.output<S>>> {
+export async function extractStructured<S extends z.ZodType>(
+  snapshot: Snapshot,
+  instruction: string,
+  schema: S,
+  engine: () => DecisionEngine,
+  signal: AbortSignal,
+  limit: number,
+  options?: { allowPartialInventory?: boolean },
+): Promise<ExtractResult<z.output<S>>> {
   if (!instruction.trim()) throw new BrowserError('INVALID_ARGUMENT', 'An extraction instruction is required.');
   validateSchema(schema);
   if (snapshot.truncatedTexts) throw new BrowserError('OBSERVATION_LIMIT', 'Text observation was truncated. Narrow scope or increase maxTexts.');
@@ -97,6 +105,12 @@ export async function extractStructured<S extends z.ZodType>(snapshot: Snapshot,
       return Object.fromEntries(Object.keys(current.shape).filter(key=>Object.hasOwn(data,key)).map(key=>[key,data[key]]));
     }
     if (current instanceof z.ZodArray) {
+      if (snap.recordInventoryComplete === false && options?.allowPartialInventory !== true) {
+        throw new BrowserError(
+          'OBSERVATION_LIMIT',
+          'Record inventory is incomplete (for example a virtualized or truncated list). Increase maxScrollSteps/maxTexts/maxCandidates, narrow scope, or pass allowPartialInventory: true.',
+        );
+      }
       const records = (snap.records ?? []).filter(record => record.parentId === parentId);
       if (!records.length) return [];
       if (records.length > limit) throw new BrowserError('CANDIDATE_LIMIT', 'Too many observed records. Narrow recordsScope.');

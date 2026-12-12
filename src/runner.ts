@@ -419,7 +419,7 @@ export async function runGoal(host: RunHost, instruction: string, options: RunOp
         }
       }
       if(replaced){lastRequest='';continue;}
-      let beforeCommit:Map<string,number>|undefined=recordCounts(observed.data);
+      let beforeCommit:Map<string,number>|undefined=observed.data.recordInventoryComplete!==false?recordCounts(observed.data):undefined;
       if(kind==='commit'&&regionHistory.length){
         // Narrowing an input form must not make an old result elsewhere look newly created.
         const whole=await host.capture();captures.add(whole);
