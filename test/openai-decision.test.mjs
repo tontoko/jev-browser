@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
+import { z } from 'zod';
 import { JevBrowser, OpenAIDecisionEngine, createDecisionEngine } from '../dist/index.js';
 import { fixtureBrowser } from './helpers.mjs';
 
@@ -251,4 +252,190 @@ test('OpenAIDecisionEngine rejects bare strings, omitted confidence, and out-of-
     assert.equal(res.answers.q1.choice, 'a1');
     assert.equal(res.answers.q1.confidence, confidence);
   }
+});
+
+test('OpenAIDecisionEngine compacts wire payloads across observe, act, extract, locateSemantic, compareSemantic, and effect-only overflow chunks', async t => {
+  const seenPayloads = [];
+  const baseURL = await startMockOpenAI(t, (_req, body) => {
+    const payload = JSON.parse(body.messages[1].content);
+    seenPayloads.push(payload);
+    const answers = {};
+    for (const [id, q] of Object.entries(payload.questions)) {
+      if (id === 'action') {
+        const clickKey = Object.entries(q.criteria).find(([, c]) => c?.kind === 'click' && c.target?.name === 'Save')?.[0] ?? '__none__';
+        answers[id] = { choice: clickKey, confidence: 0.95 };
+      } else if (id === 'target') {
+        const targetKey = Object.keys(q.criteria).find(k => !k.startsWith('__')) ?? '__none__';
+        answers[id] = { choice: targetKey, confidence: 0.95 };
+      } else if (id.startsWith('source_')) {
+        const sourceKey = Object.keys(q.criteria).find(k => !k.startsWith('__')) ?? '__none__';
+        answers[id] = { choice: sourceKey, confidence: 0.95 };
+      } else if (id.startsWith('compare_')) {
+        answers[id] = { choice: 'equivalent', confidence: 0.95 };
+      } else if (id === 'f0') {
+        const boolKey = Object.entries(q.criteria).find(([, c]) => c?.value === false)?.[0] ?? '__none__';
+        answers[id] = { choice: boolKey, confidence: 0.95 };
+      } else {
+        answers[id] = { choice: Object.keys(q.criteria)[0], confidence: 0.95 };
+      }
+    }
+    return {
+      body: {
+        model: 'deepseek-chat',
+        choices: [{ message: { content: JSON.stringify({ answers }) } }],
+        usage: { prompt_tokens: 40, completion_tokens: 12 },
+      },
+    };
+  });
+
+  const page = await browser.newPage();
+  await page.setContent(`
+    <main>
+      <label><input type="checkbox" id="opt-in"> Subscribe to newsletter</label>
+      <p>Status: Active</p>
+      <button type="button" onclick="document.body.dataset.saved='1'">Save</button>
+    </main>
+  `);
+  const core = new JevBrowser({ page, provider: 'openai', baseURL, model: 'deepseek-chat' });
+  t.after(async () => { await core.close(); await page.close(); });
+
+  const assertCompactedSnapshot = (payload, label) => {
+    const wireText = JSON.stringify(payload);
+    assert.equal(/"disabled":false\b/.test(wireText), false, `${label}: disabled:false should be stripped`);
+    assert.equal(/"readOnly":false\b/.test(wireText), false, `${label}: readOnly:false should be stripped`);
+    assert.equal(/"fillable":false\b/.test(wireText), false, `${label}: fillable:false should be stripped`);
+    assert.equal(/"filled":false\b/.test(wireText), false, `${label}: filled:false should be stripped`);
+    assert.equal(/"context":""/.test(wireText), false, `${label}: empty context should be stripped`);
+    assert.equal(/"inputs":\[\]/.test(wireText), false, `${label}: empty inputs array should be stripped`);
+    assert.equal(/"history":\[\]/.test(wireText), false, `${label}: empty history array should be stripped`);
+  };
+
+  seenPayloads.length = 0;
+  await core.observe('Click Save');
+  assert.equal(seenPayloads.length, 1);
+  assertCompactedSnapshot(seenPayloads[0], 'observe');
+
+  seenPayloads.length = 0;
+  await core.act('Click Save');
+  assert.equal(seenPayloads.length, 1);
+  assertCompactedSnapshot(seenPayloads[0], 'act');
+
+  seenPayloads.length = 0;
+  const extracted = await core.extract('Whether newsletter opt-in is checked', z.object({ subscribed: z.boolean() }));
+  assert.equal(extracted.data.subscribed, false);
+  assert.equal(seenPayloads.length, 1);
+  assertCompactedSnapshot(seenPayloads[0], 'extract');
+  assert.ok(seenPayloads[0].state.sources.some(s => s.value === false), 'extract must preserve state.sources[].value: false');
+  assert.ok(Object.values(seenPayloads[0].questions.f0.criteria).some(c => c?.value === false), 'extract must preserve criteria value: false');
+
+  seenPayloads.length = 0;
+  await core.locateSemantic('The Save button');
+  assert.equal(seenPayloads.length, 1);
+  assertCompactedSnapshot(seenPayloads[0], 'locateSemantic');
+
+  seenPayloads.length = 0;
+  await core.compareSemantic({ actual: { description: 'The newsletter opt-in state' }, expected: 'enabled' });
+  assert.ok(seenPayloads.length >= 1);
+  assertCompactedSnapshot(seenPayloads[0], 'compareSemantic');
+  assert.ok(seenPayloads[0].state.page.sources.some(s => s.value === false), 'compareSemantic must preserve source value: false');
+
+  // Effect-only overflow chunk (no `action` key) still compacts snapshot fields.
+  seenPayloads.length = 0;
+  const eng = new OpenAIDecisionEngine({ baseURL, model: 'deepseek-chat' });
+  await eng.decide({
+    state: {
+      task: 'overflow chunk',
+      callerCompletion: false,
+      page: {
+        elements: [{ id: 'e1', role: 'button', name: 'Save', disabled: false, readOnly: false, fillable: false, context: '', options: [] }],
+      },
+    },
+    questions: {
+      effect_a0: { type: 'choice', instructions: 'Classify a0', criteria: { advance: 'adv', commit: 'com' } },
+      effect_a1: { type: 'choice', instructions: 'Classify a1', criteria: { advance: 'adv', commit: 'com' } },
+    },
+  });
+  assert.equal(seenPayloads.length, 1);
+  assertCompactedSnapshot(seenPayloads[0], 'effect-only overflow chunk');
+  assert.equal(seenPayloads[0].state.callerCompletion, false, 'callerCompletion: false must survive compaction');
+  assert.deepEqual(Object.keys(seenPayloads[0].questions).sort(), ['effect_a0', 'effect_a1']);
+});
+
+test('OpenAIDecisionEngine preserves accept:false, value:false, callerCompletion:false, and empty/false criteria keys', async () => {
+  let wirePayload;
+  const eng = new OpenAIDecisionEngine({
+    baseURL: 'http://127.0.0.1:9/v1',
+    model: 'test-model',
+    fetch: async (_url, init) => {
+      const body = JSON.parse(String(init?.body ?? '{}'));
+      wirePayload = JSON.parse(body.messages[1].content);
+      return new Response(JSON.stringify({
+        model: 'test-model',
+        choices: [{
+          message: {
+            content: JSON.stringify({
+              answers: {
+                action: { choice: 'dismiss', confidence: 0.95 },
+                field: { choice: 'empty_label', confidence: 0.92 },
+                flag: { choice: 'false_label', confidence: 0.91 },
+              },
+            }),
+          },
+        }],
+      }), { status: 200, headers: { 'content-type': 'application/json' } });
+    },
+  });
+
+  const result = await eng.decide({
+    state: {
+      task: 'Handle dialog',
+      callerCompletion: false,
+      sources: [{ id: 's0', text: 'unchecked', context: '', value: false }],
+      page: { elements: [{ id: 'e0', role: 'button', name: 'OK', disabled: false, context: '', options: [] }] },
+    },
+    questions: {
+      action: {
+        type: 'choice',
+        instructions: 'Pick action',
+        criteria: {
+          dismiss: { kind: 'dialog', dialog: { type: 'confirm', message: 'Leave?' }, accept: false, target: { id: 'e0', filled: false, context: '' } },
+          __none__: 'none',
+        },
+      },
+      field: {
+        type: 'choice',
+        instructions: 'Pick field',
+        criteria: {
+          empty_label: '',
+          s0: { sourceId: 's0', value: false, context: '' },
+        },
+      },
+      flag: {
+        type: 'choice',
+        instructions: 'Pick flag',
+        criteria: {
+          false_label: false,
+          true_label: true,
+        },
+      },
+    },
+  });
+
+  assert.equal(result.answers.action.choice, 'dismiss');
+  assert.equal(result.answers.field.choice, 'empty_label');
+  assert.equal(result.answers.flag.choice, 'false_label');
+  assert.equal(wirePayload.state.callerCompletion, false);
+  assert.equal(wirePayload.state.sources[0].value, false);
+  assert.equal(Object.hasOwn(wirePayload.state.sources[0], 'context'), false);
+  assert.equal(Object.hasOwn(wirePayload.state.page.elements[0], 'disabled'), false);
+  assert.equal(Object.hasOwn(wirePayload.state.page.elements[0], 'options'), false);
+  assert.equal(wirePayload.questions.action.criteria.dismiss.accept, false);
+  assert.equal(Object.hasOwn(wirePayload.questions.action.criteria.dismiss.target, 'filled'), false);
+  assert.equal(Object.hasOwn(wirePayload.questions.action.criteria.dismiss.target, 'context'), false);
+  assert.equal(Object.hasOwn(wirePayload.questions.field.criteria, 'empty_label'), true);
+  assert.equal(wirePayload.questions.field.criteria.empty_label, '');
+  assert.equal(wirePayload.questions.field.criteria.s0.value, false);
+  assert.equal(Object.hasOwn(wirePayload.questions.field.criteria.s0, 'context'), false);
+  assert.equal(Object.hasOwn(wirePayload.questions.flag.criteria, 'false_label'), true);
+  assert.equal(wirePayload.questions.flag.criteria.false_label, false);
 });

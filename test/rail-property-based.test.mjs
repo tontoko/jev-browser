@@ -391,4 +391,81 @@ describe('Deterministic property-based rails (PBT)', () => {
     }
   });
 
+  test('PBT: OpenAIDecisionEngine strips default snapshot flags across 100 randomized shapes without dropping criteria keys or semantic booleans', async () => {
+    const rng = createRng(0x434f4d51);
+    for (let i = 0; i < 100; i += 1) {
+      const shape = i % 4;
+      const elCount = 1 + Math.floor(rng() * 5);
+      const elements = Array.from({ length: elCount }, (_, idx) => ({
+        id: `e${idx}`,
+        role: pick(rng, ['button', 'textbox', 'checkbox']),
+        name: `El-${randomAlphaNum(rng, 3, 8)}`,
+        disabled: false,
+        readOnly: false,
+        fillable: false,
+        context: '',
+        options: [],
+      }));
+      const criteria = {
+        empty_choice: '',
+        false_choice: false,
+        dialog_choice: { kind: 'dialog', accept: false, target: { id: 'e0', filled: false, context: '' } },
+        extract_choice: { sourceId: 's0', value: false, context: '' },
+      };
+      const questions = {};
+      if (shape === 0) {
+        questions.action = { type: 'choice', instructions: 'pick', criteria };
+      } else if (shape === 1) {
+        questions.action = { type: 'choice', instructions: 'pick', criteria };
+        questions.effect_a0 = { type: 'choice', instructions: 'eff0', criteria: { advance: 'a', commit: 'c' } };
+        questions.effect_a1 = { type: 'choice', instructions: 'eff1', criteria: { advance: 'a', commit: 'c' } };
+      } else if (shape === 2) {
+        questions.effect_a0 = { type: 'choice', instructions: 'eff0', criteria };
+        questions.effect_a1 = { type: 'choice', instructions: 'eff1', criteria: { advance: 'a', commit: 'c' } };
+      } else {
+        questions[`f${i % 3}`] = { type: 'choice', instructions: 'extract', criteria };
+      }
+      const state = {
+        task: `pbt-${i}`,
+        callerCompletion: false,
+        sources: [{ id: 's0', text: 'off', value: false, context: '' }],
+        page: { elements },
+      };
+      const expectedKeys = Object.keys(criteria);
+      const pickedChoice = pick(rng, expectedKeys);
+      let wirePayload;
+      const eng = new OpenAIDecisionEngine({
+        baseURL: 'http://127.0.0.1:9/v1',
+        model: 'pbt-compact',
+        fetch: async (_url, init) => {
+          const body = JSON.parse(String(init?.body ?? '{}'));
+          wirePayload = JSON.parse(body.messages[1].content);
+          const answers = {};
+          for (const [qId, q] of Object.entries(wirePayload.questions)) {
+            const choice = Object.hasOwn(q.criteria, pickedChoice) ? pickedChoice : Object.keys(q.criteria)[0];
+            answers[qId] = { choice, confidence: 0.85 };
+          }
+          return new Response(JSON.stringify({ model: 'pbt-compact', choices: [{ message: { content: JSON.stringify({ answers }) } }] }), { status: 200 });
+        },
+      });
+      const res = await eng.decide({ state, questions });
+      const wireText = JSON.stringify(wirePayload);
+      assert.equal(/"disabled":false\b/.test(wireText), false, `iteration ${i}: disabled:false leaked`);
+      assert.equal(/"readOnly":false\b/.test(wireText), false, `iteration ${i}: readOnly:false leaked`);
+      assert.equal(/"fillable":false\b/.test(wireText), false, `iteration ${i}: fillable:false leaked`);
+      assert.equal(/"filled":false\b/.test(wireText), false, `iteration ${i}: filled:false leaked`);
+      assert.equal(/"context":""/.test(wireText), false, `iteration ${i}: empty context leaked`);
+      assert.equal(/"options":\[\]/.test(wireText), false, `iteration ${i}: empty options leaked`);
+      assert.equal(wirePayload.state.callerCompletion, false, `iteration ${i}: callerCompletion:false stripped`);
+      assert.equal(wirePayload.state.sources[0].value, false, `iteration ${i}: source value:false stripped`);
+      const primaryQ = Object.values(wirePayload.questions)[0];
+      for (const k of expectedKeys) {
+        assert.equal(Object.hasOwn(primaryQ.criteria, k), true, `iteration ${i}: criteria key ${k} dropped`);
+      }
+      assert.equal(primaryQ.criteria.dialog_choice.accept, false, `iteration ${i}: accept:false stripped`);
+      assert.equal(primaryQ.criteria.extract_choice.value, false, `iteration ${i}: criteria value:false stripped`);
+      assert.equal(res.answers[Object.keys(questions)[0]].choice, pickedChoice);
+    }
+  });
+
 });

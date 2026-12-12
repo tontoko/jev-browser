@@ -1,6 +1,6 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import { BrowserError } from './errors.js';
-import { JevDecisionEngine, setting, wireDecisionRequest, type DecisionEngine, type DecisionFetch, type DecisionRequest, type DecisionResult, type JevOptions } from './decision.js';
+import { JevDecisionEngine, setting, wireDecisionRequest, type DecisionChoiceQuestion, type DecisionEngine, type DecisionFetch, type DecisionRequest, type DecisionResult, type DecisionState, type JevOptions } from './decision.js';
 import { createNoRedirectFetch, validateEndpointURL } from './url-policy.js';
 
 export interface OpenAIDecisionOptions {
@@ -40,14 +40,19 @@ const ACTION_EFFECT_KEY = 'action_effect';
  * Autoregressive OpenAI-compatible models perform far better and cheaper when those N questions are
  * collapsed into a single `action_effect` question for whichever choice the model picks in `action`.
  */
+const PRESERVED_COMPACTION_KEYS = new Set(['value', 'accept', 'callerCompletion']);
+
 /** Strip default false/empty fields from page element/text snapshots to cut OpenAI input tokens ~30-40% with zero semantic loss. */
 function compactWireValue(value: unknown): unknown {
   if (Array.isArray(value)) return value.map(compactWireValue);
   if (value && typeof value === 'object') {
     const out: Record<string, unknown> = {};
     for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-      if (v === undefined || v === '' || v === false) continue;
-      if (Array.isArray(v) && v.length === 0) continue;
+      if (v === undefined) continue;
+      if (!PRESERVED_COMPACTION_KEYS.has(k)) {
+        if (v === '' || v === false) continue;
+        if (Array.isArray(v) && v.length === 0) continue;
+      }
       out[k] = compactWireValue(v);
     }
     return out;
@@ -55,16 +60,39 @@ function compactWireValue(value: unknown): unknown {
   return value;
 }
 
+function compactWireRequest(request: DecisionRequest): DecisionRequest {
+  const compactQuestions: DecisionRequest['questions'] = {};
+  for (const [id, question] of Object.entries(request.questions)) {
+    const compactCriteria: DecisionChoiceQuestion['criteria'] = {};
+    for (const [choiceKey, criterion] of Object.entries(question.criteria)) {
+      compactCriteria[choiceKey] = (criterion && typeof criterion === 'object'
+        ? compactWireValue(criterion)
+        : criterion) as DecisionState | null;
+    }
+    compactQuestions[id] = {
+      ...question,
+      ...(question.instructions && typeof question.instructions === 'object'
+        ? { instructions: compactWireValue(question.instructions) as DecisionState }
+        : {}),
+      criteria: compactCriteria,
+    };
+  }
+  return {
+    state: compactWireValue(request.state) as DecisionRequest['state'],
+    questions: compactQuestions,
+  };
+}
+
 function collapseEffectQuestions(request: DecisionRequest): {
-  compact: DecisionRequest;
+  collapsed: DecisionRequest;
   effectKeys: string[];
 } {
   if (!Object.hasOwn(request.questions, 'action')) {
-    return { compact: request, effectKeys: [] };
+    return { collapsed: request, effectKeys: [] };
   }
   const effectKeys = Object.keys(request.questions).filter(k => k.startsWith('effect_'));
   if (effectKeys.length <= 1) {
-    return { compact: request, effectKeys: [] };
+    return { collapsed: request, effectKeys: [] };
   }
   const compactQuestions: DecisionRequest['questions'] = {};
   for (const [id, q] of Object.entries(request.questions)) {
@@ -83,7 +111,7 @@ function collapseEffectQuestions(request: DecisionRequest): {
     const { actions: _dropped, ...restState } = compactState as Record<string, unknown>;
     compactState = restState as DecisionRequest['state'];
   }
-  return { compact: { state: compactWireValue(compactState) as DecisionRequest['state'], questions: compactQuestions }, effectKeys };
+  return { collapsed: { state: compactState, questions: compactQuestions }, effectKeys };
 }
 
 function expandEffectAnswers(
@@ -219,7 +247,8 @@ export class OpenAIDecisionEngine implements DecisionEngine {
     const start = performance.now();
     const maxRetries = Math.max(0, Math.min(2, options.maxRetries ?? 0));
     const wired = wireDecisionRequest(request);
-    const { compact, effectKeys } = collapseEffectQuestions(wired);
+    const { collapsed, effectKeys } = collapseEffectQuestions(wired);
+    const compact = compactWireRequest(collapsed);
     let useResponseFormat = this.responseFormat === 'json_object';
     const buildBody = (): Record<string, unknown> => ({
       ...(this.extraBody ?? {}),
