@@ -59,6 +59,10 @@ import {
   parseTrace,
   replayTrace,
   type FaultScope,
+  type ReplayStepContext,
+  type ReplayStepOutcome,
+  type ReplayTrace,
+  type ReplayTraceStep,
   type Trace,
   type TraceReplayResult,
 } from '@tontoko/jev-browser/trace';
@@ -128,8 +132,15 @@ export function exerciseEntrypoints(page: Page, locator: Locator, binding: unkno
   const faultScope: FaultScope = createFaultScope();
   const parsedTrace: Trace = parseTrace({ init: { ok: true }, steps: [] });
   const traceReplay: Promise<TraceReplayResult> = replayTrace(parsedTrace, { actorPool: pool, actions: {} });
+  const sampleStep: ReplayTraceStep = { action: 'noop', kind: 'action', actor: 'default' };
+  const sampleTrace: ReplayTrace<{ ok: boolean }, ReplayTraceStep> = { init: { ok: true }, steps: [sampleStep] };
+  const sampleOutcomes: Promise<ReplayStepOutcome<string>[]> = pool.replayTrace(
+    sampleTrace,
+    (ctx: ReplayStepContext<{ ok: boolean }, ReplayTraceStep>) => ctx.actorId,
+  );
   void faultScope;
   void traceReplay;
+  void sampleOutcomes;
   return { engineA, engineB, engineC, mcpProfile, matcherOpts, workerOpts, workerSession, workerBrowser, request, result };
 }
 `;

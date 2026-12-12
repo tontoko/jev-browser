@@ -18,6 +18,8 @@ import {
   type SharedContextActorPoolOptions,
   type SinglePageActorPoolOptions,
 } from './actor-pool-types.js';
+import { normalizeActorId, normalizeOptionalActorId, resolveStepActor } from './actor-resolution.js';
+import { parseTrace } from './trace-schema.js';
 
 export {
   DEFAULT_ACTOR_ID,
@@ -43,21 +45,8 @@ interface ActorSessionRecord extends ActorSession {
   };
 }
 
-function validateActorId(actorId: string): string {
-  if (typeof actorId !== 'string' || actorId.trim().length === 0) {
-    throw new BrowserError('INVALID_ARGUMENT', 'Actor ID must be a non-empty string.');
-  }
-  return actorId;
-}
-
 function isJevBrowser(target: Page | JevBrowser): target is JevBrowser {
   return target instanceof JevBrowser;
-}
-
-function extractActorFromParam(param: unknown): string | undefined {
-  if (!param || typeof param !== 'object' || Array.isArray(param)) return undefined;
-  const candidate = (param as Record<string, unknown>).actor;
-  return typeof candidate === 'string' && candidate.trim().length > 0 ? candidate : undefined;
 }
 
 /**
@@ -83,7 +72,7 @@ export class ActorSessionPool {
   constructor(options: ActorSessionPoolOptions) {
     this.options = options;
     this.mode = options.mode;
-    this.defaultActorId = validateActorId(options.defaultActorId ?? DEFAULT_ACTOR_ID);
+    this.defaultActorId = normalizeActorId(options.defaultActorId ?? DEFAULT_ACTOR_ID);
 
     if (options.mode === 'single') {
       const hasPage = options.page !== undefined;
@@ -148,11 +137,13 @@ export class ActorSessionPool {
   }
 
   has(actorId: string): boolean {
-    return this.sessions.has(actorId);
+    const id = normalizeOptionalActorId(actorId);
+    return id !== undefined && this.sessions.has(id);
   }
 
   get(actorId: string = this.defaultActorId): ActorSession | undefined {
-    return this.sessions.get(actorId);
+    const id = normalizeOptionalActorId(actorId);
+    return id !== undefined ? this.sessions.get(id) : undefined;
   }
 
   /**
@@ -166,14 +157,15 @@ export class ActorSessionPool {
     if (this.mode === 'single') {
       throw new BrowserError('CONFIG', 'Cannot register additional actors in single-page actor pool.');
     }
+    const id = normalizeActorId(actorId);
     if (this.mode === 'shared-context' && hasNetworkOrGpuPolicy(options)) {
       throw new BrowserError(
         'CONFIG',
-        `Actor "${actorId}" cannot specify per-actor network or GPU policies in shared-context mode; configure shared policies via browserOptions or use isolated-context mode.`,
+        `Actor "${id}" cannot specify per-actor network or GPU policies in shared-context mode; configure shared policies via browserOptions or use isolated-context mode.`,
       );
     }
-    const mergedOptions = this.mergeBrowserOptions(actorId, options);
-    return this.registerInternal(actorId, target, mergedOptions);
+    const mergedOptions = this.mergeBrowserOptions(id, options);
+    return this.registerInternal(id, target, mergedOptions);
   }
 
   /**
@@ -183,7 +175,7 @@ export class ActorSessionPool {
     if (this.closed) {
       throw new BrowserError('CLOSED', 'This actor session pool is closed.');
     }
-    const id = validateActorId(actorId);
+    const id = normalizeActorId(actorId);
     if (this.sharedPolicyReadies.length > 0) {
       await Promise.all(this.sharedPolicyReadies);
     }
@@ -192,7 +184,7 @@ export class ActorSessionPool {
     }
     const existing = this.sessions.get(id);
     if (existing) {
-      if (existing.page.isClosed()) {
+      if (existing.browser.isClosed || existing.page.isClosed()) {
         throw new BrowserError('TAB_CLOSED', `The Page bound to actor "${id}" is closed.`);
       }
       return existing;
@@ -232,10 +224,7 @@ export class ActorSessionPool {
 
   /** Resolve the logical actor ID for a plain-JSON trace step, defaulting to `defaultActorId`. */
   resolveStepActor(step: Pick<ReplayTraceStep, 'actor' | 'param'>): string {
-    if (typeof step.actor === 'string' && step.actor.trim().length > 0) {
-      return step.actor;
-    }
-    return extractActorFromParam(step.param) ?? this.defaultActorId;
+    return resolveStepActor(step, this.defaultActorId) ?? this.defaultActorId;
   }
 
   /** Acquire the actor session for `actorId` and execute `fn` against it. */
@@ -246,17 +235,26 @@ export class ActorSessionPool {
 
   /**
    * Replay a plain-JSON trace sequentially by routing each step to its logical actor's dedicated session.
+   *
+   * @deprecated Prefer `replayTrace(trace, { actorPool, ... })` from `@tontoko/jev-browser/trace`.
    */
   async replayTrace<TState, TStep extends ReplayTraceStep, TResult = void>(
     trace: ReplayTrace<TState, TStep>,
     executeStep: (context: ReplayStepContext<TState, TStep>) => Promise<TResult> | TResult,
   ): Promise<ReplayStepOutcome<TResult>[]> {
+    const parsed = parseTrace(trace);
     const outcomes: ReplayStepOutcome<TResult>[] = [];
-    for (let index = 0; index < trace.steps.length; index += 1) {
-      const step = trace.steps[index]!;
+    for (let index = 0; index < parsed.steps.length; index += 1) {
+      const step = parsed.steps[index] as unknown as TStep;
       const actorId = this.resolveStepActor(step);
       const session = await this.acquire(actorId);
-      const result = await executeStep({ index, step, actorId, session, trace });
+      const result = await executeStep({
+        index,
+        step,
+        actorId,
+        session,
+        trace: parsed as unknown as ReplayTrace<TState, TStep>,
+      });
       outcomes.push({ index, actorId, action: step.action, result });
     }
     return outcomes;
@@ -378,7 +376,7 @@ export class ActorSessionPool {
     target: Page | JevBrowser,
     browserOptions: ActorBrowserOptions | undefined,
   ): ActorSessionRecord {
-    const id = validateActorId(actorId);
+    const id = normalizeActorId(actorId);
     if (this.sessions.has(id) || this.pendingActors.has(id)) {
       throw new BrowserError('CONFIG', `Actor "${id}" is already registered in this session pool.`);
     }

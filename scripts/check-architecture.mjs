@@ -9,6 +9,7 @@ import assert from 'node:assert/strict';
 import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import {
+  checkActorPoolExportParity,
   checkCommandContracts,
   checkDomBundlePurity,
   checkLayerBoundaries,
@@ -225,6 +226,35 @@ await check('trace-isolation', () => {
       assert.equal(/^(?:@playwright\/test|playwright\/test)(?:\/|$)/.test(dep), false, `${file} must never import ${dep}`);
     }
   }
+});
+
+await check('actor-pool-export-parity', () => {
+  const indexSource = readFileSync(path.join(REPO_ROOT, 'src/index.ts'), 'utf8');
+  const traceSource = readFileSync(path.join(REPO_ROOT, 'src/trace.ts'), 'utf8');
+  assert.deepEqual(checkActorPoolExportParity(indexSource, traceSource), []);
+
+  const missingType = traceSource.replace(/\bReplayTrace,/, '');
+  assert.ok(
+    checkActorPoolExportParity(indexSource, missingType).length > 0,
+    'mutation check: must catch missing type export in src/trace.ts',
+  );
+  const missingValue = traceSource.replace(/\bDEFAULT_ACTOR_ID,/, '');
+  assert.ok(
+    checkActorPoolExportParity(indexSource, missingValue).length > 0,
+    'mutation check: must catch missing value export in src/trace.ts',
+  );
+  const extraType = traceSource.replace(/\bReplayTrace,/, 'ReplayTrace,\n  ExtraDriftType,');
+  assert.ok(
+    checkActorPoolExportParity(indexSource, extraType).length > 0,
+    'mutation check: must catch extra export in src/trace.ts missing from src/index.ts',
+  );
+  const kindMismatch = traceSource
+    .replace(/\bDEFAULT_ACTOR_ID,/, '')
+    .replace(/\bReplayTrace,/, 'DEFAULT_ACTOR_ID,\n  ReplayTrace,');
+  assert.ok(
+    checkActorPoolExportParity(indexSource, kindMismatch).length > 0,
+    'mutation check: must catch value-vs-type export kind mismatch',
+  );
 });
 
 await check('redaction-wiring', () => {

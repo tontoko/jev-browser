@@ -1,6 +1,7 @@
 import type { JevBrowser } from '../browser.js';
 import { BrowserError } from '../errors.js';
 import { redactString } from '../redact.js';
+import { normalizeOptionalActorId, resolveStepActor } from '../replay/actor-resolution.js';
 import {
   diffStates,
   formatTraceFailure,
@@ -21,42 +22,17 @@ import {
   type TraceStep,
 } from './schema.js';
 import type {
-  TraceActionContext,
   TraceActionHandler,
-  TraceActorResolver,
-  TraceEnvironmentContext,
   TraceEnvironmentHandler,
-  TraceFaultCleanup,
-  TraceFaultContext,
   TraceFaultHandler,
   TraceOracleContext,
-  TraceOracleVerdict,
   TraceReplayAdapter,
   TraceReplayFailed,
   TraceReplayOptions,
   TraceReplayResult,
-  TraceReplaySuccess,
-  TraceSetupContext,
 } from './types.js';
 
-export type {
-  TraceActionContext,
-  TraceActionHandler,
-  TraceActorResolver,
-  TraceEnvironmentContext,
-  TraceEnvironmentHandler,
-  TraceFaultCleanup,
-  TraceFaultContext,
-  TraceFaultHandler,
-  TraceOracleContext,
-  TraceOracleVerdict,
-  TraceReplayAdapter,
-  TraceReplayFailed,
-  TraceReplayOptions,
-  TraceReplayResult,
-  TraceReplaySuccess,
-  TraceSetupContext,
-};
+export type * from './types.js';
 
 function safePageUrl(browser: JevBrowser | undefined): string | undefined {
   if (!browser) return undefined;
@@ -87,7 +63,8 @@ function ownValue<T>(record: Readonly<Record<string, T>> | undefined, key: strin
 }
 
 function snapshotActors(adapter: TraceReplayAdapter): Readonly<Record<string, JevBrowser>> {
-  const merged: Record<string, JevBrowser> = adapter.actors ? { ...adapter.actors } : {};
+  if (adapter.actors) return { ...adapter.actors };
+  const merged: Record<string, JevBrowser> = {};
   if (adapter.actorPool) {
     for (const id of adapter.actorPool.actorIds()) {
       const session = adapter.actorPool.get(id);
@@ -95,6 +72,13 @@ function snapshotActors(adapter: TraceReplayAdapter): Readonly<Record<string, Je
     }
   }
   return merged;
+}
+
+function assertSessionOpen(session: { readonly actorId: string; readonly browser: JevBrowser; readonly page: { isClosed(): boolean } }): JevBrowser {
+  if (session.browser.isClosed || session.page.isClosed()) {
+    throw new BrowserError('TAB_CLOSED', `The Page bound to actor "${session.actorId}" is closed.`);
+  }
+  return session.browser;
 }
 
 async function resolveBrowserForStep(
@@ -107,10 +91,11 @@ async function resolveBrowserForStep(
     return await adapter.actorResolver(actor, step);
   }
   if (adapter.actorPool) {
-    if (actor !== undefined || required) {
-      return (await adapter.actorPool.acquire(actor)).browser;
+    if (required) {
+      return assertSessionOpen(await adapter.actorPool.acquire(actor));
     }
-    return adapter.actorPool.get(adapter.defaultActor)?.browser;
+    const session = adapter.actorPool.get(actor ?? adapter.defaultActor ?? adapter.actorPool.defaultActorId);
+    return session ? assertSessionOpen(session) : undefined;
   }
   const actors = adapter.actors;
   if (actor !== undefined) {
@@ -123,8 +108,9 @@ async function resolveBrowserForStep(
     return undefined;
   }
   if (adapter.browser) return adapter.browser;
-  if (adapter.defaultActor) {
-    const defaultBrowser = ownValue(actors, adapter.defaultActor);
+  const defaultActor = normalizeOptionalActorId(adapter.defaultActor);
+  if (defaultActor) {
+    const defaultBrowser = ownValue(actors, defaultActor);
     if (defaultBrowser) return defaultBrowser;
   }
   if (actors) {
@@ -292,7 +278,11 @@ export async function replayTrace(
   if (!adapter || typeof adapter !== 'object') {
     throw new BrowserError('INVALID_ARGUMENT', 'replayTrace requires an adapter object.');
   }
+  if (adapter.actors !== undefined && adapter.actorPool !== undefined) {
+    throw new BrowserError('INVALID_ARGUMENT', 'TraceReplayAdapter cannot specify both `actors` and `actorPool`.');
+  }
   const trace = parseTrace(traceInput, { maxSteps: options.maxSteps });
+  const defaultActor = normalizeOptionalActorId(adapter.defaultActor);
   const startedAt = Date.now();
   const completedSteps: CompletedTraceStep[] = [];
   const faultScope = createFaultScope();
@@ -319,7 +309,7 @@ export async function replayTrace(
           ...(signal ? { signal } : {}),
         });
       } catch (error) {
-        primaryFailure = makeFailure('init', null, undefined, adapter.defaultActor, `Setup failed: ${errorMessage(error)}`, adapter.browser, snapshotActors(adapter), completedSteps);
+        primaryFailure = makeFailure('init', null, undefined, defaultActor, `Setup failed: ${errorMessage(error)}`, adapter.browser, snapshotActors(adapter), completedSteps);
       }
     }
 
@@ -327,16 +317,17 @@ export async function replayTrace(
       checkAborted();
       let initBrowser: JevBrowser | undefined;
       try {
-        initBrowser = await resolveBrowserForStep(adapter, adapter.defaultActor, undefined, false);
+        initBrowser = await resolveBrowserForStep(adapter, defaultActor, undefined, false);
       } catch (error) {
-        primaryFailure = makeFailure('init', null, undefined, adapter.defaultActor, `Init actor resolution failed: ${errorMessage(error)}`, adapter.browser, snapshotActors(adapter), completedSteps);
+        if (error instanceof BrowserError && error.code === 'TAB_CLOSED') throw error;
+        primaryFailure = makeFailure('init', null, undefined, defaultActor, `Init actor resolution failed: ${errorMessage(error)}`, adapter.browser, snapshotActors(adapter), completedSteps);
       }
-        if (!primaryFailure) {
-          primaryFailure = await runDeterministicOracle({
-            adapter, trace, phase: 'init', stepIndex: null, actor: adapter.defaultActor,
-            expectedState: trace.init, browser: initBrowser, actors: snapshotActors(adapter), completedSteps, signal,
-          });
-        }
+      if (!primaryFailure) {
+        primaryFailure = await runDeterministicOracle({
+          adapter, trace, phase: 'init', stepIndex: null, actor: defaultActor,
+          expectedState: trace.init, browser: initBrowser, actors: snapshotActors(adapter), completedSteps, signal,
+        });
+      }
     }
 
     if (!primaryFailure) {
@@ -344,9 +335,10 @@ export async function replayTrace(
       if (faults.length > 0) {
         let faultBrowser: JevBrowser | undefined;
         try {
-          faultBrowser = await resolveBrowserForStep(adapter, adapter.defaultActor, undefined, false);
+          faultBrowser = await resolveBrowserForStep(adapter, defaultActor, undefined, false);
         } catch (error) {
-          primaryFailure = makeFailure('fault', null, undefined, adapter.defaultActor, `Fault actor resolution failed: ${errorMessage(error)}`, adapter.browser, snapshotActors(adapter), completedSteps);
+          if (error instanceof BrowserError && error.code === 'TAB_CLOSED') throw error;
+          primaryFailure = makeFailure('fault', null, undefined, defaultActor, `Fault actor resolution failed: ${errorMessage(error)}`, adapter.browser, snapshotActors(adapter), completedSteps);
         }
         if (!primaryFailure) {
           for (const fault of faults) {
@@ -363,7 +355,7 @@ export async function replayTrace(
               });
               if (typeof teardown === 'function') faultScope.addDisposer(teardown, `fault(${faultLookupKey(fault) ?? 'custom'})`);
             } catch (error) {
-              primaryFailure = makeFailure('fault', null, undefined, adapter.defaultActor, `Fault injection failed: ${errorMessage(error)}`, faultBrowser, snapshotActors(adapter), completedSteps);
+              primaryFailure = makeFailure('fault', null, undefined, defaultActor, `Fault injection failed: ${errorMessage(error)}`, faultBrowser, snapshotActors(adapter), completedSteps);
               break;
             }
           }
@@ -377,7 +369,7 @@ export async function replayTrace(
         const step = trace.steps[i];
         if (!step) continue;
         const stepStart = Date.now();
-        const actor = step.actor ?? adapter.defaultActor;
+        const actor = resolveStepActor(step, adapter.defaultActor, adapter.actorPool?.defaultActorId);
         let stepBrowser: JevBrowser | undefined;
 
         try {
@@ -414,6 +406,7 @@ export async function replayTrace(
             if (typeof teardown === 'function') faultScope.addDisposer(teardown, `environment(${step.action})`);
           }
         } catch (error) {
+          if (error instanceof BrowserError && error.code === 'TAB_CLOSED') throw error;
           primaryFailure = makeFailure(
             step.kind,
             i,
@@ -456,7 +449,7 @@ export async function replayTrace(
 
   if (cleanupErrors.length > 0 && !primaryFailure) {
     primaryFailure = makeFailure(
-      'cleanup', null, undefined, adapter.defaultActor,
+      'cleanup', null, undefined, defaultActor,
       `Fault cleanup failed: ${cleanupErrors.join('; ')}`,
       adapter.browser, snapshotActors(adapter), completedSteps,
     );
