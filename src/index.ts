@@ -28,7 +28,7 @@ export type { TieredDecisionOptions, TieredDecisionStats } from './tiered-decisi
 export { exportPlaywrightCode } from './codegen.js';
 export type { PlaywrightCodegenOptions } from './codegen.js';
 export { diffSnapshots } from './snapshot-diff.js';
-export type { SnapshotDiff, ElementChange } from './snapshot-diff.js';
+export type { SnapshotDiff, ElementChange, ElementOptionSummary } from './snapshot-diff.js';
 export { renderRunReportHtml, writeRunReport } from './report.js';
 export type { RunReportMeta } from './report.js';
 export { pageFingerprint, actTrajectoryKeyFor } from './trajectory.js';

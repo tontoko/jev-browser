@@ -282,6 +282,8 @@ export interface FindElementsResult {
   url: string;
   title: string;
   total: number;
+  truncated: boolean;
+  truncatedElements: boolean;
   elements: ElementInfo[];
 }
 export interface DiagnoseResult {

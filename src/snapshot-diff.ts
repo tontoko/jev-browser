@@ -1,9 +1,19 @@
 import type { ElementInfo, Snapshot, TextEvidence } from './types.js';
 
+export interface ElementOptionSummary {
+  count: number;
+  selected: { label: string; value: string }[];
+  disabled: { label: string; value: string }[];
+}
+
 export interface ElementChange {
   key: string;
-  before: Pick<ElementInfo, 'disabled' | 'readOnly' | 'filled' | 'checked' | 'expanded'>;
-  after: Pick<ElementInfo, 'id' | 'role' | 'name' | 'disabled' | 'readOnly' | 'filled' | 'checked' | 'expanded'>;
+  before: Pick<ElementInfo, 'disabled' | 'readOnly' | 'filled' | 'checked' | 'expanded'> & {
+    options?: ElementOptionSummary;
+  };
+  after: Pick<ElementInfo, 'id' | 'role' | 'name' | 'disabled' | 'readOnly' | 'filled' | 'checked' | 'expanded'> & {
+    options?: ElementOptionSummary;
+  };
 }
 
 export interface SnapshotDiff {
@@ -43,6 +53,37 @@ function indexElements(elements: ElementInfo[]): Map<string, ElementInfo> {
 
 const textKey = (t: TextEvidence) => `${t.frame}|${t.role}|${t.attribute ?? ''}|${t.text}`;
 
+function optionsEqual(a: ElementInfo['options'], b: ElementInfo['options']): boolean {
+  const listA = a ?? [];
+  const listB = b ?? [];
+  if (listA.length !== listB.length) return false;
+  for (let i = 0; i < listA.length; i += 1) {
+    const oa = listA[i];
+    const ob = listB[i];
+    if (
+      !oa ||
+      !ob ||
+      oa.index !== ob.index ||
+      oa.value !== ob.value ||
+      oa.label !== ob.label ||
+      oa.selected !== ob.selected ||
+      oa.disabled !== ob.disabled
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function summarizeOptions(options: ElementInfo['options']): ElementOptionSummary {
+  const list = options ?? [];
+  return {
+    count: list.length,
+    selected: list.filter(o => o.selected).map(o => ({ label: o.label, value: o.value })),
+    disabled: list.filter(o => o.disabled).map(o => ({ label: o.label, value: o.value })),
+  };
+}
+
 /**
  * Computes a compact semantic diff between two Snapshots (added/removed/changed controls and texts),
  * drastically reducing token overhead for multi-step agent loops.
@@ -78,18 +119,39 @@ export function diffSnapshots(previous: Snapshot | undefined, current: Snapshot)
     const before = prevEls.get(key);
     if (!before) {
       addedElements.push(el);
-    } else if (
-      before.disabled !== el.disabled ||
-      before.readOnly !== el.readOnly ||
-      before.filled !== el.filled ||
-      before.checked !== el.checked ||
-      before.expanded !== el.expanded
-    ) {
-      changedElements.push({
-        key,
-        before: { disabled: before.disabled, readOnly: before.readOnly, filled: before.filled, checked: before.checked, expanded: before.expanded },
-        after: { id: el.id, role: el.role, name: el.name, disabled: el.disabled, readOnly: el.readOnly, filled: el.filled, checked: el.checked, expanded: el.expanded },
-      });
+    } else {
+      const optionsChanged = !optionsEqual(before.options, el.options);
+      if (
+        before.disabled !== el.disabled ||
+        before.readOnly !== el.readOnly ||
+        before.filled !== el.filled ||
+        before.checked !== el.checked ||
+        before.expanded !== el.expanded ||
+        optionsChanged
+      ) {
+        changedElements.push({
+          key,
+          before: {
+            disabled: before.disabled,
+            readOnly: before.readOnly,
+            filled: before.filled,
+            checked: before.checked,
+            expanded: before.expanded,
+            ...(optionsChanged ? { options: summarizeOptions(before.options) } : {}),
+          },
+          after: {
+            id: el.id,
+            role: el.role,
+            name: el.name,
+            disabled: el.disabled,
+            readOnly: el.readOnly,
+            filled: el.filled,
+            checked: el.checked,
+            expanded: el.expanded,
+            ...(optionsChanged ? { options: summarizeOptions(el.options) } : {}),
+          },
+        });
+      }
     }
   }
 
