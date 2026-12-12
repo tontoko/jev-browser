@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
-import { inputBindings } from './actions.js';
+import { inputBindings, scrollContainerTarget } from './actions.js';
 import { flattenInputs, inputAction } from './bindings.js';
 import { normalizeTextForCache, normalizeURLForCache, normalizedCacheKey, type CacheNormalizeOptions } from './cache-key.js';
 import { redactString } from './redact.js';
@@ -118,12 +118,12 @@ export function extractTrajectory(
  * Resolves a semantic locator against the current live Snapshot without CSS selectors or LLM calls.
  * Returns undefined if zero or multiple ambiguous elements match (triggering safe LLM fallback).
  */
-export function matchSemanticElement(
-  snapshot: Snapshot,
+function matchInPool(
+  pool: ElementInfo[],
   spec: SemanticLocatorSpec,
   normalizeOptions?: CacheNormalizeOptions,
 ): ElementInfo | undefined {
-  const enabled = snapshot.elements.filter(el => !el.disabled && el.frame === spec.frame);
+  const enabled = pool.filter(el => !el.disabled && el.frame === spec.frame);
   const norm = (s: string | undefined) => normalizeTextForCache(s ?? '', normalizeOptions);
 
   const filters: ((el: ElementInfo) => boolean)[] = [
@@ -148,6 +148,17 @@ export function matchSemanticElement(
   return undefined;
 }
 
+export function matchSemanticElement(
+  snapshot: Snapshot,
+  spec: SemanticLocatorSpec,
+  normalizeOptions?: CacheNormalizeOptions,
+): ElementInfo | undefined {
+  return (
+    matchInPool(snapshot.elements, spec, normalizeOptions) ??
+    matchInPool((snapshot.scrollContainers ?? []).map(scrollContainerTarget), spec, normalizeOptions)
+  );
+}
+
 function buildReplayAction(
   step: TrajectoryStep,
   target: ElementInfo | undefined,
@@ -155,7 +166,14 @@ function buildReplayAction(
   quotedValues: Record<string, string>,
 ): { action: GroundedAction; values: Record<string, string> } | undefined {
   if (step.kind === 'scroll') {
-    return { action: { kind: 'scroll', direction: step.direction ?? 'down' }, values: {} };
+    return {
+      action: {
+        kind: 'scroll',
+        direction: step.direction ?? 'down',
+        ...(target ? { target } : {}),
+      },
+      values: {},
+    };
   }
   if (!target) return undefined;
 
@@ -271,7 +289,10 @@ export async function attemptTrajectoryReplay(
           const currentRoute = normalizeURLForCache(captured.data.url, normalizeOptions);
           const routeMatches = !step.route || currentRoute === step.route;
           if (routeMatches) {
-            target = matchSemanticElement(captured.data, step.locator, normalizeOptions);
+            target =
+              step.kind === 'scroll'
+                ? matchInPool((captured.data.scrollContainers ?? []).map(scrollContainerTarget), step.locator, normalizeOptions)
+                : matchSemanticElement(captured.data, step.locator, normalizeOptions);
             if (target) break;
           }
           if (performance.now() >= deadline) break;

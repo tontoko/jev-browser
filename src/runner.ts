@@ -236,7 +236,7 @@ export async function runGoal(host: RunHost, instruction: string, options: RunOp
         if(!action||!state||!matchesControl(state,action.expected)){input.applied=false;input.ref=undefined;delete input.target;}
       }
       const quoted=inputs.length?{}:inputBindings(instruction).values;
-      const offered=actionCandidates(observed.data,quoted,host.candidateLimit);
+      const offered=actionCandidates(observed.data,quoted,host.candidateLimit,{scoped:observed.scoped,windowScroll:observed.windowScroll});
       const actions=new Map([...offered].filter(([,action])=>(!inputs.length||!['fill','press'].includes(action.kind))&&!verifiedActionKeys.has(actionAuthorityKey(action,observed.data.url))));
       // The observation shows only `filled`, so a field holding its quoted value looks unchanged by the fill.
       // Like a supplied input that already matches, that fill has nothing left to do; the field's value is not shown.

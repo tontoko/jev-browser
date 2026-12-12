@@ -1,5 +1,6 @@
 // Bundled once for evaluation in a frame. It contains no model-generated code.
 import { computeAccessibleName, getRole, isInaccessible } from 'dom-accessibility-api';
+import { collectScrollContainers } from './dom-scroll.js';
 
 const normalize = (text: string | null | undefined) => (text ?? '').replace(/\s+/g, ' ').trim();
 function inert(el: Element): boolean {
@@ -210,7 +211,8 @@ export function observe(options: { maxElements: number; maxTexts: number; maxHre
     const parent = recordNodes.findIndex(other => other !== el && other.contains(el) && !recordNodes.some(between => between !== other && between !== el && other.contains(between) && between.contains(el)));
     return { index, parent: parent < 0 ? undefined : parent, readOnly: !el.matches('form,input,textarea,select,[contenteditable="true"]') && !el.querySelector('input,textarea,select,[contenteditable="true"]'), context: normalize(contextText(el)).slice(0, 1000), texts: textNodes.flatMap((node, i) => el === node || el.contains(node) ? [i] : []) };
   });
-  return { nodes, textNodes, textKinds, elements, texts, records, recordInventoryComplete:scanned<=6000, truncatedElements, truncatedTexts, changeKey: singlePassChange ? JSON.stringify(changeParts) : String(progressChanged(undefined, scopedRoots?.length ? scopedRoots : undefined)), busy: !!document.querySelector('[aria-busy="true"]') };
+  const { scrollNodes, scrollContainers } = collectScrollContainers(visited, visible, describe, contextText, normalize, scopedRoots);
+  return { nodes, textNodes, textKinds, elements, texts, records, scrollNodes, scrollContainers, recordInventoryComplete:scanned<=6000, truncatedElements, truncatedTexts, changeKey: singlePassChange ? JSON.stringify(changeParts) : String(progressChanged(undefined, scopedRoots?.length ? scopedRoots : undefined)), busy: !!document.querySelector('[aria-busy="true"]') };
 }
 
 /** No global text search: options must belong to the popup declared by this control. */

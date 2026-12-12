@@ -1,4 +1,4 @@
-import { actionDescription, modelDialog, modelElement, modelElementId, modelTexts } from '../actions.js';
+import { actionDescription, modelDialog, modelElement, modelElementId, modelScrollContainer, modelTexts } from '../actions.js';
 import { inputMetadata, type InputBinding } from '../bindings.js';
 import type { DecisionRequest } from '../decision.js';
 import type { Captured, RegionIndex } from '../observation.js';
@@ -173,6 +173,9 @@ export function buildActionDecisionRequest(params: ActionDecisionPromptInput): D
         title: observed.data.title,
         texts: modelTexts(observed.data.texts),
         elements: observed.data.elements.map(modelElement),
+        ...(observed.data.scrollContainers?.length
+          ? { scrollContainers: observed.data.scrollContainers.map(modelScrollContainer) }
+          : {}),
       },
       inputs: inputMetadata(inputs),
       history: steps.map(step => actionDescription(step.plan.action)),

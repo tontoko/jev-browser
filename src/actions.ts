@@ -1,8 +1,28 @@
-import type { Snapshot, GroundedAction, ElementInfo, BrowserDialog } from './types.js';
+import type { Snapshot, GroundedAction, ElementInfo, ScrollContainerInfo, BrowserDialog } from './types.js';
 import { BrowserError } from './errors.js';
 import { DECISION_REQUEST_BYTES, decisionRequestBytes, type DecisionRequest, type DecisionResult } from './decision.js';
 
-export function actionCandidates(snapshot: Snapshot, values: Record<string, string>, limit: number): Map<string, GroundedAction> {
+export function scrollContainerTarget(container: ScrollContainerInfo): ElementInfo {
+  return {
+    id: container.id,
+    frame: container.frame,
+    role: container.role,
+    name: container.name,
+    context: container.context,
+    tag: container.tag ?? 'div',
+    inputType: '',
+    disabled: false,
+    readOnly: false,
+    fillable: false,
+  };
+}
+
+export function actionCandidates(
+  snapshot: Snapshot,
+  values: Record<string, string>,
+  limit: number,
+  options?: { scoped?: boolean; windowScroll?: Snapshot['scroll'] },
+): Map<string, GroundedAction> {
   const result = new Map<string, GroundedAction>();
   const add = (action: GroundedAction) => {
     if (result.size >= limit) throw new BrowserError('CANDIDATE_LIMIT', 'Too many action candidates. Narrow scope or raise maxCandidates.');
@@ -28,8 +48,16 @@ export function actionCandidates(snapshot: Snapshot, values: Record<string, stri
     }
     if (target.popup && target.popup !== 'false' && ['button','link'].includes(target.role)) add({ kind: 'hover', target });
   }
-  if (snapshot.scroll.y < snapshot.scroll.maxY) add({ kind: 'scroll', direction: 'down' });
-  if (snapshot.scroll.y > 0) add({ kind: 'scroll', direction: 'up' });
+  const windowScroll = options?.windowScroll ?? snapshot.scroll;
+  if (!options?.scoped) {
+    if (windowScroll.y < windowScroll.maxY) add({ kind: 'scroll', direction: 'down' });
+    if (windowScroll.y > 0) add({ kind: 'scroll', direction: 'up' });
+  }
+  for (const container of snapshot.scrollContainers ?? []) {
+    const target = scrollContainerTarget(container);
+    if (container.y < container.maxY) add({ kind: 'scroll', direction: 'down', target });
+    if (container.y > 0) add({ kind: 'scroll', direction: 'up', target });
+  }
   return result;
 }
 /** Do not duplicate large option lists, DOM state, or literal input values in every choice. */
@@ -63,6 +91,19 @@ export function inputBindings(instruction: string, supplied?: Record<string, str
 
 /** Link URLs are extraction evidence, not action context: the link's name and row context identify it for act/observe/run. */
 export const modelTexts = (texts: Snapshot['texts']) => texts.filter(text => text.attribute !== 'href');
+
+export function modelScrollContainer(container: ScrollContainerInfo) {
+  return {
+    id: modelElementId(container.id),
+    frame: container.frame,
+    role: container.role,
+    name: container.name,
+    context: container.context,
+    y: container.y,
+    maxY: container.maxY,
+    height: container.height,
+  };
+}
 
 /** Summarization is explicit; the complete option inventory remains local for exact bindings. */
 export function modelElement(element: ElementInfo) {

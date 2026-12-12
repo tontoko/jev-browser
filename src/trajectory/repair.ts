@@ -1,3 +1,4 @@
+import { scrollContainerTarget } from '../actions.js';
 import type { DecisionEngine, DecisionRequest } from '../decision.js';
 import type { ActionKind, ElementInfo, Snapshot } from '../types.js';
 import type { SemanticLocatorSpec, TrajectoryStep } from './store.js';
@@ -40,7 +41,10 @@ export async function repairStepTarget(
   signal: AbortSignal,
 ): Promise<{ element: ElementInfo; confidence: number; usage?: { input_tokens: number; output_tokens: number }; elapsedMs?: number } | undefined> {
   if (!step.locator) return undefined;
-  const candidates = snapshot.elements.filter(el => el.frame === step.locator!.frame && compatibleForStep(el, step));
+  const pool = step.kind === 'scroll'
+    ? (snapshot.scrollContainers ?? []).map(scrollContainerTarget)
+    : snapshot.elements;
+  const candidates = pool.filter(el => el.frame === step.locator!.frame && compatibleForStep(el, step));
   if (!candidates.length || candidates.length > 64) return undefined;
 
   const criteria: DecisionRequest['questions'][string]['criteria'] = {

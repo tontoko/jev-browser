@@ -41,6 +41,10 @@ function valueExpression(valueKey: string | undefined, valuesVar: string): strin
 function stepToLine(step: TrajectoryStep, valuesVar: string): string {
   if (step.kind === 'scroll') {
     const dy = step.direction === 'up' ? -600 : 600;
+    if (step.locator) {
+      const loc = locatorExpression(step.locator);
+      return `await ${loc}.evaluate((el, top) => el.scrollBy({ top, behavior: 'instant' }), ${dy});`;
+    }
     return `await page.mouse.wheel(0, ${dy});`;
   }
   if (!step.locator) return `// Skipped ${step.kind} step without locator`;
