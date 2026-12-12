@@ -11,6 +11,8 @@ import {
   SqliteDecisionCache,
   SqliteTrajectoryStore,
 } from '../dist/index.js';
+import { capture } from '../dist/observation.js';
+import { attemptTrajectoryReplay } from '../dist/trajectory.js';
 import { engine, fixtureBrowser } from './helpers.mjs';
 
 let browser;
@@ -436,4 +438,110 @@ test('stale cached trajectory missing a supplied input path cannot verify comple
   assert.equal(warm.replay?.hit, false, 'Stale trajectory missing /student must not verify as a replay hit');
   assert.ok(counter.calls > callsBefore, 'Missing supplied input must fall back to runGoal');
   assert.deepEqual(warm.inputs, [{ path: '/student', applied: true, readback: false }]);
+});
+
+test('drifted locator exits poll early on DOM quiescence before repairStepTarget and runGoal fallback', async t => {
+  const store = new MemoryTrajectoryStore();
+  let repairCalls = 0;
+  const decider = {
+    async decide(request, opts) {
+      if (request.questions.repair_target) repairCalls++;
+      return engine((q, r, id) => {
+        if (id === 'repair_target') return c => c && typeof c === 'object' && c.role === 'button' && c.name === 'Confirm reservation';
+        if (id.startsWith('bind_')) return r.state.page.elements.find(e => e.name === ['Lesson date', 'Student name'][Number(id.slice(5))])?.id ?? '__none__';
+        if (id.startsWith('effect_')) return r.state.actions?.[id.slice(7)]?.kind === 'click' ? 'commit' : 'advance';
+        return id === 'action' ? c => c?.kind === 'click' : '__none__';
+      }).decide(request, opts);
+    },
+  };
+  const baseUrl = await startBookingServer(t, { uuid: '550e8400-e29b-41d4-a716-446655440001', csrf: 'csrf_token_quiesce_111111111111', today: '2026-12-01', submitLabel: 'Save booking' });
+  const driftedUrl = await startBookingServer(t, { uuid: '550e8400-e29b-41d4-a716-446655440002', csrf: 'csrf_token_quiesce_222222222222', today: '2026-12-02', submitLabel: 'Confirm reservation' });
+  const page = await browser.newPage(), core = new JevBrowser({ page, engine: decider });
+  t.after(async () => { await core.close(); await page.close(); });
+  const runBooking = (date, student, trajectory, settleTimeoutMs) => core.run('Fill the lesson date and student name, then submit.', {
+    values: { date, student }, trajectory, settleTimeoutMs, timeoutMs: 8000,
+    until: async p => (await p.locator('#out').textContent()) === `SAVED:${date}:${student}`,
+  });
+  await page.goto(baseUrl);
+  const cold = await runBooking('2026-12-10', 'Alice', store, 500);
+  assert.equal(cold.status, 'complete');
+  const savedBeforeDrift = structuredClone(store.get(cold.replay.key));
+  await page.goto(driftedUrl);
+  const healStart = performance.now();
+  const healed = await runBooking('2026-12-11', 'Bob', { store, selfHeal: true }, 3000);
+  const healElapsed = performance.now() - healStart;
+  assert.deepEqual([healed.status, healed.replay?.hit, healed.replay?.repairedSteps, repairCalls], ['complete', true, 1, 1]);
+  assert.ok(healElapsed < 1800, `Expected early exit before repair (<1800ms), got ${Math.round(healElapsed)}ms`);
+  store.set(cold.replay.key, savedBeforeDrift);
+  await page.goto(driftedUrl);
+  const fbStart = performance.now();
+  const fb = await runBooking('2026-12-12', 'Carol', { store, selfHeal: false }, 3000);
+  const fbElapsed = performance.now() - fbStart;
+  assert.deepEqual([fb.status, fb.replay?.hit], ['complete', false]);
+  assert.ok(fb.replay.fallbackSteps >= 1 && fbElapsed < 1800, `Expected early exit before fallback (<1800ms), got ${Math.round(fbElapsed)}ms`);
+});
+
+test('delayed DOM render with aria-busy="true" keeps polling and replays with zero LLM calls', async t => {
+  const store = new MemoryTrajectoryStore();
+  let delayed = false, llmCalls = 0;
+  const server = createServer((req, res) => {
+    res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+    res.end(`<!doctype html><html><body><div id="box" ${delayed ? 'aria-busy="true"' : ''}>${delayed ? 'Loading...' : '<button id="go">Continue</button>'}</div><p id="done"></p><script>const wire=()=>{const b=document.getElementById('go');if(b)b.onclick=()=>{document.getElementById('done').textContent='OK';};};wire();${delayed ? "setTimeout(()=>{const box=document.getElementById('box');box.removeAttribute('aria-busy');box.innerHTML='<button id=\"go\">Continue</button>';wire();},220);" : ''}</script></body></html>`);
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  const url = `http://127.0.0.1:${server.address().port}/step`;
+  const decider = { async decide(req, opts) { llmCalls++; return engine((q, r, id) => (id === 'action' ? c => c?.kind === 'click' : id.startsWith('effect_') ? 'commit' : '__none__')).decide(req, opts); } };
+  const page = await browser.newPage(), core = new JevBrowser({ page, engine: decider });
+  t.after(async () => { await core.close(); await page.close(); });
+  const runStep = settleTimeoutMs => core.run('Click Continue.', { trajectory: store, until: async p => (await p.locator('#done').textContent()) === 'OK', settleTimeoutMs, timeoutMs: 8000 });
+  await page.goto(url);
+  assert.equal((await runStep(500)).status, 'complete');
+  const callsAfterCold = llmCalls;
+  delayed = true;
+  await page.goto(url);
+  const warm = await runStep(2000);
+  assert.deepEqual([warm.status, warm.replay?.hit, warm.usage.requests, llmCalls], ['complete', true, 0, callsAfterCold]);
+});
+
+test('explicit settleTimeoutMs < 500 is honored and superseded captures are disposed immediately', async t => {
+  const page = await browser.newPage();
+  t.after(async () => { await page.close(); });
+  await page.setContent('<main aria-busy="true"><input aria-label="Note"><button>Submit</button></main>');
+  const pollDisposed = [];
+  let prevPollId;
+  const pollHost = {
+    page: () => page, operation: () => ({ signal: new AbortController().signal, timeoutMs: 5000 }),
+    perform: async () => { throw new Error('should not perform'); }, assert: async () => undefined,
+    async capture() {
+      if (prevPollId !== undefined) assert.ok(pollDisposed.includes(prevPollId), 'Previous poll capture must be disposed before next capture');
+      const cap = await capture(page, { maxElements: 50, maxTexts: 50 });
+      const id = cap.data.id, origDispose = cap.dispose.bind(cap);
+      cap.dispose = async () => { pollDisposed.push(id); await origDispose(); };
+      prevPollId = id;
+      return cap;
+    },
+  };
+  const missingRecord = { version: 1, key: 'k', instruction: 'click missing', startRoute: page.url(), recordedAt: '2026-12-01T00:00:00Z', steps: [{ route: '', kind: 'click', locator: { frame: 0, role: 'button', name: 'Missing', tag: 'button' } }] };
+  const t0 = performance.now();
+  assert.equal((await attemptTrajectoryReplay(pollHost, missingRecord, 'click missing', { settleTimeoutMs: 50 })).status, 'failed');
+  assert.ok(performance.now() - t0 < 450 && pollDisposed.length >= 1, 'settleTimeoutMs: 50 must not clamp to 500ms');
+  const disposed = new Set();
+  let seq = 0, reusableId, clearedBeforeStep2 = false;
+  const mockHost = {
+    page: () => page, operation: () => ({ signal: new AbortController().signal, timeoutMs: 5000 }), assert: async () => undefined,
+    async capture() {
+      const id = `c${++seq}`;
+      if (seq === 2 && reusableId) clearedBeforeStep2 = disposed.has(reusableId);
+      return { page, frames: new Map(), rawURL: 'http://localhost/x', changeKeys: {}, reread: async () => { throw new Error('unused'); }, refs: new Map(), dispose: async () => { disposed.add(id); }, data: { id, url: 'http://localhost/x', title: 't', elements: [{ id: 'e1', frame: 0, role: 'textbox', name: 'Note', tag: 'input', fillable: true, disabled: false }, { id: 'e2', frame: 0, role: 'button', name: 'Submit', tag: 'button', disabled: false }], texts: [], records: [], truncated: false, truncatedElements: false, truncatedTexts: false, recordInventoryComplete: true, scroll: { y: 0, maxY: 0, height: 600 } } };
+    },
+    async perform(plan, cap) { if (plan.action.kind === 'fill') reusableId = cap.data.id; return { status: 'executed', plan, url: cap.data.url }; },
+  };
+  const t1 = performance.now();
+  assert.equal((await attemptTrajectoryReplay(mockHost, missingRecord, 'click missing', { settleTimeoutMs: 80 })).status, 'failed');
+  assert.ok(performance.now() - t1 >= 65 && performance.now() - t1 < 450, 'Empty changeKeys must fall back to settleTimeoutMs');
+  seq = 0; disposed.clear(); reusableId = undefined; clearedBeforeStep2 = false;
+  const twoStep = { version: 1, key: 'k2', instruction: 'fill note and click', startRoute: 'http://localhost/x', recordedAt: '2026-12-01T00:00:00Z', steps: [{ route: '', kind: 'fill', valueKey: '/note', locator: { frame: 0, role: 'textbox', name: 'Note', tag: 'input' } }, { route: '', kind: 'click', locator: { frame: 0, role: 'button', name: 'Submit', tag: 'button' } }] };
+  const r2 = await attemptTrajectoryReplay(mockHost, twoStep, 'fill note and click', { values: { note: 'hi' }, settleTimeoutMs: 50, until: async () => { assert.ok(disposed.has(reusableId), 'reusableCapture must be disposed immediately when cleared'); return true; } });
+  assert.deepEqual([r2.status, clearedBeforeStep2], ['verified', false]);
 });
