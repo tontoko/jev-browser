@@ -359,6 +359,64 @@ export async function verifyOwnedOption(control:ElementRef,option:ElementRef):Pr
   if(!await control.handle.evaluate(check,option.handle))throw new BrowserError('STALE_TARGET','The option no longer uniquely belongs to the observed combobox.');
 }
 
+export async function readComboboxControl(ref: ElementRef): Promise<{ connected: boolean; value: string; expanded: boolean; valid: boolean; normalized: true }> {
+  await ensureDom(ref.frame);
+  const read = domCallFast(
+    'el',
+    `const input = el;
+    return {
+      connected: el.isConnected,
+      value: JevDOM.comboboxValue(el),
+      expanded: el.getAttribute('aria-expanded') === 'true',
+      valid: (!('validity' in el) || input.validity.valid) && el.getAttribute('aria-invalid') !== 'true',
+      normalized: true,
+    };`,
+  ) as (el: Element) => { connected: boolean; value: string; expanded: boolean; valid: boolean; normalized: true };
+  return ref.handle.evaluate(read);
+}
+
+export async function waitForComboboxValue(
+  ref: ElementRef,
+  expected: string,
+  operation: { timeoutMs: number; signal: AbortSignal },
+): Promise<void> {
+  await ensureDom(ref.frame);
+  const ready = domCallFast(
+    'args',
+    `return Boolean(JevDOM) && args.element.isConnected && args.element.getAttribute('aria-expanded') !== 'true' && JevDOM.comboboxValue(args.element) === args.wanted;`,
+  ) as (args: { element: Element; wanted: string }) => boolean;
+  const wait = await ref.frame.waitForFunction(
+    ready,
+    { element: ref.handle, wanted: expected },
+    { timeout: operation.timeoutMs, signal: operation.signal, polling: 50 },
+  );
+  await wait.dispose();
+}
+
+export async function resolveOwnedComboboxOption(
+  captured: Captured,
+  ownerRef: ElementRef,
+  wanted: string,
+): Promise<ElementInfo | undefined> {
+  const candidates = [...captured.refs.values()].filter(
+    ref => ref.frame === ownerRef.frame && ref.info.role === 'option' && !ref.info.disabled,
+  );
+  if (!candidates.length) return undefined;
+  await ensureDom(ownerRef.frame);
+  const find = domCallFast(
+    'args',
+    `const matches = JevDOM.matchingComboboxOptions(args.owner, args.wanted);
+    if (matches.length !== 1) return -1;
+    return args.candidates.indexOf(matches[0]);`,
+  ) as (args: { owner: Element; wanted: string; candidates: Element[] }) => number;
+  const idx = await ownerRef.frame.evaluate(find, {
+    owner: ownerRef.handle,
+    wanted,
+    candidates: candidates.map(c => c.handle),
+  });
+  return idx >= 0 ? candidates[idx]?.info : undefined;
+}
+
 /** Re-read the same observed source rather than a same-position replacement. */
 export async function currentSemanticEvidence(page: Page, captured: Captured, evidence: SemanticEvidence, scope?:Scope): Promise<SemanticEvidence | undefined> {
   if (page.url() !== captured.rawURL) return;

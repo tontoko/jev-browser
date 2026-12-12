@@ -22,6 +22,7 @@ export function actionCandidates(snapshot: Snapshot, values: Record<string, stri
       else if (target.role !== 'radio') add({ kind: 'uncheck', target });
     } else if (target.fillable) {
       if (!target.readOnly) for (const valueKey of Object.keys(values)) add({ kind: 'fill', target, valueKey });
+      else if (target.role === 'combobox') add({ kind: 'click', target });
       add({ kind: 'press', target, key: 'Enter' });
     } else {
       add({ kind: 'click', target });

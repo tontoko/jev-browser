@@ -4,7 +4,7 @@ import { inputBindings } from './actions.js';
 import { flattenInputs, inputAction } from './bindings.js';
 import { normalizeTextForCache, normalizeURLForCache, normalizedCacheKey, type CacheNormalizeOptions } from './cache-key.js';
 import { redactString } from './redact.js';
-import type { Captured } from './observation.js';
+import { resolveOwnedComboboxOption, type Captured } from './observation.js';
 import type { ActionKind, ActionPlan, ActResult, ElementInfo, GroundedAction, RunHostLike, RunOptions, RunResult, RunVerification, Snapshot } from './types.js';
 import { formatLocatorPatch, repairStepTarget, type HealEvent, type TrajectoryRepairOptions } from './trajectory/repair.js';
 import {
@@ -148,11 +148,36 @@ export function matchSemanticElement(
   return undefined;
 }
 
+const normalizeOptionLabel = (value: string) => value.replace(/\s+/g, ' ').trim();
+
+async function matchBoundOptionElement(
+  captured: Captured,
+  step: TrajectoryStep,
+  wanted: string,
+  ownerLocator: SemanticLocatorSpec | undefined,
+  normalizeOptions?: CacheNormalizeOptions,
+): Promise<{ target: ElementInfo; ownerId?: string } | undefined> {
+  if (ownerLocator) {
+    const ownerInfo = matchSemanticElement(captured.data, ownerLocator, normalizeOptions);
+    const ownerRef = ownerInfo ? captured.refs.get(ownerInfo.id) : undefined;
+    if (ownerRef) {
+      const owned = await resolveOwnedComboboxOption(captured, ownerRef, wanted);
+      return owned ? { target: owned, ownerId: ownerRef.info.id } : undefined;
+    }
+  }
+  const normalizedWanted = normalizeOptionLabel(wanted);
+  const matches = captured.data.elements.filter(
+    el => !el.disabled && el.frame === step.locator!.frame && el.role === 'option' && normalizeOptionLabel(el.name) === normalizedWanted,
+  );
+  return matches.length === 1 ? { target: matches[0]! } : undefined;
+}
+
 function buildReplayAction(
   step: TrajectoryStep,
   target: ElementInfo | undefined,
   inputsMap: Map<string, ReturnType<typeof flattenInputs>[number]>,
   quotedValues: Record<string, string>,
+  ownerId?: string,
 ): { action: GroundedAction; values: Record<string, string> } | undefined {
   if (step.kind === 'scroll') {
     return { action: { kind: 'scroll', direction: step.direction ?? 'down' }, values: {} };
@@ -161,6 +186,13 @@ function buildReplayAction(
 
   if (step.valueKey !== undefined && inputsMap.has(step.valueKey)) {
     const binding = inputsMap.get(step.valueKey)!;
+    if (step.kind === 'click' && target.role === 'option') {
+      if (typeof binding.value !== 'string' || !binding.value.trim()) return undefined;
+      return {
+        action: { kind: 'click', target, valueKey: step.valueKey, ...(ownerId ? { ownerId } : {}) },
+        values: {},
+      };
+    }
     const op = inputAction(binding, target);
     if (!op) return undefined;
     return {
@@ -240,6 +272,7 @@ export async function attemptTrajectoryReplay(
   const captures = new Set<Captured>();
 
   let reusableCapture: Captured | undefined;
+  const comboboxOwners = new Map<string, SemanticLocatorSpec>();
   const formInputKinds = new Set<ActionKind>(['fill', 'check', 'uncheck', 'select', 'deselect']);
   try {
     for (let i = 0; i < record.steps.length; i++) {
@@ -247,6 +280,16 @@ export async function attemptTrajectoryReplay(
       const step = record.steps[i]!;
       let captured: Captured | undefined;
       let target: ElementInfo | undefined;
+      let ownerId: string | undefined;
+      const boundOptionBinding =
+        step.kind === 'click' && step.locator?.role === 'option' && step.valueKey !== undefined
+          ? inputsMap.get(step.valueKey)
+          : undefined;
+      const boundOptionValue =
+        boundOptionBinding && typeof boundOptionBinding.value === 'string' && boundOptionBinding.value.trim()
+          ? boundOptionBinding.value
+          : undefined;
+      if (boundOptionBinding && !boundOptionValue) return fail(i);
       const deadline = performance.now() + settleMs;
       const pollIntervals = [25, 40, 60, 100];
 
@@ -271,8 +314,23 @@ export async function attemptTrajectoryReplay(
           const currentRoute = normalizeURLForCache(captured.data.url, normalizeOptions);
           const routeMatches = !step.route || currentRoute === step.route;
           if (routeMatches) {
-            target = matchSemanticElement(captured.data, step.locator, normalizeOptions);
-            if (target) break;
+            if (boundOptionValue !== undefined) {
+              const matched = await matchBoundOptionElement(
+                captured,
+                step,
+                boundOptionValue,
+                comboboxOwners.get(step.valueKey!),
+                normalizeOptions,
+              );
+              if (matched) {
+                target = matched.target;
+                ownerId = matched.ownerId;
+                break;
+              }
+            } else {
+              target = matchSemanticElement(captured.data, step.locator, normalizeOptions);
+              if (target) break;
+            }
           }
           if (performance.now() >= deadline) break;
           const waitMs = pollIntervals[Math.min(pollAttempt, pollIntervals.length - 1)]!;
@@ -283,7 +341,7 @@ export async function attemptTrajectoryReplay(
       if (!captured) return fail(i);
       let stepConfidence = 1;
       let stepModel = 'trajectory-replay';
-      if (step.locator && !target && repair?.engine) {
+      if (step.locator && !target && !boundOptionBinding && repair?.engine) {
         const repaired = await repairStepTarget(captured.data, step, instruction, repair.engine, repair.minConfidence ?? 0.85, host.operation().signal);
         if (repaired) {
           target = repaired.element;
@@ -315,7 +373,7 @@ export async function attemptTrajectoryReplay(
       }
       if (step.locator && !target) return fail(i);
 
-      const built = buildReplayAction(step, target, inputsMap, quoted);
+      const built = buildReplayAction(step, target, inputsMap, quoted, ownerId);
       if (!built) return fail(i);
 
       const plan: ActionPlan = {
@@ -329,7 +387,10 @@ export async function attemptTrajectoryReplay(
       try {
         const result = await host.perform(plan, captured, built.values, () => undefined);
         replayedSteps.push(result);
-        reusableCapture = formInputKinds.has(step.kind) ? captured : undefined;
+        reusableCapture = formInputKinds.has(step.kind) && target?.role !== 'combobox' ? captured : undefined;
+        if (target?.role === 'combobox' && step.locator && step.valueKey !== undefined) {
+          comboboxOwners.set(step.valueKey, step.locator);
+        }
         if (step.valueKey !== undefined && inputsMap.has(step.valueKey)) appliedInputPaths.add(step.valueKey);
         if (result.status === 'dialog') {
           return fail(i);

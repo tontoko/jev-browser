@@ -47,6 +47,42 @@ export function checkedState(el: Element): boolean | 'mixed' | undefined {
   const value = el.getAttribute('aria-checked');
   return value === 'mixed' ? 'mixed' : value === 'true' ? true : value === 'false' ? false : undefined;
 }
+function popupIds(el: Element): string[] {
+  const seen = new Set<string>();
+  for (const attr of ['aria-controls', 'aria-owns'] as const) {
+    const raw = el.getAttribute(attr);
+    if (!raw) continue;
+    for (const id of raw.split(/\s+/)) if (id) seen.add(id);
+  }
+  return [...seen];
+}
+function visibleTextExcludingAriaHidden(el: Element): string {
+  if (!(el instanceof HTMLElement)) return el.textContent ?? '';
+  if (!el.querySelector('[aria-hidden="true"]')) return el.innerText ?? el.textContent ?? '';
+  const parts: string[] = [];
+  const ownVisible = getComputedStyle(el).visibility === 'visible';
+  for (const child of el.childNodes) {
+    if (child.nodeType === Node.TEXT_NODE) {
+      if (ownVisible) parts.push(child.textContent ?? '');
+      continue;
+    }
+    if (!(child instanceof Element) || child.getAttribute('aria-hidden') === 'true') continue;
+    if (child instanceof HTMLElement) {
+      const style = getComputedStyle(child);
+      if (style.display === 'none') continue;
+      const text = visibleTextExcludingAriaHidden(child);
+      parts.push(style.display.startsWith('inline') ? text : ` ${text} `);
+    }
+  }
+  return parts.join('');
+}
+/** Normalized combobox display text: aria-valuetext, input value, or visible text excluding aria-hidden subtrees. */
+export function comboboxValue(el: Element): string {
+  const valueText = el.getAttribute('aria-valuetext');
+  if (valueText !== null) return normalize(valueText);
+  if (el instanceof HTMLInputElement) return normalize(el.value);
+  return normalize(visibleTextExcludingAriaHidden(el));
+}
 export function describe(el: Element) {
   const input = el as HTMLInputElement;
   const role = getRole(el) ?? (editableHost(el) ? 'textbox' : '');
@@ -63,7 +99,7 @@ export function describe(el: Element) {
     inputType: el instanceof HTMLInputElement ? input.type : '',
     fieldName: el.getAttribute('name') ?? '',
     popup: el.getAttribute('aria-haspopup') ?? undefined,
-    controls: (el.getAttribute('aria-controls') ?? el.getAttribute('aria-owns') ?? '').split(/\s+/).filter(Boolean),
+    controls: popupIds(el),
     expanded: el.getAttribute('aria-expanded') === 'true',
     ...(role === 'option' ? {listboxId:el.closest('[role="listbox"]')?.id} : {}),
     ...('form' in el && (el as HTMLInputElement).form ? {
@@ -216,14 +252,37 @@ export function observe(options: { maxElements: number; maxTexts: number; maxHre
 /** No global text search: options must belong to the popup declared by this control. */
 export function matchingComboboxOptions(element: Element, wanted: string): Element[] {
   if (!element.isConnected) return [];
-  const root = element.getRootNode() as Document | ShadowRoot;
-  const ids = (element.getAttribute('aria-controls') ?? element.getAttribute('aria-owns') ?? '').split(/\s+/).filter(Boolean);
+  const root = element.getRootNode();
+  const lookup = (id: string): Element | null => {
+    const inRoot = root instanceof Document || root instanceof ShadowRoot ? root.getElementById(id) : null;
+    if (inRoot) return inRoot;
+    return root instanceof ShadowRoot ? element.ownerDocument.getElementById(id) : null;
+  };
+  const targetText = normalize(wanted);
+  const listboxes = new Set<Element>();
+  for (const id of popupIds(element)) {
+    const popup = lookup(id);
+    if (!popup || !visible(popup)) continue;
+    if (popup.getAttribute('role') === 'listbox') {
+      listboxes.add(popup);
+    } else {
+      for (const descendant of popup.querySelectorAll('[role="listbox"]')) {
+        if (visible(descendant)) listboxes.add(descendant);
+      }
+    }
+  }
   const matches = new Set<Element>();
-  for (const id of ids) {
-    const popup = root.getElementById(id);
-    if (!popup || popup.getAttribute('role') !== 'listbox' || !visible(popup)) continue;
-    for (const option of popup.querySelectorAll('[role="option"]'))
-      if (option.closest('[role="listbox"]') === popup && visible(option) && !option.matches(':disabled,[aria-disabled="true"]') && normalize(computeAccessibleName(option)) === normalize(wanted)) matches.add(option);
+  for (const listbox of listboxes) {
+    for (const option of listbox.querySelectorAll('[role="option"]')) {
+      if (
+        option.closest('[role="listbox"]') === listbox &&
+        visible(option) &&
+        !option.matches(':disabled,[aria-disabled="true"]') &&
+        normalize(computeAccessibleName(option)) === targetText
+      ) {
+        matches.add(option);
+      }
+    }
   }
   return [...matches];
 }
