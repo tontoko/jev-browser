@@ -3,6 +3,11 @@ import type { SnapshotDiff } from './snapshot-diff.js';
 
 const CONTROL_OR_LINE_BREAK_RE = /[\p{Cc}\u2028\u2029]+/gu;
 const WHITESPACE_RE = /\s+/g;
+const NON_ALNUM_RE = /[^\p{L}\p{N}]+/gu;
+
+function normalizeIdentifier(value: string): string {
+  return value.toLowerCase().replace(NON_ALNUM_RE, '');
+}
 
 /** Collapses newlines, control characters, and runs of whitespace into single spaces so values stay on one line. */
 function sanitizeSingleLine(value: string): string {
@@ -32,7 +37,13 @@ function formatElementLine(el: ElementInfo): string {
   if (el.expanded === true) flags.push('expanded');
   if (el.multiple) flags.push('multiple');
   if (el.inputType && el.inputType !== 'text' && el.tag === 'input') flags.push(`type=${sanitizeFlagValue(el.inputType)}`);
-  if (el.fieldName) flags.push(`name=${sanitizeFlagValue(el.fieldName)}`);
+  if (el.fieldName) {
+    const normField = normalizeIdentifier(el.fieldName);
+    const normName = el.name ? normalizeIdentifier(el.name) : '';
+    if (!normField || normField !== normName) {
+      flags.push(`name=${sanitizeFlagValue(el.fieldName)}`);
+    }
+  }
   if (el.frame > 0) flags.push(`frame=${el.frame}`);
   const label = el.name ? ` ${formatQuotedLabel(el.name, 120)}` : '';
   const suffix = flags.length ? ` [${flags.join(', ')}]` : '';
@@ -53,13 +64,24 @@ export function formatCompactSnapshot(snapshot: Snapshot): {
 } {
   const lines: string[] = [];
   lines.push(`# ${sanitizeSingleLine(snapshot.title) || '(untitled)'} (${sanitizeSingleLine(snapshot.url)})`);
+  const controlLabels = new Set<string>();
   if (snapshot.elements.length) {
     lines.push('## Controls');
-    for (const el of snapshot.elements) lines.push(formatElementLine(el));
+    for (const el of snapshot.elements) {
+      lines.push(formatElementLine(el));
+      if (el.name) {
+        const cleanLabel = sanitizeSingleLine(el.name).toLowerCase();
+        if (cleanLabel) controlLabels.add(cleanLabel);
+      }
+    }
   }
   if (snapshot.texts.length) {
     const visibleTexts = snapshot.texts
-      .filter(t => !t.attribute && t.text.trim())
+      .filter(t => {
+        if (t.attribute) return false;
+        const clean = sanitizeSingleLine(t.text);
+        return Boolean(clean) && !controlLabels.has(clean.toLowerCase());
+      })
       .slice(0, 60);
     if (visibleTexts.length) {
       lines.push('## Text');
@@ -95,6 +117,7 @@ export function formatCompactDiff(diff: SnapshotDiff): {
     const label = ch.after.name ? ` ${formatQuotedLabel(ch.after.name, 100)}` : '';
     const state: string[] = [];
     if (ch.after.disabled !== ch.before.disabled) state.push(`disabled=${ch.after.disabled}`);
+    if (ch.after.readOnly !== ch.before.readOnly) state.push(`readonly=${Boolean(ch.after.readOnly)}`);
     if (ch.after.filled !== ch.before.filled) state.push(`filled=${Boolean(ch.after.filled)}`);
     if (ch.after.checked !== ch.before.checked) state.push(`checked=${String(ch.after.checked)}`);
     if (ch.after.expanded !== ch.before.expanded) state.push(`expanded=${String(ch.after.expanded)}`);
@@ -104,8 +127,8 @@ export function formatCompactDiff(diff: SnapshotDiff): {
     const label = rm.name ? ` ${formatQuotedLabel(rm.name, 100)}` : '';
     lines.push(`- ${sanitizeFlagValue(rm.role)}${label}`);
   }
-  for (const txt of diff.addedTexts.slice(0, 30)) lines.push(`+text: ${sanitizeSingleLine(txt.text).slice(0, 140)}`);
-  for (const txt of diff.removedTexts.slice(0, 20)) lines.push(`-text: ${sanitizeSingleLine(txt.text).slice(0, 140)}`);
+  for (const txt of diff.addedTexts.filter(t => !t.attribute).slice(0, 30)) lines.push(`+text: ${sanitizeSingleLine(txt.text).slice(0, 140)}`);
+  for (const txt of diff.removedTexts.filter(t => !t.attribute).slice(0, 20)) lines.push(`-text: ${sanitizeSingleLine(txt.text).slice(0, 140)}`);
   if (!lines.length) lines.push('(no changes)');
   return {
     url: diff.toUrl,
