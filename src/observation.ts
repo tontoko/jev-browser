@@ -5,6 +5,7 @@ import { isDeepStrictEqual } from 'node:util';
 import type { ElementHandle, JSHandle, Page, Frame, Locator } from 'playwright-core';
 import type { Snapshot, ElementInfo, SemanticEvidence, SemanticLocatorProperty } from './types.js';
 import { BrowserError, browserError, sanitizePublicUrl, type BrowserErrorCode } from './errors.js';
+import { sameRouteIdentity } from './url-identity.js';
 import type * as DOM from './dom.js';
 
 let bundle: string | undefined;
@@ -86,6 +87,30 @@ interface CaptureOptions { signal?: AbortSignal; deadline?: number; semanticRefs
 // Playwright reports these when a frame is removed, or its document replaced, during an evaluation.
 const detachedFrame = /Frame (?:was|has been) detached/;
 const replacedDocument = (error: unknown) => error instanceof BrowserError ? error.code === 'STALE_SNAPSHOT' : error instanceof Error && /Execution context was destroyed/.test(error.message);
+function delay(ms: number, signal?: AbortSignal): Promise<void> {
+  if (ms <= 0) return Promise.resolve();
+  signal?.throwIfAborted();
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(signal?.reason);
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+async function waitForCaptureRetry(page: Page, attempt: number, maxWaitMs: number, signal?: AbortSignal): Promise<void> {
+  const readyState = await page.evaluate(() => document.readyState).catch(() => 'loading');
+  signal?.throwIfAborted();
+  if (readyState === 'loading') {
+    await page.waitForLoadState('domcontentloaded', { timeout: maxWaitMs, ...(signal ? { signal } : {}) }).catch(() => undefined);
+    return;
+  }
+  await delay(Math.min(maxWaitMs, attempt * 50), signal);
+}
 /** Observation is read-only, so a capture interrupted by navigation is retaken a bounded number of times. */
 export async function capture(page: Page, options: CaptureOptions): Promise<Captured> {
   for (let attempt = 1; ; attempt++) {
@@ -97,7 +122,7 @@ export async function capture(page: Page, options: CaptureOptions): Promise<Capt
       options.signal?.throwIfAborted();
       const wait = Math.min(2_000, Math.floor((options.deadline ?? Infinity) - performance.now()));
       if (attempt >= 3 || wait <= 0) throw new BrowserError('STALE_SNAPSHOT', 'Page kept navigating while it was being observed. Observe again.', { retryable: true });
-      await page.waitForLoadState('domcontentloaded', { timeout: wait, ...(options.signal ? { signal: options.signal } : {}) }).catch(() => undefined);
+      await waitForCaptureRetry(page, attempt, wait, options.signal);
       options.signal?.throwIfAborted();
     }
   }
@@ -203,7 +228,7 @@ async function captureOnce(page: Page, options: CaptureOptions): Promise<Capture
     }
     data.truncated = data.truncatedElements || data.truncatedTexts;
     options.signal?.throwIfAborted();
-    if (page.url() !== rawURL) throw new BrowserError('STALE_SNAPSHOT', 'Page navigated while it was being observed. Observe again.', { retryable: true });
+    if (!sameRouteIdentity(page.url(), rawURL)) throw new BrowserError('STALE_SNAPSHOT', 'Page navigated while it was being observed. Observe again.', { retryable: true });
     if (options.requireScope && options.scope && !scopeFound) throw new BrowserError('SCOPE_NOT_FOUND', 'The observation scope matched no element. Check the selector, or wait for that region to appear.');
     const retained = selection;
     return { page, frames, data, refs, textRefs, rawURL, changeKeys, dispose,
@@ -251,10 +276,10 @@ export async function verifyTarget(ref: ElementRef, signal?: AbortSignal): Promi
 
 /** A captured target still belongs to the observation that authorized it: same Page and document, same frame document, and inside the captured scope roots. */
 async function withinCapturedScope(page: Page, captured: Captured, ref: { frame: Frame; handle: ElementHandle<Element> }): Promise<boolean> {
-  if (page !== captured.page || page.isClosed() || page.url() !== captured.rawURL || ref.frame.isDetached() || !page.frames().includes(ref.frame)) return false;
+  if (page !== captured.page || page.isClosed() || !sameRouteIdentity(page.url(), captured.rawURL) || ref.frame.isDetached() || !page.frames().includes(ref.frame)) return false;
   if (captured.anchor && !await withinCapturedScope(page, captured.anchor.capture, captured.anchor.ref)) return false;
   const boundary = [...captured.frames.values()].find(entry => entry.frame === ref.frame);
-  if (!boundary || ref.frame.url() !== boundary.rawURL) return false;
+  if (!boundary || !sameRouteIdentity(ref.frame.url(), boundary.rawURL)) return false;
   if (!boundary.roots) return true;
   await ensureDom(ref.frame);
   const inside = domCallFast('element', 'roots', `return element.isConnected && roots.every(root => root.isConnected) && JevDOM.withinSemanticRoots(element, roots);`) as (element: Element, roots: Element[]) => boolean;

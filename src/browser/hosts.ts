@@ -5,6 +5,7 @@ import { BrowserError } from '../errors.js';
 import type { NativeBrowser } from '../native.js';
 import type { NativeCommand } from '../native-schemas.js';
 import { capture, verifyCapturedTarget, type Captured, type Scope } from '../observation.js';
+import { sameRouteIdentity } from '../url-identity.js';
 import type { PerfAuditResult } from '../perf-audit.js';
 import type { BlockedPolicyEvent } from '../safety-policy.js';
 import type { ScreenController } from '../screen.js';
@@ -83,7 +84,7 @@ export async function resolveNativeTarget(
   if (elementRef.test(id)) {
     const captured = snapshotCapture?.refs.has(id) ? snapshotCapture : pending?.captured;
     const ref = captured?.refs.get(id);
-    if (!captured || !ref || page.url() !== captured.rawURL) {
+    if (!captured || !ref || !sameRouteIdentity(page.url(), captured.rawURL)) {
       throw new BrowserError('STALE_TARGET', 'Snapshot reference is expired or from another page. Take a new snapshot.');
     }
     await verifyCapturedTarget(page, captured, ref);
@@ -106,7 +107,7 @@ export async function withScopedRef<T>(
   const id = refId(scope);
   const captured = snapshotCapture?.refs.has(id) ? snapshotCapture : pending?.captured;
   const ref = captured?.refs.get(id);
-  if (!captured || !ref || page.url() !== captured.rawURL) {
+  if (!captured || !ref || !sameRouteIdentity(page.url(), captured.rawURL)) {
     throw new BrowserError('STALE_TARGET', 'The scope ref is expired or from another page. Take a new snapshot, or locate it again.');
   }
   await verifyCapturedTarget(page, captured, ref, operation.signal);
