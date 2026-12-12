@@ -1,6 +1,5 @@
 import { createHash } from 'node:crypto';
 import type { Page } from 'playwright-core';
-import { BrowserError } from '../errors.js';
 import type { NativeCommand } from '../native-schemas.js';
 import { publicURL, type Captured } from '../observation.js';
 import { runPerfAudit, type PerfAuditOptions, type PerfAuditResult } from '../perf-audit.js';
@@ -11,7 +10,6 @@ import type {
   OperationOptions,
   ReadPageResult,
   Snapshot,
-  WebMcpToolInfo,
 } from '../types.js';
 
 export interface TakeScreenshotRequest {
@@ -164,58 +162,6 @@ export async function extractPageContent(page: Page, maxChars: number): Promise<
     };
   }, maxChars);
   return { url: publicURL(page.url()), ...extracted };
-}
-
-export async function executeWebMcp(
-  page: Page,
-  request: { action: 'list' | 'call'; name?: string; args?: Record<string, unknown> },
-): Promise<{ supported: boolean; untrusted: true; tools?: WebMcpToolInfo[]; result?: unknown }> {
-  if (request.action === 'list') {
-    const res = await page.evaluate(async () => {
-      const mc = (navigator as unknown as { modelContext?: Record<string, unknown> }).modelContext;
-      if (!mc) return { supported: false as const, tools: [] as Array<{ name: string; description?: string; inputSchema?: unknown }> };
-      const raw =
-        typeof mc.listTools === 'function'
-          ? await (mc.listTools as () => Promise<unknown>)()
-          : typeof mc.getTools === 'function'
-            ? await (mc.getTools as () => Promise<unknown>)()
-            : Array.isArray(mc.tools)
-              ? mc.tools
-              : [];
-      const list = Array.isArray(raw)
-        ? raw
-        : raw && typeof raw === 'object' && 'tools' in raw && Array.isArray((raw as { tools: unknown[] }).tools)
-          ? (raw as { tools: unknown[] }).tools
-          : [];
-      const tools = list
-        .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object' && typeof (item as Record<string, unknown>).name === 'string'))
-        .map(item => ({
-          name: String(item.name),
-          ...(typeof item.description === 'string' ? { description: item.description } : {}),
-          ...(item.inputSchema !== undefined ? { inputSchema: item.inputSchema } : {}),
-        }));
-      return { supported: true as const, tools };
-    });
-    return { ...res, untrusted: true };
-  }
-  if (!request.name) throw new BrowserError('INVALID_ARGUMENT', 'webmcp call requires a tool name.');
-  const res = await page.evaluate(
-    async ({ name, args }) => {
-      const mc = (navigator as unknown as { modelContext?: Record<string, unknown> }).modelContext;
-      if (!mc) return { supported: false as const, result: null };
-      const fn =
-        typeof mc.callTool === 'function'
-          ? (mc.callTool as (n: string, a: unknown) => Promise<unknown>)
-          : typeof mc.executeTool === 'function'
-            ? (mc.executeTool as (n: string, a: unknown) => Promise<unknown>)
-            : null;
-      if (!fn) throw new Error('navigator.modelContext does not expose callTool/executeTool.');
-      const output = await fn.call(mc, name, args ?? {});
-      return { supported: true as const, result: output ?? null };
-    },
-    { name: request.name, args: request.args ?? {} },
-  );
-  return { ...res, untrusted: true };
 }
 
 export async function runPerfAuditOp(
