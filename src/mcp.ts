@@ -2,7 +2,7 @@ import { version } from './version.js';
 import { McpServer } from '@modelcontextprotocol/server';
 import { z } from 'zod';
 import type { JevBrowser } from './browser.js';
-import { commandSchemas, commandDescriptions, commandReadOnly, executeCommand, parseCommand, type Command, type CommandName } from './commands.js';
+import { commandSchemas, commandDescriptions, commandReadOnly, executeCommand, parseCommand, type BatchExecuteResult, type Command, type CommandName } from './commands.js';
 import { BrowserError, publicError } from './errors.js';
 import { capabilityEnabled, requireCapability, type Capability } from './capabilities.js';
 import type { ScreenResult } from './screen.js';
@@ -115,7 +115,12 @@ export function createMcpServer(
       };
     }
     const safe = redact ? redactSecrets(result) : result;
-    return { content: [{ type: 'text' as const, text: JSON.stringify(safe) }], structuredContent: safe as Record<string, unknown> };
+    const isError = name === 'batch_execute' && (safe as BatchExecuteResult).status === 'failed';
+    return {
+      ...(isError ? { isError: true } : {}),
+      content: [{ type: 'text' as const, text: JSON.stringify(safe) }],
+      structuredContent: safe as Record<string, unknown>,
+    };
   };
 
   const invokeCommand = async (name: CommandName, args: unknown, mcpSignal: AbortSignal) => {
