@@ -2,7 +2,7 @@ import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { z } from 'zod';
 import { JevBrowser } from '../dist/index.js';
-import { fixtureBrowser, engine, select } from './helpers.mjs';
+import { fixtureBrowser, engine, select, extractionCandidates } from './helpers.mjs';
 let browser;
 before(async()=>{browser=await fixtureBrowser();});
 after(async()=>{await browser?.close();});
@@ -56,7 +56,7 @@ test('unsafe integers cannot be returned rounded',async t=>{
  await assert.rejects(core.extract('Exact integer',z.object({amount:z.number()})),{code:'EXTRACTION_MISSING'});
 });
 test('unsafe integers remain exact as text',async t=>{
- const {core}=await fixture(t,'<p>9007199254740993</p>',engine(()=>c=>c?.value==='9007199254740993'));
+ const {core}=await fixture(t,'<p>9007199254740993</p>',engine((q,r)=>extractionCandidates(q,r).find(([,c])=>c?.value==='9007199254740993')?.[0]??'__none__'));
  assert.equal((await core.extract('Exact integer',z.object({amount:z.string()}))).data.amount,'9007199254740993');
 });
 test('Unicode minus sign is preserved',async t=>{

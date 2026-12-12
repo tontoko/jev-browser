@@ -7,7 +7,7 @@ import {createMcpServer} from '../dist/mcp.js';
 import {capture} from '../dist/observation.js';
 import {verifyReadback,waitForRelevantChange} from '../dist/completion.js';
 import {flattenInputs} from '../dist/bindings.js';
-import {fixtureBrowser,engine,httpServer} from './helpers.mjs';
+import {fixtureBrowser,engine,httpServer,extractionCandidates} from './helpers.mjs';
 
 let browser;
 before(async()=>{browser=await fixtureBrowser();});
@@ -96,12 +96,12 @@ test('text longer than 700 characters is shortened with an explicit flag instead
   assert.equal(snapshot.truncatedTexts,false);assert.equal(snapshot.truncated,false);
 });
 test('extraction sends shortened text as context but never offers it as a copied value',async t=>{
-  const decider=engine(()=>candidate=>typeof candidate?.text==='string'&&candidate.text.startsWith('Terms'));
+  const decider=engine((question,request)=>extractionCandidates(question,request).find(([,candidate])=>typeof candidate?.text==='string'&&candidate.text.startsWith('Terms'))?.[0]??'__none__');
   const {core}=await content(t,`<p>${long}</p><p>Order 42</p>`,decider);
   await assert.rejects(core.extract('Read the terms',z.object({terms:z.string()})),{code:'EXTRACTION_MISSING'});
   const [request]=decider.requests;
   assert.deepEqual(request.state.sources.filter(source=>source.truncated).map(source=>source.text),[long.slice(0,700)]);
-  assert.deepEqual(Object.values(request.questions.f0.criteria).filter(candidate=>typeof candidate==='object').map(candidate=>candidate.text),['Order 42']);
+  assert.deepEqual(extractionCandidates(request.questions.f0,request).filter(([,candidate])=>typeof candidate==='object').map(([,candidate])=>candidate.text),['Order 42']);
 });
 test('semantic comparison never binds shortened text as the actual value',async t=>{
   const decider=engine((question,request)=>{const sources=new Map((request.state.page?.sources??[]).map(source=>[source.id,source]));return candidate=>sources.get(candidate?.sourceId)?.text?.startsWith('Terms');});

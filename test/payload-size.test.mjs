@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { z } from 'zod';
 import { JevBrowser, JevDecisionEngine } from '../dist/index.js';
 import { wireDecisionRequest } from '../dist/decision.js';
-import { fixtureBrowser, engine, apiResult } from './helpers.mjs';
+import { fixtureBrowser, engine, apiResult, extractionCandidates, extractionContext } from './helpers.mjs';
 let browser;
 before(async()=>{browser=await fixtureBrowser();});
 after(async()=>{await browser?.close();});
@@ -121,5 +121,103 @@ test('a hosted input token rejection surfaces as OBSERVATION_LIMIT on every deci
     assert.equal(error.retryable,false,name);
     assert.match(error.message,/Narrow scope or exclude, or lower maxElements\/maxTexts\/maxCandidates/,name);
     assert.ok(calls>before,`${name} reached the provider`);
+  }
+});
+
+test('4-field flat extraction on the #37 40-row table fits in 1 request under 128 KiB with sourceId references',async t=>{
+  const sent=wire();
+  const core=new JevBrowser({page:await page(t),engine:sent.engine,...limits});t.after(()=>core.close());
+  await core.extract('Read Customer 7 details',z.object({name:z.string(),email:z.string(),status:z.string(),detailsUrl:z.string()})).catch(error=>assert.equal(error.code,'EXTRACTION_MISSING'));
+  assert.equal(sent.requests.length,1);
+  const [body]=sent.requests;
+  const wireRequest={state:body.state,questions:body.questions};
+  const totalBytes=bytes(wireRequest);
+  t.diagnostic(`4-field flat extract: ${totalBytes} bytes in ${sent.requests.length} request`);
+  assert.ok(totalBytes<=128*1024,`${totalBytes} bytes exceeds 128 KiB`);
+  const rowSource=body.state.sources.find(source=>source.text==='Customer 7 Example Holdings');
+  assert.ok(rowSource,'expected Customer 7 source in state.sources');
+  assert.equal(JSON.stringify(wireRequest).split(rowSource.context).length-1,JSON.stringify(body.state.sources).split(rowSource.context).length-1,'source context must appear only in state.sources');
+  assert.equal(JSON.stringify(body.questions).includes(rowSource.context),false,'questions must not repeat source context');
+  const sourceById=new Map(body.state.sources.map(source=>[source.id,source]));
+  for(const question of Object.values(body.questions)){
+    assert.match(question.instructions,/state\.sources/);
+    for(const [id,candidate] of Object.entries(question.criteria)){
+      if(id==='__none__')continue;
+      const source=sourceById.get(candidate.sourceId);
+      assert.ok(source,'candidate must reference state.sources by sourceId');
+      assert.equal('text' in candidate,false,'criteria must not repeat source.text');
+      assert.equal('context' in candidate,false,'criteria must not repeat source.context');
+      if(Object.hasOwn(candidate,'value'))assert.notEqual(candidate.value,source.text,'value is only sent when distinct from source.text');
+      else assert.deepEqual(candidate,{sourceId:source.id});
+    }
+  }
+});
+
+test('sibling nested-object extraction shares one state.sources table and lifts shared metadata',async t=>{
+  const seam=engine((question,request)=>{
+    const wanted=question.instructions.includes('shipping.')?'c8@example.com':'c7@example.com';
+    const field=question.instructions.includes('.name')?(question.instructions.includes('shipping.')?'Customer 8 Example Holdings':'Customer 7 Example Holdings'):wanted;
+    return extractionCandidates(question,request).find(([,candidate])=>candidate?.value===field)?.[0]??'__none__';
+  });
+  const core=new JevBrowser({page:await page(t),engine:seam,...limits});t.after(()=>core.close());
+  const result=await core.extract('Read billing and shipping contacts',z.object({
+    billing:z.object({name:z.string(),email:z.string()}),
+    shipping:z.object({name:z.string(),email:z.string()}),
+  }));
+  assert.deepEqual(result.data,{
+    billing:{name:'Customer 7 Example Holdings',email:'c7@example.com'},
+    shipping:{name:'Customer 8 Example Holdings',email:'c8@example.com'},
+  });
+  assert.equal(seam.requests.length,1);
+  const [request]=seam.requests;
+  assert.ok(bytes(request)<=128*1024,`${bytes(request)} bytes exceeds 128 KiB`);
+  assert.equal(request.state.contexts,undefined,'identical sibling source tables should not duplicate under state.contexts');
+  assert.equal(request.state.url,'http://fixture.test/customers');
+  assert.equal(request.state.task,'Read billing and shipping contacts');
+  const rowSource=request.state.sources.find(source=>source.text==='Customer 7 Example Holdings');
+  assert.equal(JSON.stringify(request).split(rowSource.context).length-1,JSON.stringify(request.state.sources).split(rowSource.context).length-1,'source context must appear only once in shared state.sources');
+  assert.equal(JSON.stringify(request.questions).includes(rowSource.context),false,'sibling object questions must not repeat source context');
+});
+
+test('array record inclusion sends each record.context once and row reads keep strict isolation without repeating metadata',async t=>{
+  const seam=engine((question,request)=>{
+    const candidates=extractionCandidates(question,request);
+    if('include' in question.criteria){
+      const include=candidates.find(([id])=>id==='include')?.[1];
+      return include?.record?.includes('Customer 7 Example Holdings')||include?.record?.includes('Customer 8 Example Holdings')?'include':'exclude';
+    }
+    const target=question.instructions.includes('"email"')?'@example.com':'Example Holdings';
+    return candidates.find(([,candidate])=>typeof candidate?.value==='string'&&candidate.value.includes(target))?.[0]??'__none__';
+  });
+  const core=new JevBrowser({page:await page(t),engine:seam,...limits});t.after(()=>core.close());
+  const result=await core.extract('Read Customer 7 and Customer 8',z.array(z.object({name:z.string(),email:z.string()})),{recordsScope:'tbody tr'});
+  assert.deepEqual(result.data,[
+    {name:'Customer 7 Example Holdings',email:'c7@example.com'},
+    {name:'Customer 8 Example Holdings',email:'c8@example.com'},
+  ]);
+  assert.equal(seam.requests.length,2);
+  const [inclusionRequest,rowRequest]=seam.requests;
+  const serializedInclusion=JSON.stringify(inclusionRequest);
+  for(const record of inclusionRequest.state.records){
+    assert.equal(serializedInclusion.split(record.context).length-1,1,'each record.context must appear once in record inclusion');
+  }
+  for(const question of Object.values(inclusionRequest.questions)){
+    assert.deepEqual(Object.keys(question.criteria.include),['recordId']);
+  }
+  assert.equal(rowRequest.state.url,'http://fixture.test/customers');
+  assert.equal(rowRequest.state.task,'Read Customer 7 and Customer 8');
+  assert.equal(Object.keys(rowRequest.state.contexts).length,2);
+  for(const ctx of Object.values(rowRequest.state.contexts)){
+    assert.equal('url' in ctx,false,'row context must not repeat url');
+    assert.equal('title' in ctx,false,'row context must not repeat title');
+    assert.equal('task' in ctx,false,'row context must not repeat task');
+  }
+  for(const question of Object.values(rowRequest.questions)){
+    const ctx=extractionContext(question,rowRequest);
+    const ids=new Set(ctx.sources.map(source=>source.id));
+    for(const [id,candidate] of Object.entries(question.criteria)){
+      if(id==='__none__')continue;
+      assert.ok(ids.has(candidate.sourceId),'row question must only reference its own row sources');
+    }
   }
 });

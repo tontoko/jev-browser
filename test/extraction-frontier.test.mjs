@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {setTimeout as sleep} from 'node:timers/promises';
 import {z} from 'zod';
 import {extractStructured} from '../dist/structured.js';
+import {extractionCandidates,extractionContext} from './helpers.mjs';
 
 function rows(count,padding=''){
   const texts=[],records=[];
@@ -18,9 +19,8 @@ const schema=z.array(z.object({name:z.string(),amount:z.number()}));
 function decide(request){
   return {model:'fixture',answers:Object.fromEntries(Object.entries(request.questions).map(([id,q])=>{
     if(q.criteria.include)return [id,{choice:'include',confidence:1}];
-    const candidates=Object.entries(q.criteria).filter(([,x])=>typeof x==='object');
-    const contextIndex=/Use only state.contexts.(g\d+)/.exec(q.instructions)?.[1];
-    const context=contextIndex?request.state.contexts[contextIndex]:request.state;
+    const candidates=extractionCandidates(q,request).filter(([,x])=>typeof x==='object');
+    const context=extractionContext(q,request);
     for(const [,candidate] of candidates)assert.ok(context.sources.some(source=>source.id===candidate.sourceId),'each question keeps only its record evidence');
     const choice=candidates.find(([,x])=>q.instructions.includes('"amount"')?typeof x.value==='number':typeof x.value==='string'&&x.value.startsWith('Person '))[0];
     return [id,{choice,confidence:0.98}];

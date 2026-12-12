@@ -4,14 +4,14 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { Client, InMemoryTransport } from '@modelcontextprotocol/client';
 import { StdioClientTransport } from '@modelcontextprotocol/client/stdio';
-import { httpServer, apiResult, select } from './helpers.mjs';
+import { httpServer, apiResult, select, extractionCandidates } from './helpers.mjs';
 import { JevBrowser } from '../dist/index.js';
 let service; const requests=[], authorizations=[];
 before(async()=>{service=await httpServer(async(req,res)=>{
   if(req.url==='/v1/systemone'){
     let raw='';for await(const chunk of req)raw+=chunk;
     const body=JSON.parse(raw);requests.push(body);authorizations.push(req.headers.authorization);
-    const result=apiResult(body,q=>Object.entries(q.criteria).find(([,c])=>c&&typeof c==='object'&&
+    const result=apiResult(body,q=>extractionCandidates(q,body).find(([,c])=>c&&typeof c==='object'&&
       (c.kind==='click'&&c.target?.name==='保存'||c.text==='保存済み'))?.[0]??'__none__');
     res.setHeader('Content-Type','application/json');res.end(JSON.stringify(result));return;
   }
