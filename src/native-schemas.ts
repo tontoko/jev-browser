@@ -5,10 +5,10 @@ import { BrowserError } from './errors.js';
 // Indexes share the 32-bit bound used for CLI and MCP integers instead of Number.MAX_SAFE_INTEGER.
 const index = z.number().int().nonnegative().max(2_147_483_647);
 const targetFields = {
-  target: z.string().min(1).optional().describe('Playwright selector or snapshot ref. A selector matching several elements fails with AMBIGUOUS_TARGET.'),
-  ref: z.string().min(1).optional().describe('Snapshot ref. Element commands need ref or target.'),
-  element: z.string().optional().describe('Label for humans; not a selector.'),
-  frame: index.optional().describe('browser_frames index for a selector.'),
+  target: z.string().min(1).optional().describe('Selector or snapshot ref.'),
+  ref: z.string().min(1).optional().describe('Snapshot ref (alternative to target).'),
+  element: z.string().optional().describe('Human label, not a selector.'),
+  frame: index.optional().describe('Frame index from browser_frames.'),
 };
 const targetRequired = (v: { target?: string; ref?: string }) => !!(v.target || v.ref);
 const targetMessage = { message: 'Provide a snapshot ref or a Playwright selector in target.' };

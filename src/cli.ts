@@ -72,6 +72,8 @@ Options:
   --model NAME  --provider jev|openai  --base-url URL  --idle-timeout-ms N  --help  --version
   --trajectory-file FILE  --decision-cache-file FILE (.json or .sqlite/.db)
   --tool-profile full|compact|minimal  MCP startup tool catalog profile (default full)
+  --omit-structured-content    MCP: omit duplicate structuredContent from non-image responses (text JSON only)
+  --compact-results            MCP: trim intermediate snapshot/diff/find_elements payloads in batch_execute
   --block-resources LIST       Abort resource types for speed (image,font,media,stylesheet,other)
   --allowed-domains LIST       Allow navigation only to listed hosts (exact or *.domain.tld)
   --allow-unverified-redirects With --allowed-domains/--safety-policy-file on firefox/webkit only:
@@ -124,7 +126,16 @@ async function main(): Promise<void> {
     process.stdout.write(redactString(records.map(r => exportPlaywrightCode(r)).join('\n')));
     return;
   }
-  if (name === 'mcp') { startMcpStdio(options, values.url, capabilities, values['tool-profile'] as 'full' | 'compact' | 'minimal' | undefined); return; }
+  if (name === 'mcp') {
+    startMcpStdio(
+      options,
+      values.url,
+      capabilities,
+      values['tool-profile'] as 'full' | 'compact' | 'minimal' | undefined,
+      { omitStructuredContent: values['omit-structured-content'], compactResults: values['compact-results'] },
+    );
+    return;
+  }
   if (name === 'sessions') { await write({ ok: true, result: await listSessions() }); return; }
   if (name === 'open') {
     const result = await openSession(values.session ?? 'default', options, words[0] ?? values.url, positive(values['idle-timeout-ms'], '--idle-timeout-ms'), capabilities);
