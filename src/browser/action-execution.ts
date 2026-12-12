@@ -28,6 +28,7 @@ import {
 } from '../observation.js';
 import { actTrajectoryKeyFor, attemptTrajectoryReplay, extractTrajectory } from '../trajectory.js';
 import type { ActionPlan, ActOptions, ActResult, BrowserOptions, OperationOptions, RunOptions } from '../types.js';
+import { sameRouteIdentity } from '../url-identity.js';
 import {
   json,
   observationOptions,
@@ -161,7 +162,7 @@ export async function executeCapturedOp(
   if (host.options.allowAction && (await host.options.allowAction(structuredClone(plan), op())) !== true) {
     throw new BrowserError('ACTION_DENIED', 'The caller policy denied this action.');
   }
-  if (host.page() !== captured.page || host.page().url() !== captured.rawURL) {
+  if (host.page() !== captured.page || !sameRouteIdentity(host.page().url(), captured.rawURL)) {
     throw new BrowserError('STALE_TARGET', 'The page navigated after observation. Observe again.');
   }
   const action = plan.action;
@@ -219,7 +220,7 @@ export async function executeCapturedOp(
     throw new BrowserError('ACTION_DENIED', 'The caller policy denied this action.');
   }
   operation.signal.throwIfAborted();
-  if (host.page() !== captured.page || host.page().url() !== captured.rawURL) {
+  if (host.page() !== captured.page || !sameRouteIdentity(host.page().url(), captured.rawURL)) {
     throw new BrowserError('STALE_TARGET', 'The page navigated during authorization. Observe again.');
   }
   if (ref) await verifyCapturedTarget(host.page(), captured, ref, operation.signal);

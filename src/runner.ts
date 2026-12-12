@@ -9,6 +9,7 @@ import { decideFrontier, type DecisionUsage } from './frontier.js';
 import { bindingQuestions, flattenInputs, inputAction, matchesControl, privateFilter, publicInputs, readControl, bindingAuthority, nativeFormBusy, needsBinding, sameNativeForm, type InputBinding } from './bindings.js';
 import { recordCounts, waitForRelevantChange } from './completion.js';
 import { type Captured, type ElementRef, type RegionIndex } from './observation.js';
+import { settleBusyObservation, settlePostActionTransition } from './spa-settle.js';
 import type { ActionPlan, ActResult, GoalCheckpoint, GroundedAction, OperationContext, RunEffect, RunOptions, RunResult, RunVerification, RunAssertion, RunBlocker, SelectionResolution } from './types.js';
 import { reconcileCommitted, runCommitPreCheck } from './runner/commit.js';
 import {
@@ -159,10 +160,38 @@ export async function runGoal(host: RunHost, instruction: string, options: RunOp
       result = await perform({ kind:'dialog', dialog, accept:true }, observed, 'advance', undefined, decision.answers.dialog!.confidence);
     }
   }
-  async function wait(observed: Captured): Promise<boolean> {
-    const op=host.operation();const wStart=performance.now();
-    try { return await waitForRelevantChange(host.page(),observed,Math.min(op.timeoutMs,observed.data.busy?op.timeoutMs:settle),op.signal); }
+  async function waitForChange(observed: Captured, timeoutMs: number, signal: AbortSignal): Promise<boolean> {
+    const wStart = performance.now();
+    try { return await waitForRelevantChange(host.page(), observed, timeoutMs, signal); }
     finally { timings.waitMs += performance.now() - wStart; }
+  }
+  async function wait(observed: Captured): Promise<boolean> {
+    const op = host.operation();
+    return waitForChange(observed, Math.min(op.timeoutMs, observed.data.busy ? op.timeoutMs : settle), op.signal);
+  }
+  let lastSettledBusyKey: string | undefined;
+  let pendingTransitionFrom: Captured | undefined;
+  async function settleBusy(observed: Captured, purpose: 'act' | 'readback' = 'act'): Promise<Captured> {
+    const settled = await settleBusyObservation(observed, {
+      lastSettledKey: lastSettledBusyKey,
+      settleTimeoutMs: settle,
+      operation: () => host.operation(),
+      capture: () => capture(purpose),
+      waitForChange,
+    });
+    lastSettledBusyKey = settled.settledKey;
+    return settled.observed;
+  }
+  async function settlePostAction(previous: Captured, purpose: 'act' | 'readback' = 'act'): Promise<Captured> {
+    const settled = await settlePostActionTransition(previous, {
+      lastSettledKey: lastSettledBusyKey,
+      settleTimeoutMs: settle,
+      operation: () => host.operation(),
+      capture: () => capture(purpose),
+      waitForChange,
+    });
+    lastSettledBusyKey = settled.settledKey;
+    return settled.observed;
   }
   function checkpoint(value:RunVerification, actionKey:string): void {
     const stageInputs=inputs.filter(input=>input.applied&&!input.checkpointed);
@@ -172,7 +201,7 @@ export async function runGoal(host: RunHost, instruction: string, options: RunOp
     host.rememberCheckpointAction?.(actionKey);verifiedActionKeys.add(actionKey);
     commit=undefined;activeRegions.clear();
   }
-  async function readCommitted(before: Map<string, number> | undefined, actionKey: string, reconcile = false): Promise<RunResult | undefined> {
+  async function readCommitted(before: Map<string, number> | undefined, actionKey: string, reconcile = false, preAction?: Captured): Promise<RunResult | undefined> {
     return reconcileCommitted(
       {
         page: () => host.page(),
@@ -181,6 +210,7 @@ export async function runGoal(host: RunHost, instruction: string, options: RunOp
         inputs,
         capture,
         wait,
+        settlePostAction,
         decide,
         callerCondition,
         callerAssertions,
@@ -193,6 +223,7 @@ export async function runGoal(host: RunHost, instruction: string, options: RunOp
       before,
       actionKey,
       reconcile,
+      preAction,
     );
   }
   try {
@@ -210,9 +241,15 @@ export async function runGoal(host: RunHost, instruction: string, options: RunOp
     let stuckHint: StuckHint | undefined;
     for(;;){
       host.operation().signal.throwIfAborted();
+      let settledObserved: Captured | undefined;
+      if(pendingTransitionFrom){
+        const previous=pendingTransitionFrom;pendingTransitionFrom=undefined;
+        settledObserved=await settlePostAction(previous,'act');
+      }
       if(await callerCondition())return finish('complete','verified');
       if(steps.length>=maxSteps)return finish('stopped','step-limit');
-      const observed=await capture();
+      let observed=settledObserved??await capture();
+      if(steps.length&&observed.data.busy)observed=await settleBusy(observed,'act');
       if(observed.data.truncatedElements)throw new BrowserError('OBSERVATION_LIMIT','The run cannot act on an incomplete control observation.');
       const currentDomKey = JSON.stringify({ url: observed.data.url, changeKeys: observed.changeKeys });
       if (lastAttempt) {
@@ -437,8 +474,9 @@ export async function runGoal(host: RunHost, instruction: string, options: RunOp
       }
       if(kind==='commit'){
         const commitKey=actionAuthorityKey(action,observed.data.url);
-        const done=await readCommitted(beforeCommit,commitKey);if(done)return done;lastRequest='';continue;
+        const done=await readCommitted(beforeCommit,commitKey,false,observed);if(done)return done;lastRequest='';continue;
       }
+      pendingTransitionFrom=observed;
       transitioning=new Set(carried);
     }
   }catch(error){

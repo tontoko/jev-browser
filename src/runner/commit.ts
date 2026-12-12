@@ -181,6 +181,7 @@ export interface ReconcileCommittedContext {
   inputs: InputBinding[];
   capture: (purpose?: 'act' | 'readback') => Promise<Captured>;
   wait: (observed: Captured) => Promise<boolean>;
+  settlePostAction?: (previous: Captured, purpose: 'act' | 'readback') => Promise<Captured>;
   decide: (request: DecisionRequest, disclosed?: Record<string, string | string[]>) => Promise<DecisionResult>;
   callerCondition: () => Promise<boolean>;
   callerAssertions: () => Promise<boolean>;
@@ -196,15 +197,21 @@ export async function reconcileCommitted(
   before: Map<string, number> | undefined,
   actionKey: string,
   reconcile = false,
+  preAction?: Captured,
 ): Promise<RunResult | undefined> {
   const { options, inputs } = ctx;
+  if (!before && !options.until && !options.expect) return ctx.finish('unverified', 'observation-limit');
+
+  let observed: Captured | undefined;
+  if (!reconcile && preAction && ctx.settlePostAction) {
+    observed = await ctx.settlePostAction(preAction, 'readback');
+  }
   if (await ctx.callerCondition()) {
     ctx.checkpoint(ctx.getVerification()!, actionKey);
     return ctx.finish('complete', 'verified');
   }
-  if (!before && !options.until && !options.expect) return ctx.finish('unverified', 'observation-limit');
 
-  let observed = await ctx.capture('readback');
+  observed ??= await ctx.capture('readback');
   for (;;) {
     if (observed.data.truncatedTexts) return ctx.finish('unverified', 'observation-limit');
     if (options.until && (await ctx.callerCondition())) {
