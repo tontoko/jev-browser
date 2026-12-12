@@ -128,6 +128,30 @@ function checkReadmeParity(label, text, version, expectedRepoSlug, violations) {
   }
 }
 
+export function extractNonRootExportSubpaths(pkg) {
+  const pkgName = typeof pkg?.name === 'string' ? pkg.name : '';
+  const exportsMap = pkg?.exports && typeof pkg.exports === 'object' ? pkg.exports : {};
+  if (!pkgName) return [];
+  const specifiers = [];
+  for (const key of Object.keys(exportsMap)) {
+    if (key === '.' || !key.startsWith('./')) continue;
+    const subpath = key.slice(2);
+    if (!subpath) continue;
+    specifiers.push(`${pkgName}/${subpath}`);
+  }
+  return specifiers.sort();
+}
+
+function checkExportSubpathParity(pkg, docs, violations) {
+  for (const specifier of extractNonRootExportSubpaths(pkg)) {
+    for (const [label, text] of docs) {
+      if (!text.includes(specifier)) {
+        violations.push(`${label} must document exported subpath '${specifier}' from package.json`);
+      }
+    }
+  }
+}
+
 export function checkDocsAndCliParity({
   pkg,
   readme,
@@ -173,6 +197,16 @@ export function checkDocsAndCliParity({
   if (!docsApi.includes('--caps webmcp')) {
     violations.push("docs/api.md must document '--caps webmcp'");
   }
+
+  checkExportSubpathParity(
+    pkg,
+    [
+      ['README.md', readme],
+      ['README.ja.md', readmeJa],
+      ['docs/api.md', docsApi],
+    ],
+    violations,
+  );
 
   return violations;
 }
@@ -239,4 +273,23 @@ export function runDocsCliParitySelfChecks(validSnapshot) {
     docsApi: validSnapshot.docsApi.replaceAll('screenJudge', 'omittedMethod'),
   });
   assert.ok(missingMethod.length > 0, 'mutation check: must reject undocumented JevBrowser method in docs/api.md');
+
+  const exportSubpaths = extractNonRootExportSubpaths(validSnapshot.pkg);
+  assert.ok(exportSubpaths.length > 0, 'mutation check: package.json must expose non-root subpaths');
+  for (const specifier of exportSubpaths) {
+    for (const [field, label] of [
+      ['readme', 'README.md'],
+      ['readmeJa', 'README.ja.md'],
+      ['docsApi', 'docs/api.md'],
+    ]) {
+      const missingSubpath = checkDocsAndCliParity({
+        ...validSnapshot,
+        [field]: validSnapshot[field].replaceAll(specifier, '@omitted/subpath'),
+      });
+      assert.ok(
+        missingSubpath.length > 0,
+        `mutation check: must reject missing exported subpath '${specifier}' in ${label}`,
+      );
+    }
+  }
 }

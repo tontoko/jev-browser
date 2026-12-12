@@ -163,6 +163,15 @@ Tool calls to one server run one at a time in arrival order, so parallel calls w
 
 Tool input schemas describe each argument. Rules that JSON Schema cannot express without top-level `oneOf`/`anyOf`, such as exactly one of `instruction` or `planId` for `browser_act`, are stated in the argument descriptions and still enforced by the shared command schemas. Integer arguments accept at most 2147483647.
 
+For programmatic MCP server creation (in-process transports, custom capability subsets, or adaptive catalogs), import `createMcpServer` and `ToolProfile` (`'full' | 'compact' | 'minimal'`) from `@tontoko/jev-browser/mcp`:
+
+```ts
+import { createMcpServer, type ToolProfile } from '@tontoko/jev-browser/mcp';
+
+const toolProfile: ToolProfile = 'compact';
+const server = createMcpServer(browser, { capabilities: ['storage'], toolProfile });
+```
+
 ## SDK: existing Playwright Page and assertions
 
 ```ts
@@ -277,6 +286,23 @@ try {
 `JevBrowser.launch()`, the CLI and MCP still need Node and playwright-core. `@cloudflare/playwright` is based on an older
 Playwright without AbortSignal options, so on Browser Run cancellation is bounded by Jev's own deadlines.
 
+## Stateless Trace Replay (`@tontoko/jev-browser/trace`)
+
+`@tontoko/jev-browser/trace` replays plain JSON state-machine traces (`{ init, steps: [{ action, kind: "action" | "environment", param? }], fault? }`) against real browser pages with zero hard dependency on `statewalk` or any external model checker.
+
+```ts
+import {
+  parseTrace,
+  replayTrace,
+  diffStates,
+  formatTraceFailure,
+  ActorSessionPool,
+  TraceFaultScope,
+} from '@tontoko/jev-browser/trace';
+```
+
+Core runtime exports include `parseTrace` (validates and normalizes plain JSON traces), `replayTrace` (executes selected representative traces post-exploration with deterministic post-step state/DOM oracles), `ActorSessionPool` (maps actors to `single`, `shared-context`, `isolated-context`, or `fixed` browser sessions), `TraceFaultScope` / `createFaultScope` (LIFO network/route fault cleanup), and `diffStates` / `formatTraceFailure` (redacted state-diff failure diagnostics). See [API reference](docs/api.md#subpath-exports).
+
 ## Scope and migration
 
 This is a **functional alternative**, not a binary-compatible re-export of Microsoft or Browserbase packages. Tool configuration, CLI flags, SDK types, and result envelopes have documented differences. [The migration guide](docs/migration.md) maps the supported workflows and remaining boundaries.
@@ -318,7 +344,7 @@ export JEV_OPENAI_MODEL=deepseek-chat
 ### Semantic Trajectory Replay & Normalized Decision Cache (SQLite WAL / JSON)
 
 ```ts
-import { JevBrowser, SqliteTrajectoryStore, SqliteDecisionCache, CachedDecisionEngine, createDecisionEngine } from '@tontoko/jev-browser';
+import { JevBrowser, SqliteDecisionCache, CachedDecisionEngine, createDecisionEngine } from '@tontoko/jev-browser';
 
 const engine = new CachedDecisionEngine(
   createDecisionEngine({ provider: 'openai', baseURL: 'https://api.deepseek.com/v1', apiKey: process.env.JEV_OPENAI_API_KEY, model: 'deepseek-chat' }),
@@ -328,14 +354,16 @@ const browser = new JevBrowser({ page, engine, trajectoryFile: '.jev-trajectorie
 
 // First run: executes with the LLM and records a semantic locator trajectory.
 // Subsequent runs: replays with zero LLM calls even across dynamic ports, UUIDs, CSRF tokens, and dates
-// (automatically falling back to the LLM from the first diverged step on DOM drift).
+// (requires a deterministic oracle via `expect`, `until`, or `expectNetwork`; automatically falls back to
+// the LLM from the first diverged step on DOM drift).
 const result = await browser.run('Fill the reservation date, time, and student name, then save', {
   values: { date: '2026/12/5', time: '9:05', student: 'Alice' },
+  expect: { target: 'h1', property: 'text', expected: 'Saved' }, // or `until` / `expectNetwork`
 });
 console.log(result.replay, result.timings);
 ```
 
-Pass `trajectoryFile` / `decisionCacheFile` (or CLI `--trajectory-file` / `--decision-cache-file`, env `JEV_TRAJECTORY_FILE` / `JEV_DECISION_CACHE_FILE`) to record semantic locator trajectories (role/name/fieldName/route, never private literal values) and replay them with **zero LLM calls**, automatically falling back to the LLM from the first diverged step on DOM drift.
+Pass `trajectoryFile` / `decisionCacheFile` (or CLI `--trajectory-file` / `--decision-cache-file`, env `JEV_TRAJECTORY_FILE` / `JEV_DECISION_CACHE_FILE`) to record semantic locator trajectories (role/name/fieldName/route, never private literal values) and replay them with **zero LLM calls**, automatically falling back to the LLM from the first diverged step on DOM drift. Trajectory replay in `browser.run()` is gated on a deterministic oracle (`until`, `expect`, or `expectNetwork`); calls without one always fall through to the LLM so replay never passes without deterministic verification.
 
 * Paths ending in `.sqlite`, `.sqlite3`, or `.db` automatically use Node.js built-in `node:sqlite` in WAL mode (`SqliteTrajectoryStore` / `SqliteDecisionCache`) with `count()` and `prune(maxAgeMs)` for parallel Playwright CI workers; `.json` paths use atomic temp-file + rename writes.
 * Dynamic localhost ports, UUIDs/ULIDs, CSRF/JWT/hex tokens, and dates/times are normalized automatically before hashing cache and trajectory keys.
