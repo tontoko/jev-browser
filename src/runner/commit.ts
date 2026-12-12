@@ -3,12 +3,10 @@ import { modelElementId } from '../actions.js';
 import {
   inputAction,
   inputMetadata,
+  inspectCommitForm,
   matchesControl,
-  nativeFormBusy,
-  nativeFormValid,
   readControl,
   reuseQuestions,
-  sameNativeForm,
   type bindingAuthority,
   type InputBinding,
 } from '../bindings.js';
@@ -69,42 +67,35 @@ export async function runCommitPreCheck(ctx: CommitPreCheckContext): Promise<Com
     }
   }
 
-  if (authority.form && (await nativeFormBusy(authority.form))) {
+  const boundInputs = inputs.filter(item => item.ref);
+  const requiredCandidates = authority.form
+    ? observed.data.elements
+        .filter(el => el.required && el.fillable && !el.disabled && !el.readOnly)
+        .map(target => ({ target, ref: observed.refs.get(target.id)! }))
+    : [];
+  const preCheck = await inspectCommitForm({
+    form: authority.form,
+    bound: boundInputs.map(item => item.ref!),
+    required: requiredCandidates.map(entry => entry.ref),
+  });
+
+  if (authority.form && preCheck.formBusy) {
     const current = await ctx.capture();
     if (await ctx.wait(current)) return { kind: 'continue', clearLastRequest: true };
     return { kind: 'finish', result: ctx.finish('stopped', 'validation') };
   }
 
   // A changed value is repairable drift, not a rejection of the supplied value.
-  for (const input of inputs.filter(item => item.ref)) {
+  for (const input of boundInputs) {
     const expected = inputAction(input, input.ref!.info);
-    const current = await readControl(input.ref!);
-    if (expected && matchesControl(current, expected.expected) && !current.valid) {
+    const current = preCheck.states.get(input.ref!);
+    if (expected && current && matchesControl(current, expected.expected) && !current.valid) {
       return { kind: 'finish', result: ctx.finish('stopped', 'validation') };
     }
   }
 
   // Ask about only the remaining required fields, rather than doubling every binding question.
-  const unbound: { target: ElementInfo; ref: ElementRef }[] = [];
-  if (authority.form) {
-    for (const target of observed.data.elements.filter(
-      el => el.required && el.fillable && !el.disabled && !el.readOnly,
-    )) {
-      const ref = observed.refs.get(target.id)!;
-      if (!(await sameNativeForm(ref, authority.form))) continue;
-      let claimed = false;
-      for (const input of inputs.filter(item => item.ref)) {
-        if (
-          input.ref!.frame === ref.frame &&
-          (await ref.handle.evaluate((node, other) => node === other, input.ref!.handle))
-        ) {
-          claimed = true;
-          break;
-        }
-      }
-      if (!claimed) unbound.push({ target, ref });
-    }
-  }
+  const unbound = preCheck.unboundIndices.map(index => requiredCandidates[index]!);
 
   const repeats: { target: ElementInfo; ref: ElementRef; input: InputBinding; operation: ReturnType<typeof inputAction> }[] = [];
   if (unbound.length && inputs.length) {
@@ -136,7 +127,15 @@ export async function runCommitPreCheck(ctx: CommitPreCheckContext): Promise<Com
     }
   }
 
-  if (authority.form && (await nativeFormBusy(authority.form))) {
+  const finalCheck = repeats.length
+    ? await inspectCommitForm({
+        form: authority.form,
+        bound: inputs.filter(item => !deferred.has(item) && item.ref).map(item => item.ref!),
+        extra: repeats.map(item => item.ref),
+      })
+    : preCheck;
+
+  if (repeats.length && authority.form && finalCheck.formBusy) {
     const current = await ctx.capture();
     if (await ctx.wait(current)) return { kind: 'continue', clearLastRequest: true };
     return { kind: 'finish', result: ctx.finish('stopped', 'validation') };
@@ -144,7 +143,8 @@ export async function runCommitPreCheck(ctx: CommitPreCheckContext): Promise<Com
 
   let drift = false;
   for (const { input, ref, operation } of repeats) {
-    if (!matchesControl(await readControl(ref), operation!.expected)) {
+    const current = finalCheck.states.get(ref);
+    if (!current || !matchesControl(current, operation!.expected)) {
       input.applied = false;
       drift = true;
     }
@@ -152,7 +152,7 @@ export async function runCommitPreCheck(ctx: CommitPreCheckContext): Promise<Com
   for (const input of inputs.filter(item => !deferred.has(item))) {
     if (input.applied && !input.ref) continue; // A verified earlier wizard step; final readback states what was observed.
     const expected = input.ref && inputAction(input, input.ref.info);
-    const current = input.ref && (await readControl(input.ref).catch(() => undefined));
+    const current = input.ref && finalCheck.states.get(input.ref);
     if (!expected || !current || !matchesControl(current, expected.expected)) {
       input.applied = false;
       drift = true;
@@ -162,7 +162,7 @@ export async function runCommitPreCheck(ctx: CommitPreCheckContext): Promise<Com
   }
   if (drift) return { kind: 'continue' };
 
-  if (authority.form && !(await nativeFormValid(authority.form))) {
+  if (authority.form && !finalCheck.formValid) {
     // Same send-back for a goal whose quoted values are fill candidates: the form is still invalid
     // and a fill is on offer, so the actor gets one more decision before the run stops.
     if (!ctx.submitRefused && [...actions.values()].some(candidate => candidate.kind === 'fill')) {

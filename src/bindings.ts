@@ -86,9 +86,32 @@ export function bindingQuestions(snapshot: Snapshot, inputs: InputBinding[], all
 export interface ControlState {
   connected: boolean; value: string | boolean | string[] | undefined; valid: boolean; expanded?: boolean;
 }
-/** This returns local values only. It is not part of the model observation. */
-export async function readControl(ref: ElementRef): Promise<ControlState> {
-  return ref.handle.evaluate(el => {
+export interface CommitFormInspection {
+  states: Map<ElementRef, ControlState>;
+  formBusy: boolean;
+  formValid: boolean;
+  unboundIndices: number[];
+}
+type CommitFramePayload = {
+  form: Element[];
+  controls: Element[];
+  boundCount: number;
+  required: Element[];
+};
+interface CommitFrameResult {
+  states: ControlState[];
+  formBusy: boolean;
+  formValid: boolean;
+  unboundIndices: number[];
+}
+interface CommitFrameGroup {
+  form?: ElementRef;
+  bound: ElementRef[];
+  extra: ElementRef[];
+  required: { index: number; ref: ElementRef }[];
+}
+function evaluateCommitFrame(_anchor: Element, payload: CommitFramePayload): CommitFrameResult {
+  const readState = (el: Element): ControlState => {
     const input = el as HTMLInputElement;
     let value: string | boolean | string[] | undefined;
     if (el instanceof HTMLSelectElement) {
@@ -102,7 +125,108 @@ export async function readControl(ref: ElementRef): Promise<ControlState> {
     } else if (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement) value = input.value;
     else if (el instanceof HTMLElement && el.isContentEditable) value = el.innerText;
     return { connected: el.isConnected, value, expanded: el.getAttribute('role') === 'combobox' && el.getAttribute('aria-expanded') === 'true', valid: (!('validity' in el) || input.validity.valid) && el.getAttribute('aria-invalid') !== 'true' };
-  });
+  };
+  const formAnchor = payload.form[0];
+  const formEl = formAnchor ? ((formAnchor as HTMLInputElement).form ?? formAnchor.closest('form')) : null;
+  const formBusy = !!formEl && (!!formEl.closest('[aria-busy="true"]') || Array.from(formEl.querySelectorAll('[aria-busy="true"]')).some(node => node.getClientRects().length > 0));
+  const states = payload.controls.map(readState);
+  const unboundIndices: number[] = [];
+  if (formEl && payload.required.length) {
+    const boundNodes = new Set<Element>(payload.controls.slice(0, payload.boundCount));
+    for (let index = 0; index < payload.required.length; index++) {
+      const reqEl = payload.required[index]!;
+      const reqForm = (reqEl as HTMLInputElement).form ?? reqEl.closest('form');
+      if (reqForm === formEl && !boundNodes.has(reqEl)) unboundIndices.push(index);
+    }
+  }
+  const formValid = !!formEl && Array.from(formEl.elements).every(control => (!('validity' in control) || (control as HTMLInputElement).validity.valid) && control.getAttribute('aria-invalid') !== 'true');
+  return { states, formBusy, formValid, unboundIndices };
+}
+/** This returns local values only. It is not part of the model observation. */
+export async function readControl(ref: ElementRef): Promise<ControlState> {
+  const result = await ref.handle.evaluate(evaluateCommitFrame, { form: [], controls: [ref.handle], boundCount: 0, required: [] });
+  return result.states[0]!;
+}
+async function inspectCommitFrameFallback(group: CommitFrameGroup): Promise<CommitFormInspection> {
+  const states = new Map<ElementRef, ControlState>();
+  const formBusy = group.form ? await nativeFormBusy(group.form).catch(() => false) : false;
+  for (const ref of [...group.bound, ...group.extra]) {
+    const state = await readControl(ref).catch(() => undefined);
+    if (state) states.set(ref, state);
+  }
+  const unboundIndices: number[] = [];
+  if (group.form) {
+    for (const { index, ref } of group.required) {
+      if (!(await sameNativeForm(ref, group.form).catch(() => false))) continue;
+      let claimed = false;
+      for (const boundRef of group.bound) {
+        if (await ref.handle.evaluate((node, other) => node === other, boundRef.handle).catch(() => false)) {
+          claimed = true;
+          break;
+        }
+      }
+      if (!claimed) unboundIndices.push(index);
+    }
+  }
+  const formValid = group.form ? await nativeFormValid(group.form).catch(() => false) : false;
+  return { states, formBusy, formValid, unboundIndices };
+}
+/** Batch commit pre-check reads to one evaluation per frame while preserving cross-frame isolation. */
+export async function inspectCommitForm(options: {
+  form?: ElementRef;
+  bound: ElementRef[];
+  extra?: ElementRef[];
+  required?: ElementRef[];
+}): Promise<CommitFormInspection> {
+  const groups = new Map<Frame, CommitFrameGroup>();
+  const getGroup = (frame: Frame): CommitFrameGroup => {
+    let group = groups.get(frame);
+    if (!group) {
+      group = { bound: [], extra: [], required: [] };
+      groups.set(frame, group);
+    }
+    return group;
+  };
+  if (options.form) getGroup(options.form.frame).form = options.form;
+  for (const ref of options.bound) getGroup(ref.frame).bound.push(ref);
+  for (const ref of options.extra ?? []) getGroup(ref.frame).extra.push(ref);
+  if (options.form) {
+    for (const [index, ref] of (options.required ?? []).entries()) {
+      if (ref.frame === options.form.frame) getGroup(ref.frame).required.push({ index, ref });
+    }
+  }
+  const states = new Map<ElementRef, ControlState>();
+  let formBusy = false;
+  let formValid = false;
+  const unboundIndices: number[] = [];
+  for (const group of groups.values()) {
+    const controls = [...group.bound, ...group.extra];
+    const anchor = controls[0] ?? group.form;
+    if (!anchor) continue;
+    try {
+      const result = await anchor.handle.evaluate(evaluateCommitFrame, {
+        form: group.form ? [group.form.handle] : [],
+        controls: controls.map(ref => ref.handle),
+        boundCount: group.bound.length,
+        required: group.required.map(({ ref }) => ref.handle),
+      });
+      for (let index = 0; index < controls.length; index++) states.set(controls[index]!, result.states[index]!);
+      if (group.form) {
+        formBusy = result.formBusy;
+        formValid = result.formValid;
+        for (const localIndex of result.unboundIndices) unboundIndices.push(group.required[localIndex]!.index);
+      }
+    } catch {
+      const fallback = await inspectCommitFrameFallback(group);
+      for (const [ref, state] of fallback.states) states.set(ref, state);
+      if (group.form) {
+        formBusy = fallback.formBusy;
+        formValid = fallback.formValid;
+        unboundIndices.push(...fallback.unboundIndices);
+      }
+    }
+  }
+  return { states, formBusy, formValid, unboundIndices };
 }
 
 export function inputAction(input: InputBinding, target: ElementInfo): { action: GroundedAction; value?: string; expected: ControlState['value'] } | undefined {
