@@ -3,9 +3,11 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { inputBindings } from './actions.js';
 import { flattenInputs, inputAction } from './bindings.js';
 import { normalizeTextForCache, normalizeURLForCache, normalizedCacheKey, type CacheNormalizeOptions } from './cache-key.js';
+import { BrowserError } from './errors.js';
 import { redactString } from './redact.js';
 import type { Captured } from './observation.js';
 import type { ActionKind, ActionPlan, ActResult, ElementInfo, GroundedAction, RunHostLike, RunOptions, RunResult, RunVerification, Snapshot } from './types.js';
+import { matchSemanticElement } from './trajectory-match.js';
 import { formatLocatorPatch, repairStepTarget, type HealEvent, type TrajectoryRepairOptions } from './trajectory/repair.js';
 import {
   MemoryTrajectoryStore,
@@ -16,6 +18,7 @@ import {
 } from './trajectory/store.js';
 
 export {
+  matchSemanticElement,
   MemoryTrajectoryStore,
   type HealEvent,
   type SemanticLocatorSpec,
@@ -81,7 +84,7 @@ export function extractTrajectory(
     const action = step.plan.action;
     const target = action.target;
     recorded.push({
-      route: normalizeURLForCache(step.url, normalizeOptions),
+      route: normalizeURLForCache(step.observedUrl ?? step.url, normalizeOptions),
       kind: action.kind,
       ...(target
         ? {
@@ -112,40 +115,6 @@ export function extractTrajectory(
     steps: recorded,
     recordedAt: new Date().toISOString(),
   };
-}
-
-/**
- * Resolves a semantic locator against the current live Snapshot without CSS selectors or LLM calls.
- * Returns undefined if zero or multiple ambiguous elements match (triggering safe LLM fallback).
- */
-export function matchSemanticElement(
-  snapshot: Snapshot,
-  spec: SemanticLocatorSpec,
-  normalizeOptions?: CacheNormalizeOptions,
-): ElementInfo | undefined {
-  const enabled = snapshot.elements.filter(el => !el.disabled && el.frame === spec.frame);
-  const norm = (s: string | undefined) => normalizeTextForCache(s ?? '', normalizeOptions);
-
-  const filters: ((el: ElementInfo) => boolean)[] = [
-    el => el.role === spec.role && norm(el.name) === spec.name && el.tag === spec.tag && (el.fieldName ?? '') === (spec.fieldName ?? '') && (el.inputType ?? '') === (spec.inputType ?? '') && norm(el.formName) === (spec.formName ?? ''),
-    el => el.role === spec.role && norm(el.name) === spec.name && el.tag === spec.tag && (el.fieldName ?? '') === (spec.fieldName ?? ''),
-    el => el.role === spec.role && norm(el.name) === spec.name && el.tag === spec.tag && norm(el.context) === (spec.context ?? ''),
-    el => el.role === spec.role && norm(el.name) === spec.name && el.tag === spec.tag,
-    el => Boolean(spec.fieldName) && el.tag === spec.tag && el.fieldName === spec.fieldName && (el.inputType ?? '') === (spec.inputType ?? ''),
-    el => Boolean(spec.name) && el.role === spec.role && norm(el.name) === spec.name,
-    // Tolerate dynamic numeric counters in labels (e.g. "Save (3 items)" vs "Save (7 items)") only when unique.
-    el => {
-      if (!spec.name) return false;
-      const numNorm = (v: string) => norm(v).replace(/\b\d+\b/g, '<n>');
-      return el.role === spec.role && el.tag === spec.tag && numNorm(el.name) === numNorm(spec.name);
-    },
-  ];
-
-  for (const predicate of filters) {
-    const matches = enabled.filter(predicate);
-    if (matches.length === 1) return matches[0];
-  }
-  return undefined;
 }
 
 function buildReplayAction(
@@ -245,97 +214,127 @@ export async function attemptTrajectoryReplay(
     for (let i = 0; i < record.steps.length; i++) {
       host.operation().signal.throwIfAborted();
       const step = record.steps[i]!;
-      let captured: Captured | undefined;
-      let target: ElementInfo | undefined;
-      const deadline = performance.now() + settleMs;
-      const pollIntervals = [25, 40, 60, 100];
+      let retriedFromReusable = false;
 
-      // Fast-path: reuse previous snapshot across consecutive form-input steps on the same route (10 fields -> 1 DOM scan).
-      if (reusableCapture && step.locator && formInputKinds.has(step.kind)) {
-        const cachedRoute = normalizeURLForCache(reusableCapture.data.url, normalizeOptions);
-        if (!step.route || cachedRoute === step.route) {
-          const hit = matchSemanticElement(reusableCapture.data, step.locator, normalizeOptions);
-          if (hit) {
-            captured = reusableCapture;
-            target = hit;
+      for (;;) {
+        host.operation().signal.throwIfAborted();
+        let captured: Captured | undefined;
+        let target: ElementInfo | undefined;
+        let built: ReturnType<typeof buildReplayAction>;
+        let usedReusableCapture = false;
+        const deadline = performance.now() + settleMs;
+        const pollIntervals = [25, 40, 60, 100];
+
+        // Fast-path: reuse previous snapshot across consecutive form-input steps on the same route (10 fields -> 1 DOM scan).
+        if (!retriedFromReusable && reusableCapture && step.locator && formInputKinds.has(step.kind)) {
+          const cachedRoute = normalizeURLForCache(reusableCapture.data.url, normalizeOptions);
+          if (!step.route || cachedRoute === step.route) {
+            const hit = matchSemanticElement(reusableCapture.data, step.locator, normalizeOptions);
+            if (hit) {
+              const candidateBuilt = buildReplayAction(step, hit, inputsMap, quoted);
+              if (candidateBuilt) {
+                captured = reusableCapture;
+                target = hit;
+                built = candidateBuilt;
+                usedReusableCapture = true;
+              } else {
+                reusableCapture = undefined;
+              }
+            }
           }
         }
-      }
 
-      if (!captured) {
-        for (let pollAttempt = 0; ; pollAttempt++) {
-          host.operation().signal.throwIfAborted();
-          captured = await host.capture();
-          captures.add(captured);
-          if (!step.locator) break;
-          const currentRoute = normalizeURLForCache(captured.data.url, normalizeOptions);
-          const routeMatches = !step.route || currentRoute === step.route;
-          if (routeMatches) {
-            target = matchSemanticElement(captured.data, step.locator, normalizeOptions);
-            if (target) break;
+        if (!captured) {
+          for (let pollAttempt = 0; ; pollAttempt++) {
+            host.operation().signal.throwIfAborted();
+            captured = await host.capture();
+            captures.add(captured);
+            target = undefined;
+            built = undefined;
+            if (!step.locator) {
+              built = buildReplayAction(step, undefined, inputsMap, quoted);
+              break;
+            }
+            const currentRoute = normalizeURLForCache(captured.data.url, normalizeOptions);
+            const routeMatches = !step.route || currentRoute === step.route;
+            if (routeMatches) {
+              target = matchSemanticElement(captured.data, step.locator, normalizeOptions);
+              if (target) {
+                built = buildReplayAction(step, target, inputsMap, quoted);
+                if (built) break;
+              }
+            }
+            if (performance.now() >= deadline) break;
+            const waitMs = pollIntervals[Math.min(pollAttempt, pollIntervals.length - 1)]!;
+            await delay(Math.min(waitMs, Math.max(10, deadline - performance.now())), undefined, { signal: host.operation().signal });
           }
-          if (performance.now() >= deadline) break;
-          const waitMs = pollIntervals[Math.min(pollAttempt, pollIntervals.length - 1)]!;
-          await delay(Math.min(waitMs, Math.max(10, deadline - performance.now())), undefined, { signal: host.operation().signal });
         }
-      }
 
-      if (!captured) return fail(i);
-      let stepConfidence = 1;
-      let stepModel = 'trajectory-replay';
-      if (step.locator && !target && repair?.engine) {
-        const repaired = await repairStepTarget(captured.data, step, instruction, repair.engine, repair.minConfidence ?? 0.85, host.operation().signal);
-        if (repaired) {
-          target = repaired.element;
-          stepConfidence = repaired.confidence;
-          stepModel = 'trajectory-repair';
-          repairedSteps++;
-          heals.push({
-            stepIndex: i,
-            kind: step.kind,
-            before: step.locator,
-            after: {
-              role: repaired.element.role,
-              name: repaired.element.name,
-              tag: repaired.element.tag,
-              ...(repaired.element.fieldName ? { fieldName: repaired.element.fieldName } : {}),
-              ...(repaired.element.formName ? { formName: repaired.element.formName } : {}),
-            },
-            confidence: repaired.confidence,
-            playwrightPatch: {
-              before: formatLocatorPatch(step.locator),
-              after: formatLocatorPatch(repaired.element),
-            },
+        if (!captured) return fail(i);
+        let stepConfidence = 1;
+        let stepModel = 'trajectory-replay';
+        if (step.locator && !target && repair?.engine) {
+          const repaired = await repairStepTarget(captured.data, step, instruction, repair.engine, repair.minConfidence ?? 0.85, host.operation().signal);
+          if (repaired) {
+            target = repaired.element;
+            stepConfidence = repaired.confidence;
+            stepModel = 'trajectory-repair';
+            repairedSteps++;
+            heals.push({
+              stepIndex: i,
+              kind: step.kind,
+              before: step.locator,
+              after: {
+                role: repaired.element.role,
+                name: repaired.element.name,
+                tag: repaired.element.tag,
+                ...(repaired.element.fieldName ? { fieldName: repaired.element.fieldName } : {}),
+                ...(repaired.element.formName ? { formName: repaired.element.formName } : {}),
+              },
+              confidence: repaired.confidence,
+              playwrightPatch: {
+                before: formatLocatorPatch(step.locator),
+                after: formatLocatorPatch(repaired.element),
+              },
+            });
+            repairUsage.requests++;
+            repairUsage.inputTokens += repaired.usage?.input_tokens ?? 0;
+            repairUsage.outputTokens += repaired.usage?.output_tokens ?? 0;
+            repairUsage.providerMs += repaired.elapsedMs ?? 0;
+            built = buildReplayAction(step, target, inputsMap, quoted);
+          }
+        }
+        if (step.locator && !target) return fail(i);
+        if (!built) return fail(i);
+
+        const plan: ActionPlan = {
+          id: randomUUID(),
+          snapshotId: captured.data.id,
+          action: built.action,
+          confidence: stepConfidence,
+          decision: { model: stepModel, usage: { input_tokens: 0, output_tokens: 0 }, elapsedMs: 0 },
+        };
+
+        let effectStarted = false;
+        try {
+          const result = await host.perform(plan, captured, built.values, () => {
+            effectStarted = true;
           });
-          repairUsage.requests++;
-          repairUsage.inputTokens += repaired.usage?.input_tokens ?? 0;
-          repairUsage.outputTokens += repaired.usage?.output_tokens ?? 0;
-          repairUsage.providerMs += repaired.elapsedMs ?? 0;
-        }
-      }
-      if (step.locator && !target) return fail(i);
-
-      const built = buildReplayAction(step, target, inputsMap, quoted);
-      if (!built) return fail(i);
-
-      const plan: ActionPlan = {
-        id: randomUUID(),
-        snapshotId: captured.data.id,
-        action: built.action,
-        confidence: stepConfidence,
-        decision: { model: stepModel, usage: { input_tokens: 0, output_tokens: 0 }, elapsedMs: 0 },
-      };
-
-      try {
-        const result = await host.perform(plan, captured, built.values, () => undefined);
-        replayedSteps.push(result);
-        reusableCapture = formInputKinds.has(step.kind) ? captured : undefined;
-        if (step.valueKey !== undefined && inputsMap.has(step.valueKey)) appliedInputPaths.add(step.valueKey);
-        if (result.status === 'dialog') {
+          replayedSteps.push(result);
+          reusableCapture = formInputKinds.has(step.kind) ? captured : undefined;
+          if (step.valueKey !== undefined && inputsMap.has(step.valueKey)) appliedInputPaths.add(step.valueKey);
+          if (result.status === 'dialog') {
+            return fail(i);
+          }
+          break;
+        } catch (error) {
+          if (usedReusableCapture && !effectStarted && error instanceof BrowserError && error.code === 'STALE_TARGET') {
+            reusableCapture = undefined;
+            retriedFromReusable = true;
+            continue;
+          }
           return fail(i);
         }
-      } catch {
-        return fail(i);
       }
     }
 

@@ -13,9 +13,9 @@ const editableHost = (el: Element) => el instanceof HTMLElement && el.isContentE
 const valueHost = (el: Element) => ['SELECT','DATALIST','OPTION','OPTGROUP','TEXTAREA','INPUT'].includes(el.tagName) || el instanceof HTMLElement && el.isContentEditable;
 const valueHostSelector = 'select,datalist,option,textarea,input,[contenteditable]:not([contenteditable="false"])';
 /** Displayed text of a context group without the text of form controls or editors inside it. */
-function contextText(el: Element | null | undefined): string {
-  if (!(el instanceof HTMLElement) || valueHost(el)) return '';
-  if (!el.querySelector(valueHostSelector)) return el.innerText ?? '';
+function contextText(el: Element | null | undefined, excludeButtons = false): string {
+  if (!(el instanceof HTMLElement) || valueHost(el) || (excludeButtons && el.tagName === 'BUTTON')) return '';
+  if (!el.querySelector(excludeButtons ? `${valueHostSelector},button` : valueHostSelector)) return el.innerText ?? '';
   const parts: string[] = [], ownTextVisible = getComputedStyle(el).visibility === 'visible';
   for (const node of el.childNodes) {
     if (node.nodeType === Node.TEXT_NODE) { if (ownTextVisible) parts.push(node.textContent ?? ''); continue; }
@@ -23,7 +23,7 @@ function contextText(el: Element | null | undefined): string {
     const style = getComputedStyle(node);
     if (style.display === 'none') continue;
     // Inline children join without a separator, like innerText; block children are separated.
-    const text = contextText(node);
+    const text = contextText(node, excludeButtons);
     parts.push(style.display.startsWith('inline') ? text : ` ${text} `);
   }
   return parts.join('');
@@ -34,7 +34,7 @@ function context(el: Element): string {
   if (term?.tagName === 'DT') return normalize(`${contextText(term)} ${contextText(definition)}`).slice(0, 500);
   const group = el.closest('tr,[role="row"],li,[role="listitem"]')
     ?? el.closest('fieldset,form,article,section,[role="dialog"]') ?? el.parentElement;
-  return normalize(contextText(group)).slice(0, 500);
+  return normalize(contextText(group, group?.tagName === 'FORM' && el.tagName !== 'BUTTON')).slice(0, 500);
 }
 function isFillable(el: Element): boolean {
   if (el instanceof HTMLTextAreaElement || editableHost(el)) return true;

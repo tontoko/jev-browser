@@ -437,3 +437,112 @@ test('stale cached trajectory missing a supplied input path cannot verify comple
   assert.ok(counter.calls > callsBefore, 'Missing supplied input must fall back to runGoal');
   assert.deepEqual(warm.inputs, [{ path: '/student', applied: true, readback: false }]);
 });
+
+async function startHtmlServer(t, render) {
+  const server = createServer((req, res) => { res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' }); res.end(render(req.url ?? '/')); });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  return `http://127.0.0.1:${server.address().port}`;
+}
+
+test('multi-route SPA wizard records pre-action routes and replays with zero LLM calls under selfHeal false and true', async t => {
+  const store = new MemoryTrajectoryStore();
+  const base = await startHtmlServer(t, () => `<!doctype html><html><body><div id="app"></div><p id="done"></p><script>
+    const render = () => {
+      if (location.pathname === '/step-2') { app.innerHTML = '<h1>Step 2</h1><button id="fin">Finish</button>'; fin.onclick = () => { done.textContent = 'FINISHED'; }; }
+      else { app.innerHTML = '<h1>Step 1</h1><button id="nxt">Next step</button>'; nxt.onclick = () => { history.pushState({}, '', '/step-2'); render(); }; }
+    }; render();
+  </script></body></html>`);
+  let calls = 0;
+  const decider = { async decide(req, opts) { calls++; return engine((q, r, id) => (id === 'action' ? c => c?.kind === 'click' : id.startsWith('effect_') ? 'advance' : '__none__')).decide(req, opts); } };
+  const page = await browser.newPage();
+  const core = new JevBrowser({ page, engine: decider });
+  t.after(async () => { await core.close(); await page.close(); });
+
+  const opts = selfHeal => ({ trajectory: { store, selfHeal }, until: async p => (await p.locator('#done').textContent()) === 'FINISHED', settleTimeoutMs: 500, timeoutMs: 8000 });
+  await page.goto(`${base}/step-1`);
+  const cold = await core.run('Complete the two-step wizard.', opts(false));
+  assert.equal(cold.status, 'complete');
+  const saved = store.get(cold.replay.key);
+  assert.equal(saved.steps.length, 2);
+  assert.ok(saved.steps[0].route.endsWith('/step-1') && saved.steps[1].route.endsWith('/step-2'));
+
+  for (const selfHeal of [false, true]) {
+    const before = calls;
+    await page.goto(`${base}/step-1`);
+    const warm = await core.run('Complete the two-step wizard.', opts(selfHeal));
+    assert.equal(warm.status, 'complete');
+    assert.equal(warm.replay?.hit, true);
+    assert.equal(warm.replay?.replayedSteps, 2);
+    assert.equal(warm.replay?.repairedSteps, 0);
+    assert.equal(calls, before, `selfHeal=${selfHeal} must replay with zero LLM calls`);
+  }
+});
+
+test('disappearing table row and numeric plan drift refuse wrong-target clicks during replay', async t => {
+  let showAlice = true, showTen = true;
+  const base = await startHtmlServer(t, url => url.startsWith('/plans')
+    ? `<!doctype html><html><body>${showTen ? '<button onclick="out.textContent=\'Plan $10\'">Plan $10</button>' : ''}<button onclick="out.textContent='Plan $99'">Plan $99</button><p id="out"></p></body></html>`
+    : `<!doctype html><html><body><table>${showAlice ? '<tr><td>Alice</td><td><button onclick="out.textContent=\'del:Alice\'">Delete</button></td></tr>' : ''}<tr><td>Bob</td><td><button onclick="out.textContent='del:Bob'">Delete</button></td></tr></table><p id="out"></p></body></html>`);
+  const page = await browser.newPage();
+  const rowStore = new MemoryTrajectoryStore(), planStore = new MemoryTrajectoryStore();
+  const rowCore = new JevBrowser({ page, engine: engine((q, r, id) => id === 'action' ? c => c?.target?.context?.includes('Alice') : id.startsWith('effect_') ? 'commit' : '__none__') });
+  const planCore = new JevBrowser({ page, engine: engine((q, r, id) => id === 'action' ? c => c?.target?.name === 'Plan $10' : id.startsWith('effect_') ? 'commit' : '__none__') });
+  t.after(async () => { await rowCore.close(); await planCore.close(); await page.close(); });
+
+  await page.goto(`${base}/rows`);
+  assert.equal((await rowCore.run('Delete Alice.', { trajectory: { store: rowStore, selfHeal: false }, until: async p => (await p.locator('#out').textContent()) === 'del:Alice', settleTimeoutMs: 500, timeoutMs: 8000 })).status, 'complete');
+  showAlice = false;
+  await page.goto(`${base}/rows`);
+  const warmRow = await rowCore.run('Delete Alice.', { trajectory: { store: rowStore, selfHeal: false }, until: async p => (await p.locator('#out').textContent()) === 'del:Alice', maxSteps: 1, settleTimeoutMs: 500, timeoutMs: 8000 });
+  assert.equal(warmRow.replay?.hit, false);
+  assert.equal(await page.locator('#out').textContent(), '', 'Replay must never click Bob Delete button');
+
+  await page.goto(`${base}/plans`);
+  assert.equal((await planCore.run('Select Plan $10.', { trajectory: { store: planStore, selfHeal: false }, until: async p => (await p.locator('#out').textContent()) === 'Plan $10', settleTimeoutMs: 500, timeoutMs: 8000 })).status, 'complete');
+  showTen = false;
+  await page.goto(`${base}/plans`);
+  const warmPlan = await planCore.run('Select Plan $10.', { trajectory: { store: planStore, selfHeal: false }, until: async p => (await p.locator('#out').textContent()) === 'Plan $10', maxSteps: 1, settleTimeoutMs: 500, timeoutMs: 8000 });
+  assert.equal(warmPlan.replay?.hit, false);
+  assert.equal(await page.locator('#out').textContent(), '', 'Replay must never click Plan $99');
+});
+
+test('cascading Country-to-City select discards stale cached snapshot and replays with zero LLM calls', async t => {
+  const store = new MemoryTrajectoryStore();
+  let asyncDelayMs = 0;
+  const base = await startHtmlServer(t, () => `<!doctype html><html><body><form id="f">
+    <label>Country <select name="country" id="country"><option value="">--</option><option value="jp">Japan</option></select></label>
+    <label>City <select name="city" id="city"><option value="">--</option></select></label>
+    <button type="submit">Submit</button></form><p id="out"></p><script>
+    const fillCity = () => { city.innerHTML = country.value === 'jp' ? '<option value="">--</option><option value="tokyo">Tokyo</option>' : '<option value="">--</option>'; };
+    country.onchange = () => (${asyncDelayMs} > 0 ? setTimeout(fillCity, ${asyncDelayMs}) : fillCity());
+    f.onsubmit = e => { e.preventDefault(); out.textContent = country.value + ':' + city.value; };
+  </script></body></html>`);
+  let calls = 0;
+  const decider = { async decide(req, opts) { calls++; return engine((q, r, id) => {
+    if (id.startsWith('bind_')) {
+      const pending = r.state.inputs.filter(x => !x.applied);
+      const path = pending[Number(id.slice(5))]?.path;
+      if (path === '/city' && !r.state.inputs.find(x => x.path === '/country')?.applied) return '__later__';
+      return r.state.page.elements.find(e => e.name === (path === '/country' ? 'Country' : 'City'))?.id ?? '__none__';
+    }
+    if (id.startsWith('effect_')) return r.state.actions?.[id.slice(7)]?.kind === 'click' ? 'commit' : 'advance';
+    return id === 'action' ? c => c?.kind === 'click' : '__none__';
+  }).decide(req, opts); } };
+  const page = await browser.newPage();
+  const core = new JevBrowser({ page, engine: decider });
+  t.after(async () => { await core.close(); await page.close(); });
+
+  const runOpts = { values: { country: 'Japan', city: 'Tokyo' }, trajectory: store, until: async p => (await p.locator('#out').textContent()) === 'jp:tokyo', settleTimeoutMs: 500, timeoutMs: 8000 };
+  await page.goto(base);
+  assert.equal((await core.run('Select country and city, then submit.', runOpts)).status, 'complete');
+  for (const delayMs of [0, 35]) {
+    asyncDelayMs = delayMs;
+    const before = calls;
+    await page.goto(base);
+    const warm = await core.run('Select country and city, then submit.', runOpts);
+    assert.equal(warm.status, 'complete');
+    assert.equal(warm.replay?.hit, true);
+    assert.equal(calls, before, `Cascading select (delay=${delayMs}ms) must replay with zero LLM calls`);
+  }
+});
