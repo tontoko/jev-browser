@@ -116,7 +116,7 @@ All accept `{command: name, ...args}` in `native()`, `--args JSON` in CLI, and `
 | Batch & WebMCP | `batch_execute`, `webmcp` |
 | State/test setup | `storage`, `cookies`, `storage_state`, `trace`, `route`, `init_script` |
 
-In the CLI and MCP server, `cookies`, `storage` and `storage_state` need `--caps storage`, `route` needs `network`, `trace` needs `trace`, `evaluate` and `init_script` need `evaluate`, and `webmcp` needs `--caps webmcp`; otherwise the MCP tool is not listed and the CLI returns `CAPABILITY_DISABLED`. `createMcpServer(core, { capabilities })` applies the same filter; without `capabilities` it registers every tool. SDK `native()` is not gated.
+In the CLI and MCP server, `cookies`, `storage` and `storage_state` need `--caps storage`, `route` needs `network`, `trace` needs `trace`, `evaluate` and `init_script` need `evaluate`, and `webmcp` needs `--caps webmcp`; otherwise the MCP tool is not listed and the CLI returns `CAPABILITY_DISABLED`. Programmatic callers import `createMcpServer` and `ToolProfile` (`'full' | 'compact' | 'minimal'`) from `@tontoko/jev-browser/mcp`: `createMcpServer(core, { capabilities, toolProfile, screenOnly, vision, redact })` applies the same capability filter (without `capabilities` it registers every tool) and selects the startup catalog size via `toolProfile`. SDK `native()` is not gated.
 
 Examples:
 
@@ -173,6 +173,15 @@ In addition to `JevBrowser` and `BrowserError`, `@tontoko/jev-browser` exports c
 | Reports, codegen & formatting | `writeRunReport`, `renderRunReportHtml`, `exportPlaywrightCode`, `diffSnapshots`, `formatCompactSnapshot`, `formatCompactDiff`, `formatCompactFindResults`, `redactSecrets`, `redactString` |
 | Browser Lab & screen helpers | `gpuLaunchArgs`, `GPU_INSPECT_INIT_SCRIPT`, `inspectGpuInfo`, `inspectCanvas`, `runDesignAudit`, `applyPreviewCss`, `runPerfAudit`, `SystemOneScreenJudge`, `judgeFromScreen`, `ChatCompletionsImageUnderstanding`, `decideFromScreen`, `screenSchema` |
 | Safety & multi-actor replay | `matchesAllowedDomain`, `loadSafetyPolicyFile`, `checkStorageStateFreshness`, `globToRegExp`, `evaluateSafetyPolicy`, `ActorSessionPool`, `DEFAULT_ACTOR_ID` |
+
+## Subpath exports
+
+| Subpath | Exports and purpose |
+| --- | --- |
+| `@tontoko/jev-browser/mcp` | `createMcpServer`, `ToolProfile` (`'full' \| 'compact' \| 'minimal'`) — programmatic MCP server creation with capability filtering, serialized tool execution, secret redaction, and adaptive tool profiles |
+| `@tontoko/jev-browser/playwright` | `semanticMatchers` — Playwright Test `expect.extend(...)` semantic matchers |
+| `@tontoko/jev-browser/workers` | `launchBrowserRun`, `attachBrowserRunPage` — Cloudflare Workers / Agents Browser Run integration without Node-only runtime modules |
+| `@tontoko/jev-browser/trace` | `parseTrace`, `replayTrace`, `diffStates`, `formatTraceFailure`, `sanitizeFailure`, `sanitizeUrl`, `ActorSessionPool`, `DEFAULT_ACTOR_ID`, `TraceFaultScope`, `createFaultScope`, `DEFAULT_MAX_TRACE_STEPS`, `faultLookupKey`, `normalizeTraceFaults` — stateless plain-JSON state-machine trace replay against real browser pages with multi-actor session pools, LIFO fault cleanup, and redacted state-diff diagnostics (zero hard dependency on `statewalk`) |
 
 ## Goal continuation
 

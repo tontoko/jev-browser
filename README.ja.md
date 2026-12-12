@@ -2,7 +2,9 @@
 
 **Jevの並列な意味判断、Playwrightの決定的な実行、検証根拠の明示を1つの共通コアで扱います。CLI・MCP・TypeScript SDKを提供します。**
 
-Playwright MCP／CLIのブラウザー操作と、Stagehand型の自然言語操作・構造化抽出・エージェント処理を、1つの実装で扱います。ネイティブ操作とassertionにAIキーは不要です。自然言語処理にはJevのAPIキーを使用します。
+Playwright MCP／CLIのブラウザー操作と、Stagehand型の自然言語操作・構造化抽出・エージェント処理を、1つの実装で扱います。ネイティブ操作とassertionにAIキーは不要です。自然言語操作は既定では公式TypeSafe SDK経由でhosted Jevを使い、`baseURL` / `JEV_BASE_URL`で互換System Oneエンドポイントも指定できます。カスタムエンドポイントではJev APIキーは不要で、hosted用のキーも送信されません。判断バックエンドは渡された候補を選ぶだけで、実行可能なJavaScriptやセレクターは生成しません。本プロジェクトはApache-2.0ライセンスです（hostedサービスおよびモデル重みは含みません）。
+
+[English](README.md) · [移行ガイド](docs/migration.md) · [API](docs/api.md) · [Semantic verification](docs/semantic-verification.md) · [Security](SECURITY.md) · [Verification](docs/verification.md)
 
 完全なAPI・コマンド互換ではありません。移行時には[対応表](docs/migration.md)に従って設定・呼び出しを置き換えてください。
 
@@ -31,9 +33,9 @@ node dist/cli.js --help
 
 `playwright-core`（`>=1.62.0 <2`）と`zod`（`^4.2.0`）はpeer dependencyで、プロジェクト側のものを共有します。npm 7以降とpnpmは不足したpeerを自動で導入します。Yarn Berryでは`yarn add -D ./tontoko-jev-browser-<version>.tgz playwright-core zod`のように明示的に追加してください。1.62未満の`playwright-core`は`CONFIG`エラーになります。
 
-`open`で作成した名前付きセッションは、別々のCLI呼び出しでもブラウザー状態を維持します。全コマンドは`--args JSON`で呼び出せます。MCPでは同じ操作を`browser_click`、`browser_type`、`browser_assert`などのツールとして公開します。
+`open`で作成した名前付きセッションは、別々のCLI呼び出しでもブラウザー状態を維持します。全コマンドは`--args JSON`で呼び出せ、`--args -`で標準入力から引数を読み込めます。標準入力を開いたまま使うツール向けにはJSONLパイプの`session`コマンドもあります。結果はすべてJSONで、エラーは`{"ok":false,"error":{"code":"…","message":"…","retryable":false}}`です（[エラーコード](docs/api.md#errors-and-automation)）。終了コードは成功が`0`、エラー・assertion失敗が`1`、停止・未検証エージェント／監査失敗／未処理ダイアログが`2`、自己修復実行（`strictHeal`）が`3`です。MCPでは同じ操作を`browser_click`、`browser_type`、`browser_assert`などのツールとして公開します。
 
-CLIとMCPサーバーでは、`--viewport 390x844`、`--reduced-motion`、`--color-scheme dark`、`--locale ja-JP`でPlaywrightのcontext設定を指定できます。device設定などは`--options-file FILE`のJSON（`launchOptions`、`contextOptions`、`cdpEndpoint`、`cdpHeaders`など`JevBrowser.launch()`の起動設定）で渡し、明示したフラグが優先されます。`cdpHeaders`はCDP/WebSocket接続時の追加HTTPヘッダ（例: Cloudflare Browser Runの`Authorization`）で、画面証跡では伏せ字になり、セションの起動オプションハッシュには入りません。MCPの並列ツール呼び出しは`BUSY`にせず、到着順に1つずつ実行します。cookie・storage、route、trace、ページ内評価のツールは`--caps storage,network,trace,evaluate`（必要なものだけ）で有効にし、無効なツールはMCPの一覧に出ません。アップロードは`--file-root DIR`で指定したディレクトリからだけ読み込みます（`--file-root .`で作業ディレクトリ）。
+CLIとMCPサーバーでは、`--viewport 390x844`、`--reduced-motion`、`--color-scheme dark`、`--locale ja-JP`でPlaywrightのcontext設定を指定できます。device設定などは`--options-file FILE`のJSON（`launchOptions`、`contextOptions`、`cdpEndpoint`、`cdpHeaders`など`JevBrowser.launch()`の起動設定）で渡し、明示したフラグが優先されます。`cdpHeaders`はCDP/WebSocket接続時の追加HTTPヘッダ（例: Cloudflare Browser Runの`Authorization`）で、画面証跡では伏せ字になり、セッションの起動オプションハッシュには入りません。MCPの並列ツール呼び出しは`BUSY`にせず、到着順に1つずつ実行します。cookie・storage、route、trace、ページ内評価のツールは`--caps storage,network,trace,evaluate`（必要なものだけ）で有効にし、無効なツールはMCPの一覧に出ません。アップロードは`--file-root DIR`で指定したディレクトリからだけ読み込みます（`--file-root .`で作業ディレクトリ）。
 
 tarball をインストールしたら、MCP クライアントを次のように設定します:
 
@@ -49,12 +51,23 @@ tarball をインストールしたら、MCP クライアントを次のよう�
 }
 ```
 
+プログラムからMCPサーバーを組み込む場合は、`@tontoko/jev-browser/mcp`から`createMcpServer`と`ToolProfile`（`'full' | 'compact' | 'minimal'`）をインポートします:
+
+```ts
+import { createMcpServer, type ToolProfile } from '@tontoko/jev-browser/mcp';
+
+const toolProfile: ToolProfile = 'compact';
+const server = createMcpServer(browser, { capabilities: ['storage'], toolProfile });
+```
+
 ## 既存のPlaywright Locatorをそのまま使う
 
 ```ts
-import { expect as baseExpect } from '@playwright/test';
+import { JevBrowser } from '@tontoko/jev-browser';
 import { semanticMatchers } from '@tontoko/jev-browser/playwright';
+import { expect as baseExpect } from '@playwright/test';
 
+const browser = new JevBrowser({ page });
 const expect = baseExpect.extend(semanticMatchers(browser));
 await expect(page.getByTestId('plan')).toSemanticallyMatch(
   'Professional annual subscription', { minConfidence: 0.8 },
@@ -125,7 +138,33 @@ semantic比較は、実際に選ばれたDOM上の`evidence`、`passed | failed 
 
 CLIの`semantic_locate` / `semantic_compare` / `semantic_assert`と、MCPの`browser_semantic_*`も同じコアを使います。
 
-抽出はZodのスカラー・入れ子オブジェクト・配列に対応し、結果の`data`と元のDOMテキストを示す`evidence`を返します。配列は行・カード単位で根拠を分け、別の行の名前と金額を混ぜないようにします。生成された文章や、存在しない値の補完は行いません。
+### レコード単位で根拠付き構造化抽出
+
+```ts
+const result = await browser.extract(
+  '未払い請求書をテーブル順に取得する',
+  z.object({ invoices: z.array(z.object({ number: z.string(), total: z.number() })) }),
+  { recordsScope: 'tbody tr' },
+);
+// result.data.invoices, result.evidence['invoices.0.total']
+```
+
+抽出はZodのスカラー・入れ子オブジェクト・配列に対応し、結果の`data`と元のDOMテキストを示す`evidence`を返します。配列は行・カード単位で根拠を分け、別の行の名前と金額を混ぜないようにします。`recordsScope`で行・カードのスコープを明示でき、未指定時はセマンティックな行・リスト項目・articleを使用します。生成された文章や、存在しない値の補完は行いません。
+
+### 境界付きエージェントと決定的完了判定
+
+```ts
+const result = await browser.agent({
+  maxSteps: 8,
+  until: async page => page.getByText('Saved', { exact: true }).isVisible(),
+}).execute({
+  instruction: 'Name欄にnameを入力して保存する',
+  values: { name: 'Alice' },
+});
+expect(result.status).toBe('complete');
+```
+
+`browser.agent().execute()`は内部で`run()`に委譲します。SDKの`until`が`true`を返すか、指定した`expect`アサーションが通ると、要求入力が揃った時点で呼び出し元検証済みの`complete`になります（両方指定した場合は両方の成立が必要です）。モデル単体の完了判断は`unverified`のままになり、書き込み失敗は自動再試行されません。
 
 ## 画面画像を使うエージェント連携
 
@@ -161,6 +200,23 @@ try {
 自分で `@cloudflare/playwright` から開いた Page は `attachBrowserRunPage(page, options)` でつなげます（ブラウザは呼び出し側のもの）。
 `JevBrowser.launch()`・CLI・MCP は引き続き Node と playwright-core が必要です。`@cloudflare/playwright` は AbortSignal の
 オプションを持たない古い Playwright が元なので、Browser Run では中断は Jev 自身の期限で抑えます。
+
+## ステートレスなトレースリプレイ（`@tontoko/jev-browser/trace`）
+
+`@tontoko/jev-browser/trace` は、外部のモデル検査器（`statewalk`等）へハード依存せず、プレーンな JSON `Trace`（`{ init, steps: [{ action, kind: "action" | "environment", param? }], fault? }`）を実ブラウザーページ上でリプレイするための専用サブパスです。
+
+```ts
+import {
+  parseTrace,
+  replayTrace,
+  diffStates,
+  formatTraceFailure,
+  ActorSessionPool,
+  TraceFaultScope,
+} from '@tontoko/jev-browser/trace';
+```
+
+主なランタイムエクスポートは、`parseTrace`（JSONトレースの検証・正規化）、`replayTrace`（選定済みトレースの探索後リプレイと決定的オラクル検証）、`ActorSessionPool`（`single` / `shared-context` / `isolated-context` / `fixed` のマルチアクターセッション管理）、`TraceFaultScope` / `createFaultScope`（LIFOのルート・障害クリーンアップ）、および `diffStates` / `formatTraceFailure`（機密伏せ字済みの状態差分診断）です。詳細は [APIリファレンス](docs/api.md#subpath-exports) を参照してください。
 
 ## 実行と判定の境界
 
@@ -212,7 +268,7 @@ export JEV_OPENAI_MODEL=deepseek-chat
 ### セマンティック軌道リプレイ & 正規化キャッシュ（SQLite WAL / JSON）
 
 ```ts
-import { JevBrowser, SqliteTrajectoryStore, SqliteDecisionCache, CachedDecisionEngine, createDecisionEngine } from '@tontoko/jev-browser';
+import { JevBrowser, SqliteDecisionCache, CachedDecisionEngine, createDecisionEngine } from '@tontoko/jev-browser';
 
 const engine = new CachedDecisionEngine(
   createDecisionEngine({ provider: 'openai', baseURL: 'https://api.deepseek.com/v1', apiKey: process.env.JEV_OPENAI_API_KEY, model: 'deepseek-chat' }),
@@ -221,15 +277,19 @@ const engine = new CachedDecisionEngine(
 const browser = new JevBrowser({ page, engine, trajectoryFile: '.jev-trajectories.sqlite' });
 
 // 1回目: LLM で実行しセマンティック locator 軌道を記録
-// 2回目以降: 動的ポート・UUID・CSRF・日付が変わっても LLM 0 回で高速リプレイ（DOM 変化時のみ失敗ステップから自動 LLM フォールバック）
+// 2回目以降: 動的ポート・UUID・CSRF・日付が変わっても LLM 0 回で高速リプレイ
+// （`expect` / `until` / `expectNetwork` の決定的オラクルが必須。DOM 変化時のみ失敗ステップから自動 LLM フォールバック）
 const result = await browser.run('予約日時と生徒名を入力して保存する', {
   values: { date: '2026/12/5', time: '9:05', student: 'Alice' },
+  expect: { target: 'h1', property: 'text', expected: 'Saved' }, // または `until` / `expectNetwork`
 });
 console.log(result.replay, result.timings);
 ```
 
-* CLI / MCP でも `--trajectory-file` / `--decision-cache-file`（環境変数 `JEV_TRAJECTORY_FILE` / `JEV_DECISION_CACHE_FILE`）を指定できます。拡張子が `.sqlite` / `.sqlite3` / `.db` の場合は Node.js 組み込み `node:sqlite`（WAL モード）を自動選択するため、並列 Playwright ワーカーでも安全に共有できます。
-* 初期値入り `<input type="date">` / `<input type="time">` / `<input type="datetime-local">` はフォーマット正規化と明示クリア＋ネイティブイベント発火で確実に上書きされ、DOM 変化のない同一操作ループは回復ヒント（`stuckAction`）注入後に `maxNoProgressSteps`（既定 3）で早期停止（`reason: 'no-progress'`）します。
+`browser.run()` の軌道リプレイは決定的オラクル（`until`、`expect`、または `expectNetwork`）を条件に有効になります。オラクル未指定の呼び出しは決定的検証なしに成功扱いとならないよう常に LLM 実行へフォールバックします。
+
+* CLI / MCP でも `--trajectory-file` / `--decision-cache-file`（環境変数 `JEV_TRAJECTORY_FILE` / `JEV_DECISION_CACHE_FILE`）を指定できます。拡張子が `.sqlite` / `.sqlite3` / `.db` の場合は Node.js 組み込み `node:sqlite`（WAL モード、`SqliteTrajectoryStore` / `SqliteDecisionCache`、`count()` と `prune(maxAgeMs)` 対応）を自動選択するため、並列 Playwright ワーカーでも安全に共有できます。`.json` パスは一時ファイル＋atomic rename で書き込みます。
+* 初期値入り `<input type="date">` / `<input type="time">` / `<input type="datetime-local">` はフォーマット正規化と明示クリア＋ネイティブイベント発火で確実に上書きされ、DOM 変化のない同一操作ループは回復ヒント（`stuckAction`）注入後に `maxNoProgressSteps`（既定 3）で早期停止（`reason: 'no-progress'`）します。`RunResult.timings` は `totalMs`、`observationMs`、`providerMs`、`actionMs`、`waitMs`、`replayMs` を報告します。
 
 ## 高速 MCP ツール・バッチ実行・ページ診断
 
