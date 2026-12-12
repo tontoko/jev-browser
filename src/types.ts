@@ -85,7 +85,7 @@ export interface ActionPlan {
 }
 /** `pageId` names the tab that opened the dialog, matching `tabs` results; Jev always sets it. */
 export interface BrowserDialog { id: number; type: string; message: string; defaultValue: string; pageId?: number }
-export interface ActResult { status: 'executed' | 'dialog'; plan: ActionPlan; url: string; dialog?: BrowserDialog }
+export interface ActResult { status: 'executed' | 'dialog'; plan: ActionPlan; url: string; observedUrl?: string; dialog?: BrowserDialog }
 export interface OperationOptions {
   signal?: AbortSignal;
   /** CSS selector, or a current snapshot/semantic_locate ref (`r…_e…_…`, optionally `ref:`-prefixed), bounding observation. run/resume accept CSS only. */

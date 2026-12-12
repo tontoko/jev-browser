@@ -252,6 +252,7 @@ export async function executeCapturedOp(
         dialog: outcome.dialog as ActResult['dialog'],
         plan: structuredClone(plan),
         url: publicURL(host.page().url()),
+        observedUrl: captured.data.url,
       };
     }
   } catch (error) {
@@ -273,7 +274,7 @@ export async function executeCapturedOp(
       { cause: error },
     );
   }
-  return { status: 'executed', plan: structuredClone(plan), url: publicURL(host.page().url()) };
+  return { status: 'executed', plan: structuredClone(plan), url: publicURL(host.page().url()), observedUrl: captured.data.url };
 }
 
 async function executePlanOp(host: ActionExecutionHost, id: string, operation: Operation): Promise<ActResult> {

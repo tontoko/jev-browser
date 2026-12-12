@@ -4,7 +4,8 @@ import { formatCompactSnapshot } from '../dist/compact.js';
 import { redactSecrets, redactString } from '../dist/redact.js';
 import { policyDenies } from '../dist/redirect-guard.js';
 import { evaluateSafetyPolicy, globToRegExp, matchesAllowedDomain } from '../dist/safety-policy.js';
-import { pageFingerprint } from '../dist/trajectory.js';
+import { BrowserError } from '../dist/errors.js';
+import { attemptTrajectoryReplay, matchSemanticElement, pageFingerprint } from '../dist/trajectory.js';
 import { OpenAIDecisionEngine } from '../dist/openai-decision.js';
 import { SystemOneScreenJudge, judgeFromScreen } from '../dist/screen-judge.js';
 import { CachedDecisionEngine, MemoryDecisionCache } from '../dist/cache-key.js';
@@ -388,6 +389,130 @@ describe('Deterministic property-based rails (PBT)', () => {
       const publicCdn = `https://cdn-${randomAlphaNum(rng, 3, 6).toLowerCase()}.example.net/${randomAlphaNum(rng, 3, 8)}.js`;
       assert.equal(policyDenies(policy, { url: publicCdn, method: 'GET', isNavigation: false }), undefined);
       assert.ok(policyDenies(strictPolicy, { url: publicCdn, method: 'GET', isNavigation: false }));
+    }
+  });
+
+  test('PBT: matchSemanticElement never crosses non-empty context boundaries across 150 randomized multi-row trees', () => {
+    const rng = createRng(0x43545854);
+    const actions = ['Delete', 'Edit', 'Archive', 'Save (3 items)', 'Select'];
+    const roles = ['button', 'link', 'checkbox'];
+    for (let i = 0; i < 150; i += 1) {
+      const actionName = pick(rng, actions);
+      const role = pick(rng, roles);
+      const tag = role === 'link' ? 'a' : role === 'checkbox' ? 'input' : 'button';
+      const targetContext = `Row-${randomAlphaNum(rng, 4, 10)}`;
+      const siblingCount = 1 + Math.floor(rng() * 6);
+      const siblings = Array.from({ length: siblingCount }, (_, idx) => ({
+        id: `sib_${idx}`, frame: 0, role, name: actionName, tag, inputType: role === 'checkbox' ? 'checkbox' : '',
+        fieldName: 'row_action', formName: 'rows', context: `Row-other-${idx}-${randomAlphaNum(rng, 3, 6)}`,
+        disabled: false, readOnly: false, fillable: false,
+      }));
+      const baseSnap = {
+        id: `s-${i}`, url: 'https://app.example/list', title: 'List', texts: [],
+        truncated: false, truncatedElements: false, truncatedTexts: false, scroll: { y: 0, maxY: 0, height: 600 },
+      };
+      const spec = { frame: 0, role, name: actionName, tag, fieldName: 'row_action', formName: 'rows', context: targetContext };
+
+      // Target row removed: must NEVER match any sibling row
+      assert.equal(matchSemanticElement({ ...baseSnap, elements: siblings }, spec), undefined, `iteration ${i}: crossed context boundary`);
+
+      // Target row present alongside siblings: must match only the target row
+      const targetEl = { ...siblings[0], id: 'target_el', context: targetContext };
+      const matched = matchSemanticElement({ ...baseSnap, elements: [...siblings, targetEl] }, spec);
+      assert.equal(matched?.id, 'target_el', `iteration ${i}: failed to match target row with exact context`);
+    }
+  });
+
+  test('PBT: matchSemanticElement rejects currency/tier/identifier numeric drift while allowing unique parenthesized counters (150 cases)', () => {
+    const rng = createRng(0x4e554d53);
+    const makeSnap = elements => ({
+      id: 's', url: 'https://app.example/plans', title: 'Plans', elements, texts: [],
+      truncated: false, truncatedElements: false, truncatedTexts: false, scroll: { y: 0, maxY: 0, height: 600 },
+    });
+    const makeBtn = (id, name, context = '') => ({
+      id, frame: 0, role: 'button', name, context, tag: 'button', inputType: '', disabled: false, readOnly: false, fillable: false,
+    });
+    const currencies = ['$', '€', '£', '¥'];
+    const currencyCodes = ['USD', 'EUR', 'GBP', 'JPY'];
+    for (let i = 0; i < 150; i += 1) {
+      const a = 1 + Math.floor(rng() * 500);
+      const b = a + 1 + Math.floor(rng() * 500);
+      const sym = pick(rng, currencies);
+      const code = pick(rng, currencyCodes);
+      const pairs = [
+        [`Plan ${sym}${a}`, `Plan ${sym}${b}`],
+        [`Plan (${sym}${a})`, `Plan (${sym}${b})`],
+        [`Plan (${a} ${code})`, `Plan (${b} ${code})`],
+        [`Tier ${a}`, `Tier ${b}`],
+        [`Order #${a}`, `Order #${b}`],
+        [`Plan ${sym}${a} (3 items)`, `Plan ${sym}${b} (7 items)`],
+      ];
+      for (const [wanted, drifted] of pairs) {
+        const res = matchSemanticElement(makeSnap([makeBtn('b0', drifted)]), { frame: 0, role: 'button', name: wanted, tag: 'button' });
+        assert.equal(res, undefined, `iteration ${i}: must reject numeric drift "${wanted}" -> "${drifted}"`);
+      }
+
+      const unit = pick(rng, ['items', 'unread', 'selected', '']);
+      const fmt = n => (unit ? `Save (${n} ${unit})` : `Save (${n})`);
+      const ok = matchSemanticElement(makeSnap([makeBtn('c0', fmt(b), 'Cart')]), { frame: 0, role: 'button', name: fmt(a), tag: 'button', context: 'Cart' });
+      assert.equal(ok?.id, 'c0', `iteration ${i}: must allow unique parenthesized counter "${fmt(a)}" -> "${fmt(b)}"`);
+      const wrongCtx = matchSemanticElement(makeSnap([makeBtn('c0', fmt(b), 'Wishlist')]), { frame: 0, role: 'button', name: fmt(a), tag: 'button', context: 'Cart' });
+      assert.equal(wrongCtx, undefined, `iteration ${i}: counter tolerance must still enforce context`);
+    }
+  });
+
+  test('Rail: attemptTrajectoryReplay recaptures once on pre-effect STALE_TARGET from reusableCapture, never retries after started() or ACTION_FAILED', async () => {
+    const makeCapture = id => ({
+      data: {
+        id, url: 'https://app.example/form', title: 'Form', texts: [],
+        elements: [
+          { id: `${id}_a`, frame: 0, role: 'textbox', name: 'First', context: '', tag: 'input', inputType: 'text', fieldName: 'a', disabled: false, readOnly: false, fillable: true },
+          { id: `${id}_b`, frame: 0, role: 'textbox', name: 'Second', context: '', tag: 'input', inputType: 'text', fieldName: 'b', disabled: false, readOnly: false, fillable: true },
+        ],
+        truncated: false, truncatedElements: false, truncatedTexts: false, scroll: { y: 0, maxY: 0, height: 600 },
+      },
+      async dispose() {},
+    });
+    const record = {
+      version: 1, key: 'k', instruction: 'fill', startRoute: 'https://app.example/form', recordedAt: '2026-01-01T00:00:00Z',
+      steps: [
+        { route: 'https://app.example/form', kind: 'fill', valueKey: '/a', locator: { frame: 0, role: 'textbox', name: 'First', tag: 'input', inputType: 'text', fieldName: 'a' } },
+        { route: 'https://app.example/form', kind: 'fill', valueKey: '/b', locator: { frame: 0, role: 'textbox', name: 'Second', tag: 'input', inputType: 'text', fieldName: 'b' } },
+      ],
+    };
+    const ac = new AbortController();
+    const runScenario = async mode => {
+      let captures = 0, performs = 0;
+      const host = {
+        page: () => ({}),
+        operation: () => ({ signal: ac.signal, timeoutMs: 5000 }),
+        capture: async () => makeCapture(`c${++captures}`),
+        assert: async () => undefined,
+        perform: async (plan, cap, _vals, started) => {
+          performs++;
+          if (performs === 2) {
+            if (mode === 'stale-before-effect') throw new BrowserError('STALE_TARGET', 'detached');
+            if (mode === 'stale-after-started') { started(); throw new BrowserError('STALE_TARGET', 'late'); }
+            if (mode === 'action-failed') { started(); throw new BrowserError('ACTION_FAILED', 'boom'); }
+          }
+          started();
+          return { status: 'executed', plan, url: cap.data.url, observedUrl: cap.data.url };
+        },
+      };
+      const res = await attemptTrajectoryReplay(host, record, 'fill', { values: { a: '1', b: '2' }, until: () => true, settleTimeoutMs: 500 });
+      return { res, captures, performs };
+    };
+
+    const recovered = await runScenario('stale-before-effect');
+    assert.equal(recovered.res.status, 'verified');
+    assert.equal(recovered.captures, 2, 'must recapture live DOM after pre-effect STALE_TARGET on reusableCapture');
+    assert.equal(recovered.performs, 3);
+
+    for (const mode of ['stale-after-started', 'action-failed']) {
+      const stopped = await runScenario(mode);
+      assert.equal(stopped.res.status, 'failed', `${mode} must never retry`);
+      assert.equal(stopped.captures, 1, `${mode} must not recapture`);
+      assert.equal(stopped.performs, 2, `${mode} must not retry host.perform`);
     }
   });
 
