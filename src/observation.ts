@@ -249,6 +249,21 @@ export async function verifyTarget(ref: ElementRef, signal?: AbortSignal): Promi
     throw new BrowserError('STALE_TARGET', 'The observed target or its row identity changed. Observe again.');
 }
 
+/** Shared visibility check backed by JevDOM, including explicit [inert] and native :modal top-layer inertness. */
+export async function isObservedElementVisible(ref: Pick<ElementRef, 'frame' | 'handle'>): Promise<boolean> {
+  try {
+    const check = domCallOrNull('element', `return JevDOM.isVisible(element);`) as (element: Element) => boolean | null;
+    let visible = await ref.handle.evaluate(check);
+    if (visible === null) {
+      await installDom(ref.frame);
+      visible = await ref.handle.evaluate(check);
+    }
+    return visible === true;
+  } catch {
+    return false;
+  }
+}
+
 /** A captured target still belongs to the observation that authorized it: same Page and document, same frame document, and inside the captured scope roots. */
 async function withinCapturedScope(page: Page, captured: Captured, ref: { frame: Frame; handle: ElementHandle<Element> }): Promise<boolean> {
   if (page !== captured.page || page.isClosed() || page.url() !== captured.rawURL || ref.frame.isDetached() || !page.frames().includes(ref.frame)) return false;
