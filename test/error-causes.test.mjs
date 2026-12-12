@@ -45,7 +45,12 @@ test('selector and navigation failures keep distinct codes, local causes and san
   const {core,page}=await fixture(t,'<p>First PRIVATE-PAGE-TEXT</p><p>Second</p><button onclick="document.body.dataset.hit=1">Save</button>');
   const ambiguous=await core.native({command:'click',target:'p'}).then(()=>assert.fail('ambiguous click resolved'),error=>error);
   assert.ok(ambiguous instanceof BrowserError);assert.equal(ambiguous.code,'AMBIGUOUS_TARGET');assert.match(ambiguous.message,/matched 2 elements/);
-  assert.match(ambiguous.cause.message,/strict mode violation/);assert.equal(publicError(ambiguous).message.includes('PRIVATE-PAGE-TEXT'),false);
+  assert.deepEqual(ambiguous.details,{matchCount:2});
+  assert.match(ambiguous.cause.message,/strict mode violation/);
+  const ambiguousWire=publicError(ambiguous);
+  assert.equal(ambiguousWire.message.includes('PRIVATE-PAGE-TEXT'),false);
+  assert.deepEqual(ambiguousWire.details,{matchCount:2});
+  assert.equal(JSON.stringify(ambiguousWire.details).includes('PRIVATE-PAGE-TEXT'),false);
   assert.equal(await page.locator('body').getAttribute('data-hit'),null);
   await assert.rejects(core.snapshot({scope:'div['}),error=>error.code==='INVALID_SELECTOR'&&/div\[/.test(error.message));
   await assert.rejects(core.native({command:'click',target:'div['}),{code:'INVALID_SELECTOR',retryable:false});
@@ -74,7 +79,7 @@ test('MCP errors add retryable while keeping stable codes and messages',async t=
   const waited=await call('browser_wait_for',{text:'Never shown'});
   assert.equal(waited.code,'TIMEOUT');assert.equal(waited.retryable,true);assert.match(waited.message,/300 ms/);
   const clicked=await call('browser_click',{target:'p'});
-  assert.deepEqual(Object.keys(clicked).sort(),['code','message','retryable']);assert.equal(clicked.code,'AMBIGUOUS_TARGET');assert.equal(clicked.retryable,false);
+  assert.deepEqual(Object.keys(clicked).sort(),['code','details','message','retryable']);assert.equal(clicked.code,'AMBIGUOUS_TARGET');assert.equal(clicked.retryable,false);assert.deepEqual(clicked.details,{matchCount:2});
 });
 test('a missing browser build reports BROWSER_LAUNCH_FAILED with the install command',async t=>{
   const empty=await mkdtemp(join(tmpdir(),'jev-no-browsers-'));

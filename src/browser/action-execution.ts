@@ -162,12 +162,18 @@ export async function executeCapturedOp(
     throw new BrowserError('ACTION_DENIED', 'The caller policy denied this action.');
   }
   if (host.page() !== captured.page || host.page().url() !== captured.rawURL) {
-    throw new BrowserError('STALE_TARGET', 'The page navigated after observation. Observe again.');
+    throw new BrowserError('STALE_TARGET', 'The page navigated after observation. Observe again.', {
+      details: { ...(plan.action.target ? { ref: plan.action.target.id } : {}), reason: host.page() !== captured.page ? 'page_changed' : 'url_changed' },
+    });
   }
   const action = plan.action;
   const ref = action.target ? captured.refs.get(action.target.id) : undefined;
   if (action.deferred) throw new BrowserError('UNRESOLVED_ACTION', 'A deferred option choice cannot be executed.');
-  if (action.target && !ref) throw new BrowserError('STALE_TARGET', 'The observed target is no longer available.');
+  if (action.target && !ref) {
+    throw new BrowserError('STALE_TARGET', 'The observed target is no longer available.', {
+      details: { ref: action.target.id, reason: 'expired' },
+    });
+  }
   if (ref) await verifyCapturedTarget(host.page(), captured, ref, operation.signal);
   const target = action.target ? { ref: action.target.id, element: action.target.name, frame: action.target.frame } : {};
   let command: NativeCommand;
@@ -220,12 +226,18 @@ export async function executeCapturedOp(
   }
   operation.signal.throwIfAborted();
   if (host.page() !== captured.page || host.page().url() !== captured.rawURL) {
-    throw new BrowserError('STALE_TARGET', 'The page navigated during authorization. Observe again.');
+    throw new BrowserError('STALE_TARGET', 'The page navigated during authorization. Observe again.', {
+      details: { ...(action.target ? { ref: action.target.id } : {}), reason: host.page() !== captured.page ? 'page_changed' : 'url_changed' },
+    });
   }
   if (ref) await verifyCapturedTarget(host.page(), captured, ref, operation.signal);
   if (action.ownerId) {
     const owner = captured.refs.get(action.ownerId);
-    if (!owner || !ref) throw new BrowserError('STALE_TARGET', 'The observed option owner is no longer available.');
+    if (!owner || !ref) {
+      throw new BrowserError('STALE_TARGET', 'The observed option owner is no longer available.', {
+        details: { ref: !owner ? action.ownerId : action.target?.id, reason: 'expired' },
+      });
+    }
     await verifyOwnedOption(owner, ref);
   }
   operation.signal.throwIfAborted();

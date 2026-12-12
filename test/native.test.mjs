@@ -112,3 +112,94 @@ test('native operation authorization cannot be bypassed through raw selectors',a
  const {core,page}=await fixture(t,'<button onclick="this.dataset.hit=1">Denied</button>',{allowCommand:()=>false});
  await assert.rejects(core.native({command:'click',target:'button'}),{code:'ACTION_DENIED'});assert.equal(await page.locator('button').getAttribute('data-hit'),null);
 });
+test('ASSERTION_FAILED includes sanitized property, expected, actual, and timeout metadata',async t=>{
+ const secret='sk-proj-abc123DEF456ghi789JKL012';
+ const longText=`${'x'.repeat(240)} ${secret}`;
+ const {core,page}=await fixture(t,`<input id=name value="Teacher"><input id=pw type=password value="top-secret-pw"><p id=leak>${longText}</p>`);
+ page.setDefaultTimeout(100);
+ const valErr=await core.native({command:'assert',target:'#name',property:'value',expected:'Wrong'},{timeoutMs:600}).then(()=>assert.fail('value assert resolved'),e=>e);
+ assert.equal(valErr.code,'ASSERTION_FAILED');
+ assert.deepEqual(valErr.details,{property:'value',expected:'Wrong',actual:'Teacher'});
+
+ const timeoutErr=await core.native({command:'assert',target:'#missing',property:'text',expected:'Later'},{timeoutMs:600}).then(()=>assert.fail('missing assert resolved'),e=>e);
+ assert.equal(timeoutErr.code,'ASSERTION_FAILED');
+ assert.deepEqual(timeoutErr.details,{property:'text',expected:'Later',actual:null,timedOut:true});
+
+ const leakErr=await core.native({command:'assert',target:'#leak',property:'text',expected:'expected'},{timeoutMs:600}).then(()=>assert.fail('leak assert resolved'),e=>e);
+ assert.equal(leakErr.code,'ASSERTION_FAILED');
+ assert.equal(leakErr.details.property,'text');
+ assert.equal(leakErr.details.expected,'expected');
+ assert.equal(leakErr.details.actual.includes(secret),false);
+ assert.equal(leakErr.details.actual.length,200);
+ assert.ok(leakErr.details.actual.endsWith('…'));
+
+ const pwErr=await core.native({command:'assert',target:'#pw',property:'value',expected:'guessed-pw'},{timeoutMs:600}).then(()=>assert.fail('pw assert resolved'),e=>e);
+ assert.equal(pwErr.code,'ASSERTION_FAILED');
+ assert.deepEqual(pwErr.details,{property:'value',expected:'[REDACTED]',actual:'[REDACTED]'});
+
+ await core.goto(`${server.url}/secret-path?token=PRIVATE_QUERY#PRIVATE_FRAG`);
+ const urlErr=await core.native({command:'assert',property:'url',expected:`${server.url}/other?api_key=abc#hash`},{timeoutMs:600}).then(()=>assert.fail('url assert resolved'),e=>e);
+ assert.equal(urlErr.code,'ASSERTION_FAILED');
+ assert.deepEqual(urlErr.details,{property:'url',expected:`${server.url}/other`,actual:`${server.url}/secret-path`});
+});
+test('fill_form distinguishes NOT_FOUND, AMBIGUOUS_TARGET, and STALE_TARGET with fieldIndex',async t=>{
+ const {core,page}=await fixture(t,'<input id=first value="keep"><input class=dup><input class=dup>');
+ const notFound=await core.native({command:'fill_form',fields:[
+  {target:'#first',type:'textbox',value:'changed'},
+  {target:'#missing',type:'textbox',value:'x'},
+  {target:'.dup',type:'textbox',value:'y'},
+ ]}).then(()=>assert.fail('fill_form missing resolved'),e=>e);
+ assert.equal(notFound.code,'NOT_FOUND');
+ assert.deepEqual(notFound.details,{fieldIndex:1,matchCount:0});
+ assert.equal(await page.locator('#first').inputValue(),'keep');
+
+ const ambiguous=await core.native({command:'fill_form',fields:[
+  {target:'#first',type:'textbox',value:'changed'},
+  {target:'.dup',type:'textbox',value:'y'},
+ ]}).then(()=>assert.fail('fill_form ambiguous resolved'),e=>e);
+ assert.equal(ambiguous.code,'AMBIGUOUS_TARGET');
+ assert.deepEqual(ambiguous.details,{fieldIndex:1,matchCount:2});
+ assert.equal(await page.locator('#first').inputValue(),'keep');
+
+ const snap=await core.snapshot();
+ const staleRef=snap.elements[0].id;
+ await page.setContent('<input id=first value="fresh">');
+ await core.snapshot();
+ const stale=await core.native({command:'fill_form',fields:[
+  {target:'#first',type:'textbox',value:'changed'},
+  {ref:staleRef,type:'textbox',value:'y'},
+ ]}).then(()=>assert.fail('fill_form stale resolved'),e=>e);
+ assert.equal(stale.code,'STALE_TARGET');
+ assert.deepEqual(stale.details,{ref:staleRef,reason:'expired',fieldIndex:1});
+ assert.equal(await page.locator('#first').inputValue(),'fresh');
+});
+test('CAPABILITY_DISABLED and STALE_TARGET include structured recovery details',async t=>{
+ const {core}=await fixture(t,'<button>One</button>');
+ const evalErr=await core.native({command:'evaluate',function:'() => 1'}).then(()=>assert.fail('evaluate resolved'),e=>e);
+ assert.equal(evalErr.code,'CAPABILITY_DISABLED');
+ assert.deepEqual(evalErr.details,{capability:'evaluate'});
+
+ const initErr=await core.native({command:'init_script',script:'window.__x=1'}).then(()=>assert.fail('init_script resolved'),e=>e);
+ assert.equal(initErr.code,'CAPABILITY_DISABLED');
+ assert.deepEqual(initErr.details,{capability:'evaluate'});
+
+ const snap1=await core.snapshot();
+ const expiredId=snap1.elements[0].id;
+ await core.page.setContent('<button>Two</button>');
+ await core.snapshot();
+ const expiredErr=await core.native({command:'click',target:expiredId}).then(()=>assert.fail('expired ref resolved'),e=>e);
+ assert.equal(expiredErr.code,'STALE_TARGET');
+ assert.deepEqual(expiredErr.details,{ref:expiredId,reason:'expired'});
+
+ await core.goto(`${server.url}/page-a`);
+ const snap2=await core.snapshot();
+ const navId=snap2.elements[0].id;
+ await core.page.goto(`${server.url}/page-b`);
+ const navErr=await core.native({command:'click',target:navId}).then(()=>assert.fail('url_changed ref resolved'),e=>e);
+ assert.equal(navErr.code,'STALE_TARGET');
+ assert.deepEqual(navErr.details,{ref:navId,reason:'url_changed'});
+
+ const scopeErr=await core.snapshot({scope:navId}).then(()=>assert.fail('stale scope ref resolved'),e=>e);
+ assert.equal(scopeErr.code,'STALE_TARGET');
+ assert.deepEqual(scopeErr.details,{ref:navId,scope:true,reason:'url_changed'});
+});

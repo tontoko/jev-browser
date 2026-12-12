@@ -243,10 +243,17 @@ export async function verifyTarget(ref: ElementRef, signal?: AbortSignal): Promi
     current = described!;
   } catch (error) {
     signal?.throwIfAborted();
-    throw new BrowserError('STALE_TARGET', 'The observed element is no longer available. Observe again.', { cause: error });
+    throw new BrowserError('STALE_TARGET', 'The observed element is no longer available. Observe again.', {
+      cause: error,
+      details: { ref: ref.info.id, reason: 'detached' },
+    });
   }
-  if (!current.connected || !current.visible || current.signature !== ref.signature)
-    throw new BrowserError('STALE_TARGET', 'The observed target or its row identity changed. Observe again.');
+  if (!current.connected || !current.visible || current.signature !== ref.signature) {
+    const reason = !current.connected ? 'detached' : !current.visible ? 'hidden' : 'changed';
+    throw new BrowserError('STALE_TARGET', 'The observed target or its row identity changed. Observe again.', {
+      details: { ref: ref.info.id, reason },
+    });
+  }
 }
 
 /** A captured target still belongs to the observation that authorized it: same Page and document, same frame document, and inside the captured scope roots. */
@@ -264,7 +271,9 @@ async function withinCapturedScope(page: Page, captured: Captured, ref: { frame:
 export async function verifyCapturedTarget(page: Page, captured: Captured, ref: ElementRef, signal?: AbortSignal): Promise<void> {
   if (!await withinCapturedScope(page, captured, ref)) {
     signal?.throwIfAborted();
-    throw new BrowserError('STALE_TARGET', 'The observed target left its page, document or observation scope. Observe again.');
+    throw new BrowserError('STALE_TARGET', 'The observed target left its page, document or observation scope. Observe again.', {
+      details: { ref: ref.info.id, reason: page.url() !== captured.rawURL ? 'url_changed' : 'out_of_scope' },
+    });
   }
   await verifyTarget(ref, signal);
 }
@@ -309,7 +318,7 @@ export async function captureComboboxChoice(page: Page, ref: ElementRef, value: 
   // a slow runner must not report NO_MATCH for options that were already shown.
   if(!appeared)appeared=await ref.frame.evaluate(ready,args).catch(()=>false);
   if(!appeared)throw new BrowserError('NO_MATCH','No enabled exact option appeared in the bound control\'s declared popup.');
-  if(!await ref.handle.evaluate(el=>el.isConnected))throw new BrowserError('STALE_TARGET','The combobox was replaced while its options loaded.');
+  if(!await ref.handle.evaluate(el=>el.isConnected))throw new BrowserError('STALE_TARGET','The combobox was replaced while its options loaded.',{details:{ref:ref.info.id,reason:'detached'}});
   const matching=domCallFast('element',`return JevDOM.matchingComboboxOptions(element,${JSON.stringify(value)});`) as (element:Element)=>Element[];
   const result=await ref.handle.evaluateHandle(matching);
   const properties=await result.getProperties();
@@ -353,10 +362,10 @@ export async function captureRegions(page:Page):Promise<RegionIndex>{
 }
 export async function verifyOwnedOption(control:ElementRef,option:ElementRef):Promise<void>{
   await verifyTarget(control);
-  if(control.frame!==option.frame)throw new BrowserError('STALE_TARGET','Option and its owner belong to different frames.');
+  if(control.frame!==option.frame)throw new BrowserError('STALE_TARGET','Option and its owner belong to different frames.',{details:{ref:option.info.id,reason:'frame_changed'}});
   await ensureDom(control.frame);
   const check=domCallFast('element','option',`const matches=JevDOM.matchingComboboxOptions(element,${JSON.stringify(option.info.name)}); return matches.length===1&&matches[0]===option;`) as (element:Element,option:Element)=>boolean;
-  if(!await control.handle.evaluate(check,option.handle))throw new BrowserError('STALE_TARGET','The option no longer uniquely belongs to the observed combobox.');
+  if(!await control.handle.evaluate(check,option.handle))throw new BrowserError('STALE_TARGET','The option no longer uniquely belongs to the observed combobox.',{details:{ref:option.info.id,reason:'changed'}});
 }
 
 /** Re-read the same observed source rather than a same-position replacement. */
@@ -397,7 +406,7 @@ export async function readLocatorEvidence(page:Page,locator:Locator,property:Sem
   try{
     if(!handle)throw new BrowserError('SEMANTIC_NO_MATCH','The semantic Locator target is absent.');
     const frame=await handle.ownerFrame();
-    if(!frame||page.url()!==rawURL)throw new BrowserError('STALE_TARGET','The semantic Locator page changed during observation.');
+    if(!frame||page.url()!==rawURL)throw new BrowserError('STALE_TARGET','The semantic Locator page changed during observation.',{details:{ref:sourceId,reason:'url_changed'}});
     const frameURL=frame.url();
     if(options.scope)roots.push(...await scopeHandles(frame,options.scope));
     await ensureDom(frame);
@@ -406,7 +415,7 @@ export async function readLocatorEvidence(page:Page,locator:Locator,property:Sem
     options.signal.throwIfAborted();
     if(value.error)throw new BrowserError(value.error as BrowserErrorCode,value.error==='INVALID_ARGUMENT'?'The Locator does not support the requested property.':'No visible semantic evidence is available within the caller scope.');
     const {error:_error,...evidence}=value;
-    if(page.url()!==rawURL||frame.url()!==frameURL)throw new BrowserError('STALE_TARGET','The semantic Locator document changed during observation.');
+    if(page.url()!==rawURL||frame.url()!==frameURL)throw new BrowserError('STALE_TARGET','The semantic Locator document changed during observation.',{details:{ref:sourceId,reason:'url_changed'}});
     return {evidence:{sourceId,frame:page.frames().indexOf(frame),...evidence} as SemanticEvidence,frame,frameURL,rawURL};
   }finally{await Promise.allSettled([...(handle?[handle]:[]),...roots].map(node=>node.dispose()));}
 }

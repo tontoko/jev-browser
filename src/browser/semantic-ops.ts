@@ -136,10 +136,17 @@ async function resolveSemanticActual(
   const id = actual.ref.startsWith('ref:') ? actual.ref.slice(4) : actual.ref;
   const captured = host.snapshotCapture();
   if (!captured || host.page().url() !== captured.rawURL || ('snapshotId' in actual && actual.snapshotId !== captured.data.id)) {
-    throw new BrowserError('STALE_TARGET', 'The semantic target ref is expired or belongs to another observation.');
+    const reason = captured && host.page().url() !== captured.rawURL ? 'url_changed' : 'expired';
+    throw new BrowserError('STALE_TARGET', 'The semantic target ref is expired or belongs to another observation.', {
+      details: { ref: id, reason },
+    });
   }
   const ref = captured.refs.get(id);
-  if (!ref) throw new BrowserError('STALE_TARGET', 'The semantic target ref is not present in the current observation.');
+  if (!ref) {
+    throw new BrowserError('STALE_TARGET', 'The semantic target ref is not present in the current observation.', {
+      details: { ref: id, reason: 'expired' },
+    });
+  }
   await verifyTarget(ref, operation.signal);
   if (!(await semanticWithinScope(ref, scope))) {
     throw new BrowserError('SEMANTIC_NO_MATCH', 'The captured semantic ref is outside the explicit caller scope.');

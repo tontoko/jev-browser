@@ -3,21 +3,50 @@ import { setTimeout as delay } from 'node:timers/promises';
 import type { ElementHandle, Locator, Route } from 'playwright-core';
 import { BrowserError } from './errors.js';
 import { publicURL } from './observation.js';
+import { redactString } from './redact.js';
 import { BrowserEvents } from './browser-events.js';
 import type { ParsedNativeCommand } from './native-schemas.js';
 import type { OperationContext } from './types.js';
 const expired = Symbol('expired');
+const MAX_ASSERTION_VALUE_LENGTH = 200;
+
+type PollResult = { matched: true } | { matched: false; observed: boolean; actual?: unknown };
+
+/** Sanitize and bound expected/actual values emitted on ASSERTION_FAILED details. */
+export function sanitizeAssertionValue(
+  property: string,
+  value: unknown,
+  options: { isPassword?: boolean } = {},
+): unknown {
+  if (value === null || value === undefined || typeof value === 'boolean' || typeof value === 'number') {
+    return value ?? null;
+  }
+  if (property === 'value' && options.isPassword) return '[REDACTED]';
+  let text = typeof value === 'string' ? value : String(value);
+  if (property === 'url') text = publicURL(text);
+  text = redactString(text);
+  return text.length > MAX_ASSERTION_VALUE_LENGTH ? `${text.slice(0, MAX_ASSERTION_VALUE_LENGTH - 1)}…` : text;
+}
+
 /** expect.poll's intervals and deadline. Playwright Test itself is not loaded: it refuses to load beside a caller's own copy. */
-async function poll(read: () => Promise<unknown>, expected: unknown, timeoutMs: number, signal: AbortSignal): Promise<boolean> {
+async function poll(read: () => Promise<unknown>, expected: unknown, timeoutMs: number, signal: AbortSignal): Promise<PollResult> {
   const deadline = performance.now() + timeoutMs;
+  let observed = false;
+  let lastActual: unknown;
   for (let attempt = 0; ; attempt++) {
     const race = new AbortController();
     try {
-      if (attempt) { const interval = [100, 250, 500][attempt - 1] ?? 1000; if (performance.now() + interval >= deadline) return false; await delay(interval, undefined, { signal }); }
+      if (attempt) {
+        const interval = [100, 250, 500][attempt - 1] ?? 1000;
+        if (performance.now() + interval >= deadline) return { matched: false, observed, ...(observed ? { actual: lastActual } : {}) };
+        await delay(interval, undefined, { signal });
+      }
       // Like expect.poll, a read still pending at the deadline is abandoned.
       const actual = await Promise.race([read(), delay(Math.max(0, deadline - performance.now()), expired, { signal: AbortSignal.any([signal, race.signal]) })]);
-      if (actual === expired) return false;
-      if (Object.is(actual, expected)) return true;
+      if (actual === expired) return { matched: false, observed, ...(observed ? { actual: lastActual } : {}) };
+      observed = true;
+      lastActual = actual;
+      if (Object.is(actual, expected)) return { matched: true };
     } catch (error) {
       // A Playwright wait that timed out is an unmet expectation. Other read errors, such as strict-mode violations, keep their cause.
       signal.throwIfAborted(); if (!(error instanceof Error && error.name === 'TimeoutError')) throw error;
@@ -118,12 +147,36 @@ export class NativeBrowser extends BrowserEvents {
         return this.executeResolved(c,await this.target(c),op);
       case 'press_key': return c.target || c.ref ? this.executeResolved(c,await this.target(c),op) : this.action(()=>page.keyboard.press(c.key));
       case 'fill_form': {
-        // Resolve all targets first. A missing/expired reference must not partially fill the form.
-        const fields = await Promise.all(c.fields.map(async field => {
-          const target = await this.target(field);
-          if ('count' in target && await target.count() !== 1) throw new BrowserError('INVALID_ARGUMENT', 'Every form field must resolve to exactly one observed element before filling.');
-          return { field, target };
-        }));
+        // Resolve all targets first in field index order. A missing/expired/ambiguous target must not partially fill the form.
+        const fields: Array<{ field: (typeof c.fields)[number]; target: Locator | ElementHandle<Element> }> = [];
+        for (const [fieldIndex, field] of c.fields.entries()) {
+          op.signal.throwIfAborted();
+          let target: Locator | ElementHandle<Element>;
+          try {
+            target = await this.target(field);
+          } catch (error) {
+            if (error instanceof BrowserError && error.code === 'STALE_TARGET') {
+              error.details = { ...error.details, fieldIndex };
+            }
+            throw error;
+          }
+          if ('count' in target) {
+            const matchCount = await target.count();
+            if (matchCount === 0) {
+              throw new BrowserError('NOT_FOUND', `Form field ${fieldIndex} matched no elements before filling.`, {
+                details: { fieldIndex, matchCount: 0 },
+              });
+            }
+            if (matchCount > 1) {
+              throw new BrowserError(
+                'AMBIGUOUS_TARGET',
+                `Form field ${fieldIndex} matched ${matchCount} elements; every form field must resolve to exactly one element before filling.`,
+                { details: { fieldIndex, matchCount } },
+              );
+            }
+          }
+          fields.push({ field, target });
+        }
         return this.action(async () => {
           for (const { field, target } of fields) {
             op.signal.throwIfAborted();
@@ -179,14 +232,14 @@ export class NativeBrowser extends BrowserEvents {
       case 'console_messages': { const levels = c.level === 'error' ? ['error'] : c.level === 'warning' ? ['error', 'warning', 'warn'] : undefined; return { messages: this.scoped(this.messages, c.allTabs, c.clear).filter(m => !levels || levels.includes(m.type)) }; }
       case 'network_requests': return { requests: this.scoped(this.requests, c.allTabs, c.clear) };
       case 'evaluate': {
-        if (!this.config.allowEvaluate) throw new BrowserError('CAPABILITY_DISABLED', 'Page evaluation requires allowEvaluate / --caps evaluate.');
+        if (!this.config.allowEvaluate) throw new BrowserError('CAPABILITY_DISABLED', 'Page evaluation requires allowEvaluate / --caps evaluate.', { details: { capability: 'evaluate' } });
         if (c.target || c.ref) throw new BrowserError('INVALID_ARGUMENT', 'Evaluation accepts a page function. Use a selector inside that function, or the SDK Page for element callbacks.');
         // This expression is evaluated by Playwright in the page, never as Node code.
         const value = await page.evaluate(`(${c.function})(${JSON.stringify(c.arg ?? null)})`);
         return { value: value ?? null };
       }
       case 'init_script': {
-        if (!this.config.allowEvaluate) throw new BrowserError('CAPABILITY_DISABLED', 'Init scripts require allowEvaluate / --caps evaluate.');
+        if (!this.config.allowEvaluate) throw new BrowserError('CAPABILITY_DISABLED', 'Init scripts require allowEvaluate / --caps evaluate.', { details: { capability: 'evaluate' } });
         await this.context.addInitScript({ content: c.script }); return { status: 'installed' };
       }
       case 'storage': {
@@ -237,7 +290,25 @@ export class NativeBrowser extends BrowserEvents {
             case 'count': return 'count' in t! ? (t as Locator).count() : (await (t as ElementHandle<Element>).evaluate(e => e.isConnected)) ? 1 : 0;
           }
         };
-        if (!await poll(actual, c.expected ?? true, Math.min(op.timeoutMs, 5000), op.signal)) throw new BrowserError('ASSERTION_FAILED', `Native ${c.property} assertion did not match the expected value.`);
+        const expected = c.expected ?? true;
+        const pollTimeoutMs = op.timeoutMs < 5000 ? Math.max(0, op.timeoutMs - 25) : 5000;
+        const result = await poll(actual, expected, pollTimeoutMs, op.signal);
+        if (!result.matched) {
+          const isPassword = c.property === 'value' && t && result.observed
+            ? await ('count' in t
+                ? (t as Locator).evaluate(el => el instanceof HTMLInputElement && el.type.toLowerCase() === 'password', undefined, { timeout: 250 })
+                : (t as ElementHandle<Element>).evaluate(el => el instanceof HTMLInputElement && el.type.toLowerCase() === 'password')
+              ).catch(() => false)
+            : false;
+          throw new BrowserError('ASSERTION_FAILED', `Native ${c.property} assertion did not match the expected value.`, {
+            details: {
+              property: c.property,
+              expected: sanitizeAssertionValue(c.property, expected, { isPassword }),
+              actual: result.observed ? sanitizeAssertionValue(c.property, result.actual, { isPassword }) : null,
+              ...(result.observed ? {} : { timedOut: true }),
+            },
+          });
+        }
         return { status: 'complete', reason: 'verified' };
       }
     }

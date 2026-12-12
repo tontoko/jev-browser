@@ -12,7 +12,7 @@ export type BrowserErrorCode =
   | 'SEMANTIC_ASSERTION_INCONCLUSIVE' | 'SEMANTIC_INCONCLUSIVE' | 'SEMANTIC_NO_MATCH' | 'SESSION_ACCESS' | 'SESSION_ERROR' | 'SESSION_MODE_MISMATCH'
   | 'SESSION_NOT_FOUND' | 'SESSION_START_FAILED' | 'SESSION_UNAVAILABLE' | 'STALE_DIALOG' | 'STALE_PLAN' | 'STALE_SCREEN' | 'STALE_SNAPSHOT' | 'STALE_TARGET'
   | 'STEP_LIMIT' | 'TAB_CLOSED' | 'TARGET_OBSCURED' | 'TIMEOUT' | 'UNAUTHORIZED' | 'UNRESOLVED_ACTION' | 'UNSUPPORTED_INPUT' | 'UNSUPPORTED_SCHEMA' | 'VALUE_MISMATCH';
-export interface BrowserErrorOptions { cause?: unknown; retryable?: boolean }
+export interface BrowserErrorOptions { cause?: unknown; retryable?: boolean; details?: Record<string, unknown> }
 export interface PublicError { code: BrowserErrorCode; message: string; retryable: boolean; partial?: RunResult; semantic?: SemanticFailure; details?: Record<string, unknown> }
 
 /** Stable error codes are safe to expose over CLI/MCP; never include provider bodies. `cause` stays local and is never serialized. */
@@ -27,6 +27,7 @@ export class BrowserError extends Error {
     super(message, 'cause' in options ? { cause: options.cause } : undefined);
     this.name = 'BrowserError';
     this.retryable = options.retryable === true;
+    if (options.details !== undefined) this.details = options.details;
   }
 }
 
@@ -70,8 +71,14 @@ export function browserError(error: unknown): BrowserError {
   if (/Timeout/.test(name)) return new BrowserError('TIMEOUT', `The operation timed out.${detail(error)}`, { cause: error });
   if (/Abort/.test(name)) return new BrowserError('CANCELLED', 'The operation was cancelled.', { cause: error });
   if (/strict mode violation/.test(first)) {
-    const count = /resolved to (\d+) elements/.exec(first)?.[1] ?? 'several';
-    return new BrowserError('AMBIGUOUS_TARGET', `The selector matched ${count} elements; strict mode requires exactly one. Use a more specific selector or a snapshot ref.${detail(error)}`, { cause: error });
+    const match = /resolved to (\d+) elements/.exec(first);
+    const count = match?.[1] ?? 'several';
+    const matchCount = match ? Number(match[1]) : undefined;
+    return new BrowserError(
+      'AMBIGUOUS_TARGET',
+      `The selector matched ${count} elements; strict mode requires exactly one. Use a more specific selector or a snapshot ref.${detail(error)}`,
+      { cause: error, ...(matchCount !== undefined ? { details: { matchCount } } : {}) },
+    );
   }
   if (/while parsing (?:css )?selector|Unknown engine|Unexpected token .*selector|is not a valid selector/i.test(first)) return new BrowserError('INVALID_SELECTOR', `The selector is invalid.${detail(error)}`, { cause: error });
   if (/^(?:page|frame)\.(?:goto|goBack|goForward|reload):/.test(first)) return new BrowserError('NAVIGATION_FAILED', `Navigation failed.${detail(error)}`, { cause: error });
