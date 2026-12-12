@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, fork } from 'node:child_process';
 import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test, { describe } from 'node:test';
 import { normalizeURLForCache } from '../dist/cache-key.js';
+import { exportPlaywrightCode } from '../dist/codegen.js';
+import { BrowserError, diagnostic, publicError } from '../dist/errors.js';
 import { JsonFileDecisionCache, JsonFileTrajectoryStore } from '../dist/node-stores.js';
 import { redactSecrets, redactString } from '../dist/redact.js';
 import { policyDenies } from '../dist/redirect-guard.js';
@@ -77,6 +79,9 @@ describe('Security & fail-closed invariant rails', () => {
     const secrets = [
       'Bearer eyJhbGciOiJIUzI1NiJ9.abcdef123456.sig789012345',
       'bearer lower_case_bearer_token_123456',
+      'Authorization: Token drf_secret_token_987654321',
+      'authorization: token lower_token_value_123456',
+      'Proxy-Authorization: Token proxy_tok_12345678',
       'Basic dXNlcjpwYXNzMTIzNDU2',
       'basic YWRtaW46c2VjcmV0==',
       'sk-proj-abc123DEF456ghi789JKL012',
@@ -100,19 +105,22 @@ describe('Security & fail-closed invariant rails', () => {
       assert.equal(redactString(out), out, 'redactString must be idempotent');
     }
 
-    const urlWithCreds = 'https://alice:superpass123@api.example.test/v1/items?api_key=k1&apikey=k2&access_token=t1&auth_token=t2&token=t3&secret=s1&password=p1&passwd=p2&client_secret=cs1&session_id=sid1&sig=sg1&signature=sg2&x-api-key=xk1&tab=main';
+    const urlWithCreds = 'https://alice:superpass123@api.example.test/v1/items?api_key=k1&apikey=k2&access_token=t1&id_token=idt1&refresh_token=rft1&auth_token=t2&token=t3&secret=s1&password=p1&passwd=p2&client_secret=cs1&session_id=sid1&sig=sg1&signature=sg2&x-api-key=xk1&tab=main#access_token=ft1&id_token=fid1&refresh_token=frf1&state=ok';
     const redactedUrl = redactString(urlWithCreds);
-    for (const leaked of ['alice:superpass123', '=k1', '=k2', '=t1', '=t2', '=t3', '=s1', '=p1', '=p2', '=cs1', '=sid1', '=sg1', '=sg2', '=xk1']) {
+    for (const leaked of ['alice:superpass123', '=k1', '=k2', '=t1', '=idt1', '=rft1', '=t2', '=t3', '=s1', '=p1', '=p2', '=cs1', '=sid1', '=sg1', '=sg2', '=xk1', '=ft1', '=fid1', '=frf1']) {
       assert.equal(redactedUrl.includes(leaked), false, `URL secret leaked: ${leaked} in ${redactedUrl}`);
     }
     assert.ok(redactedUrl.includes('tab=main'));
+    assert.ok(redactedUrl.includes('state=ok'));
+    assert.equal(redactString('Token verification succeeded'), 'Token verification succeeded');
     assert.equal(redactString(redactedUrl), redactedUrl, 'URL redaction must be idempotent');
 
     const sensitiveKeys = [
       'authorization', 'Authorization', 'proxy-authorization', 'cookie', 'set-cookie',
       'x-api-key', 'api_key', 'apiKey', 'password', 'passwd', 'secret',
-      'client_secret', 'clientSecret', 'access_token', 'accessToken',
-      'refresh_token', 'refreshToken', 'private_key', 'privateKey',
+      'client_secret', 'clientSecret', 'token', 'session_token', 'sessionToken',
+      'id_token', 'idToken', 'auth_token', 'authToken', 'x_csrf_token', 'xCsrfToken', 'x-csrf-token',
+      'access_token', 'accessToken', 'refresh_token', 'refreshToken', 'private_key', 'privateKey',
     ];
     const obj = { benign: 'keep-me', 'set-cookie': ['sid=abc123; HttpOnly'] };
     for (const k of sensitiveKeys) {
@@ -450,6 +458,64 @@ describe('Security & fail-closed invariant rails', () => {
     assert.equal(policyDenies(redirectPolicy, { url: 'https://cdn.example.net/app.css', method: 'GET', isNavigation: false }), undefined);
     assert.ok(evaluateSafetyPolicy(strictPolicy, { url: 'https://cdn.example.net/app.css', isNavigation: false }));
     assert.equal(evaluateSafetyPolicy({ allowedOrigins: ['127.0.0.1'] }, { url: 'http://127.0.0.1:3000/api', isNavigation: false }), undefined);
+  });
+
+  test('publicError, diagnostic, exportPlaywrightCode, and session-worker IPC redact all secret classes', async () => {
+    const bearer = 'Bearer secret_bearer_token_987654321';
+    const apiKey = 'sk-proj-abc123DEF456ghi789JKL012';
+    const ghPat = 'ghp_1234567890abcdefghij1234567890';
+    const tokHdr = 'Authorization: Token drf_tok_9876543210';
+
+    const diag = diagnostic(new Error(`Request failed: ${bearer} ${apiKey} ${ghPat} ${tokHdr}`));
+    for (const s of [bearer, apiKey, ghPat, 'drf_tok_9876543210']) assert.equal(diag?.includes(s), false);
+
+    const err = new BrowserError('ACTION_FAILED', `Boom ${bearer} ${ghPat}`, { retryable: true });
+    err.partial = /** @type {any} */ ({ status: 'stopped', reason: apiKey, steps: [] });
+    err.semantic = /** @type {any} */ ({ reason: tokHdr, confidence: 0.2 });
+    err.details = { token: 'raw-tok', session_token: 'raw-sess', id_token: 'raw-id', auth_token: 'raw-auth', x_csrf_token: 'raw-csrf' };
+    const pub = publicError(err);
+    assert.equal(pub.code, 'ACTION_FAILED');
+    assert.equal(pub.retryable, true);
+    const pubStr = JSON.stringify(pub);
+    for (const s of [bearer, apiKey, ghPat, 'drf_tok_9876543210', 'raw-tok', 'raw-sess', 'raw-id', 'raw-auth', 'raw-csrf']) {
+      assert.equal(pubStr.includes(s), false, `publicError leaked ${s}`);
+    }
+
+    const code = exportPlaywrightCode(
+      {
+        version: 1, key: 'k1', instruction: `Instr ${apiKey}`,
+        startRoute: `https://app.example.test/cb#access_token=frag_secret_123&id_token=id_secret_456&state=ok`,
+        recordedAt: '2026-01-01T00:00:00Z',
+        steps: [
+          { route: '/', kind: 'click', locator: { frame: 0, role: 'button', name: `Btn ${bearer}`, tag: 'button' } },
+          { route: '/', kind: 'fill', valueKey: 'v', locator: { frame: 0, role: '', name: '', tag: 'input', fieldName: `field-${ghPat}` } },
+          { route: '/', kind: 'select', option: { label: `Opt ${tokHdr}`, value: '1' }, locator: { frame: 0, role: 'combobox', name: 'Env', tag: 'select' } },
+          { route: '/', kind: 'select', options: [{ label: `Multi ${apiKey}`, value: '2' }], locator: { frame: 0, role: 'combobox', name: 'Env2', tag: 'select' } },
+        ],
+      },
+      { testName: `Test ${ghPat}` },
+    );
+    for (const s of [bearer, apiKey, ghPat, 'drf_tok_9876543210', 'frag_secret_123', 'id_secret_456']) {
+      assert.equal(code.includes(s), false, `exportPlaywrightCode leaked ${s}`);
+    }
+    assert.ok(code.includes('state=ok'));
+
+    const dir = mkdtempSync(path.join(tmpdir(), 'jev-worker-ipc-'));
+    try {
+      const ipcMsg = await new Promise((resolve, reject) => {
+        const child = fork(path.resolve('dist/session-worker.js'), [], { stdio: 'ignore', env: { ...process.env, JEV_API_KEY: '', TYPESAFE_API_KEY: '' } });
+        const timer = setTimeout(() => { child.kill(); reject(new Error('worker IPC timeout')); }, 15_000);
+        child.once('message', msg => { clearTimeout(timer); resolve(msg); });
+        child.once('error', e => { clearTimeout(timer); reject(e); });
+        child.send({ name: 'sec-test', directory: dir, options: { browser: 'chromium', storageState: path.join(dir, `${apiKey}-${ghPat}.json`), storageStateTtlMs: 60_000 }, optionsHash: 'h', idleTimeoutMs: 5000, capabilities: [] });
+      });
+      const ipcStr = JSON.stringify(ipcMsg);
+      assert.ok(ipcStr.includes('"code":"CONFIG"'), 'worker must emit IPC CONFIG error payload');
+      assert.equal(ipcStr.includes(apiKey), false, 'session-worker IPC leaked apiKey');
+      assert.equal(ipcStr.includes(ghPat), false, 'session-worker IPC leaked ghPat');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
 });

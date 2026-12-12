@@ -1,3 +1,4 @@
+import { redactSecrets, redactString } from './redact.js';
 import type { RunResult, SemanticFailure } from './types.js';
 
 /** Codes this package emits. They are never renamed or removed; new codes are additive. */
@@ -51,7 +52,7 @@ export function diagnostic(error: unknown): string | undefined {
   if (!(error instanceof Error) || !error.message) return;
   let line = error.message.split('\n', 1)[0]!.trim();
   if (evaluation.test(line) && !/Execution context was destroyed|Target page, context or browser has been closed|Target closed|Timeout \d+ms exceeded|operation was aborted/.test(line)) line = line.slice(0, line.indexOf(':') + 1) + ' page evaluation failed';
-  line = line.replace(urls, value => sanitizePublicUrl(value, '[URL]'));
+  line = redactString(line.replace(urls, value => sanitizePublicUrl(value, '[URL]')));
   return line.length > 200 ? `${line.slice(0, 199)}…` : line;
 }
 const detail = (error: unknown): string => { const line = diagnostic(error); return line ? ` Cause: ${line}` : ''; };
@@ -89,5 +90,12 @@ export function launchError(error: unknown, browser: string): BrowserError {
 
 export function publicError(error: unknown): PublicError {
   const mapped = browserError(error);
-  return { code: mapped.code, message: mapped.message, retryable: mapped.retryable, ...(mapped.partial ? { partial: mapped.partial } : {}), ...(mapped.semantic ? { semantic: mapped.semantic } : {}), ...(mapped.details ? { details: mapped.details } : {}) };
+  return {
+    code: mapped.code,
+    message: redactString(mapped.message),
+    retryable: mapped.retryable,
+    ...(mapped.partial ? { partial: redactSecrets(mapped.partial) } : {}),
+    ...(mapped.semantic ? { semantic: redactSecrets(mapped.semantic) } : {}),
+    ...(mapped.details ? { details: redactSecrets(mapped.details) } : {}),
+  };
 }

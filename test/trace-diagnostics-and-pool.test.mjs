@@ -259,4 +259,82 @@ describe('@tontoko/jev-browser/trace diagnostics, pool, and fail-closed checks',
     assert.match(missingFieldFailure.formattedFailure, /b \(missing\): expected=2 observed=undefined/);
     assert.match(missingFieldFailure.formattedFailure, /c \(unexpected\): expected=undefined observed=3/);
   });
+
+  test('Flow 7: replayTrace sanitizes top-level completedSteps and cleanupErrors on passing and failing replays', async () => {
+    const bearer = 'Bearer trace_secret_bearer_123456789';
+    const apiKey = 'sk-proj-traceSecretKey1234567890abcd';
+    const ghPat = 'ghp_traceSecretToken1234567890abcdef';
+    const tokHdr = 'Authorization: Token trace_drf_token_987654';
+    const allSecrets = [bearer, apiKey, ghPat, 'trace_drf_token_987654', 'raw-tok', 'raw-sess', 'raw-id', 'raw-auth', 'raw-csrf', 'frag_tok_123'];
+
+    const makeMockBrowser = () => /** @type {any} */ ({
+      isClosed: false,
+      page: { isClosed: () => false, url: () => 'https://app.example.test/cb#access_token=frag_tok_123&id_token=raw-id' },
+    });
+
+    const passRes = await replayTrace(
+      {
+        init: { ok: true },
+        steps: [
+          {
+            action: `step-${apiKey}`,
+            kind: 'action',
+            actor: `actor-${ghPat}`,
+            param: {
+              header: tokHdr,
+              bearer,
+              token: 'raw-tok',
+              session_token: 'raw-sess',
+              id_token: 'raw-id',
+              auth_token: 'raw-auth',
+              x_csrf_token: 'raw-csrf',
+            },
+          },
+        ],
+      },
+      {
+        actors: { [`actor-${ghPat}`]: makeMockBrowser() },
+        actions: { [`step-${apiKey}`]: async () => undefined },
+      },
+    );
+    assert.equal(passRes.ok, true);
+    assert.equal(passRes.completedSteps.length, 1);
+    const passJson = JSON.stringify(passRes);
+    for (const s of allSecrets) {
+      assert.equal(passJson.includes(s), false, `passing replayTrace leaked ${s}`);
+    }
+    assert.equal(passRes.completedSteps[0]?.url, 'https://app.example.test/cb');
+
+    const failRes = await replayTrace(
+      {
+        init: { ok: true },
+        fault: 'inject',
+        steps: [
+          { action: `ok-${bearer}`, kind: 'action', actor: `u-${apiKey}`, param: { sessionToken: 'raw-sess', note: ghPat } },
+          { action: 'boom', kind: 'action', actor: `u-${apiKey}` },
+        ],
+      },
+      {
+        actors: { [`u-${apiKey}`]: makeMockBrowser() },
+        faults: {
+          inject: async () => () => {
+            throw new Error(`cleanup failed: ${bearer} ${apiKey} ${tokHdr}`);
+          },
+        },
+        actions: {
+          [`ok-${bearer}`]: async () => undefined,
+          boom: async () => {
+            throw new Error(`action failed: ${ghPat}`);
+          },
+        },
+      },
+    );
+    assert.equal(failRes.ok, false);
+    assert.equal(failRes.completedSteps.length, 1);
+    assert.equal(failRes.cleanupErrors?.length, 1);
+    const failJson = JSON.stringify(failRes);
+    for (const s of [bearer, apiKey, ghPat, 'trace_drf_token_987654', 'raw-sess', 'frag_tok_123']) {
+      assert.equal(failJson.includes(s), false, `failing replayTrace leaked ${s}`);
+    }
+  });
 });

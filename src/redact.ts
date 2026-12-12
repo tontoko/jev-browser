@@ -10,13 +10,15 @@ const SECRET_PATTERNS: readonly [RegExp, string][] = [
   [/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g, '[REDACTED_PRIVATE_KEY]'],
   // Authorization Bearer tokens (case-insensitive, 12+ chars)
   [/\bBearer\s+[A-Za-z0-9._~+/=-]{12,}/gi, 'Bearer [REDACTED]'],
+  // Authorization Token headers (case-insensitive, 8+ chars)
+  [/(\b(?:Proxy-)?Authorization\s*:\s*Token\s+)[A-Za-z0-9._~+/=-]{8,}/gi, '$1[REDACTED]'],
   // HTTP Basic credentials (case-insensitive, 8+ chars)
   [/\bBasic\s+[A-Za-z0-9._~+/=-]{8,}/gi, 'Basic [REDACTED]'],
   // URL user:pass@ userinfo
   [/([a-z][a-z0-9+.-]*:\/\/)([^/\s:@?#]+):([^/\s@?#]+)@/gi, '$1[REDACTED]@'],
-  // Sensitive URL query parameters
+  // Sensitive URL query and OAuth fragment parameters
   [
-    /([?&](?:api_key|apikey|access_token|auth_token|token|secret|password|passwd|client_secret|session_id|sig|signature|x-api-key)=)[^&#\s"'<>]+/gi,
+    /([?&#](?:api_key|apikey|access_token|id_token|refresh_token|auth_token|token|secret|password|passwd|client_secret|session_id|sig|signature|x-api-key)=)[^&#\s"'<>]+/gi,
     '$1[REDACTED]',
   ],
   // JWTs (header.payload.signature)
@@ -48,6 +50,16 @@ const SENSITIVE_OBJECT_KEYS = new Set([
   'secret',
   'client_secret',
   'clientsecret',
+  'token',
+  'session_token',
+  'sessiontoken',
+  'id_token',
+  'idtoken',
+  'auth_token',
+  'authtoken',
+  'x_csrf_token',
+  'xcsrftoken',
+  'x-csrf-token',
   'access_token',
   'accesstoken',
   'refresh_token',
