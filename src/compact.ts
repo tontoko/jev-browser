@@ -26,6 +26,7 @@ function formatElementLine(el: ElementInfo): string {
   if (el.required) flags.push('required');
   if (el.disabled) flags.push('disabled');
   if (el.readOnly) flags.push('readonly');
+  if (el.invalid) flags.push('invalid');
   if (el.filled) flags.push('filled');
   if (el.checked === true) flags.push('checked');
   else if (el.checked === 'mixed') flags.push('mixed');
@@ -95,6 +96,7 @@ export function formatCompactDiff(diff: SnapshotDiff): {
     const label = ch.after.name ? ` ${formatQuotedLabel(ch.after.name, 100)}` : '';
     const state: string[] = [];
     if (ch.after.disabled !== ch.before.disabled) state.push(`disabled=${ch.after.disabled}`);
+    if (Boolean(ch.after.invalid) !== Boolean(ch.before.invalid)) state.push(`invalid=${Boolean(ch.after.invalid)}`);
     if (ch.after.filled !== ch.before.filled) state.push(`filled=${Boolean(ch.after.filled)}`);
     if (ch.after.checked !== ch.before.checked) state.push(`checked=${String(ch.after.checked)}`);
     if (ch.after.expanded !== ch.before.expanded) state.push(`expanded=${String(ch.after.expanded)}`);

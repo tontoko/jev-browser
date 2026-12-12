@@ -10,6 +10,11 @@ import type { DesignAuditResult } from './design-audit.js';
 import type { PerfAuditResult } from './perf-audit.js';
 import type { Captured } from './observation.js';
 
+export interface ElementConstraints {
+  pattern?: string;
+  min?: string;
+  max?: string;
+}
 export interface ElementInfo {
   id: string;
   frame: number;
@@ -29,6 +34,10 @@ export interface ElementInfo {
   disabled: boolean;
   readOnly: boolean;
   fillable: boolean;
+  invalid?: boolean;
+  validationMessage?: string;
+  errorMessage?: string;
+  constraints?: ElementConstraints;
   checked?: boolean | 'mixed';
   multiple?: boolean;
   filled?: boolean;
@@ -85,7 +94,24 @@ export interface ActionPlan {
 }
 /** `pageId` names the tab that opened the dialog, matching `tabs` results; Jev always sets it. */
 export interface BrowserDialog { id: number; type: string; message: string; defaultValue: string; pageId?: number }
-export interface ActResult { status: 'executed' | 'dialog'; plan: ActionPlan; url: string; dialog?: BrowserDialog }
+export interface ValidationErrorInfo {
+  name: string;
+  fieldName?: string;
+  tag: string;
+  inputType?: string;
+  validationMessage: string;
+  errorMessage?: string;
+  valueMissing?: boolean;
+  customError?: boolean;
+  ariaInvalid?: boolean;
+}
+export interface ActResult {
+  status: 'executed' | 'dialog' | 'validation-blocked';
+  plan: ActionPlan;
+  url: string;
+  dialog?: BrowserDialog;
+  validationErrors?: ValidationErrorInfo[];
+}
 export interface OperationOptions {
   signal?: AbortSignal;
   /** CSS selector, or a current snapshot/semantic_locate ref (`r…_e…_…`, optionally `ref:`-prefixed), bounding observation. run/resume accept CSS only. */
@@ -165,7 +191,15 @@ export interface RunHostLike {
 }
 export interface ResumeOptions extends OperationOptions { values?: Record<string, RunValue> }
 export interface SelectionResolution { source: 'semantic'; model?: string; models?: string[]; confidence: number; threshold: number; options: { index: number; label: string; value: string }[] }
-export interface RunBlocker { reason: 'semantic-permission-required' | 'no-match' | 'ambiguous' | 'low-confidence' | 'unsupported-selection' | 'missing-value'; inputPath?: string; target?: { ref: string; name: string; role: string; frame: number }; confidence?: number; threshold?: number }
+export interface RunBlocker {
+  reason: 'semantic-permission-required' | 'no-match' | 'ambiguous' | 'low-confidence' | 'unsupported-selection' | 'missing-value' | 'validation';
+  inputPath?: string;
+  target?: { ref: string; name: string; role: string; frame: number };
+  confidence?: number;
+  threshold?: number;
+  validationMessage?: string;
+  errorMessage?: string;
+}
 export interface RunInput { path: string; applied: boolean; readback: boolean; target?: string; resolution?: SelectionResolution }
 export interface RunEffect { id: string; kind: 'input' | 'advance' | 'commit'; status: 'attempted' | 'observed' | 'unknown'; input?: string }
 export interface RunVerification { source: 'caller' | 'inferred'; basis: 'ui-readback' | 'assertion' | 'condition'; recordId?: string; readback: string[]; unobserved: string[]; semanticInputs?: string[] }

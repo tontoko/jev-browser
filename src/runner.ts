@@ -8,6 +8,7 @@ import { actionCandidates, actionDescription, modelElementId, inputBindings, res
 import { decideFrontier, type DecisionUsage } from './frontier.js';
 import { bindingQuestions, flattenInputs, inputAction, matchesControl, privateFilter, publicInputs, readControl, bindingAuthority, nativeFormBusy, needsBinding, sameNativeForm, type InputBinding } from './bindings.js';
 import { recordCounts, waitForRelevantChange } from './completion.js';
+import { inspectFormValidation, toFormBlockers } from './form-validation.js';
 import { type Captured, type ElementRef, type RegionIndex } from './observation.js';
 import type { ActionPlan, ActResult, GoalCheckpoint, GroundedAction, OperationContext, RunEffect, RunOptions, RunResult, RunVerification, RunAssertion, RunBlocker, SelectionResolution } from './types.js';
 import { reconcileCommitted, runCommitPreCheck } from './runner/commit.js';
@@ -144,7 +145,7 @@ export async function runGoal(host: RunHost, instruction: string, options: RunOp
         }
       });
       timings.actionMs += performance.now() - actStart;
-      steps.push(result);effect.status=kind==='commit'||result.status==='dialog'?'unknown':'observed';
+      steps.push(result);effect.status=kind==='commit'||result.status!=='executed'?'unknown':'observed';
       callerRejectedDone=false;submitRefused=undefined;
       return result;
     } catch(error) { if(started)effect.status='unknown';throw error; }
@@ -396,6 +397,7 @@ export async function runGoal(host: RunHost, instruction: string, options: RunOp
           wait,
           perform,
           answerDialogs,
+          setBlockers: value => { blockers = value; },
           finish,
         });
         if (check.kind === 'finish') return check.result;
@@ -414,7 +416,14 @@ export async function runGoal(host: RunHost, instruction: string, options: RunOp
           const expected=inputAction(input,input.ref!.info),state=await readControl(input.ref!);
           // The form was replaced after the authority check: observe again, as for a stale authority, rather than report a validation failure.
           if(!state.connected){replaced=true;break;}
-          if(!expected||!matchesControl(state,expected.expected)||!state.valid)return finish('stopped','validation');
+          if(!expected||!matchesControl(state,expected.expected))return finish('stopped','validation');
+          if(!state.valid){
+            const inspection=await inspectFormValidation(input.ref!,advanceRef);
+            if(!inspection.bypassed){
+              if(inspection.validationErrors.length)blockers=toFormBlockers(inspection.validationErrors,'validation',observed);
+              return finish('stopped','validation');
+            }
+          }
           carried.push(input);
         }
       }
@@ -429,6 +438,17 @@ export async function runGoal(host: RunHost, instruction: string, options: RunOp
       try {
         const result=await perform(action,observed,kind==='commit'?'commit':'advance',action.valueKey?quoted[action.valueKey]:undefined,decision.answers.action!.confidence,beforeCommit);
         const stopped=await answerDialogs(result,observed);if(stopped)return stopped;
+        if(result.status==='validation-blocked'){
+          const errors=result.validationErrors??[];
+          const onlyMissing=errors.length>0&&errors.every(err=>err.valueMissing&&!err.customError&&!err.ariaInvalid);
+          blockers=errors.map(err=>({
+            reason:onlyMissing?'missing-value':'validation',
+            ...(action.target?{target:{ref:action.target.id,name:err.name||action.target.name,role:action.target.role,frame:action.target.frame}}:{}),
+            ...(err.validationMessage?{validationMessage:err.validationMessage}:{}),
+            ...(err.errorMessage?{errorMessage:err.errorMessage}:{}),
+          }));
+          return finish('stopped',onlyMissing?'missing-input':'validation');
+        }
       }catch(error){if(error instanceof BrowserError&&error.code==='STALE_TARGET')continue;throw error;}
       if (lastAttempt && lastAttempt.domKey === currentDomKey && lastAttempt.actionKey === attemptActionKey) {
         // repeats incremented on next observation if DOM stays identical

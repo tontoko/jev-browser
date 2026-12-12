@@ -331,7 +331,7 @@ export async function attemptTrajectoryReplay(
         replayedSteps.push(result);
         reusableCapture = formInputKinds.has(step.kind) ? captured : undefined;
         if (step.valueKey !== undefined && inputsMap.has(step.valueKey)) appliedInputPaths.add(step.valueKey);
-        if (result.status === 'dialog') {
+        if (result.status === 'dialog' || result.status === 'validation-blocked') {
           return fail(i);
         }
       } catch {

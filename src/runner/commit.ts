@@ -5,7 +5,6 @@ import {
   inputMetadata,
   matchesControl,
   nativeFormBusy,
-  nativeFormValid,
   readControl,
   reuseQuestions,
   sameNativeForm,
@@ -14,8 +13,18 @@ import {
 } from '../bindings.js';
 import { verifyReadback } from '../completion.js';
 import type { DecisionRequest, DecisionResult } from '../decision.js';
+import { inspectFormValidation, toFormBlockers } from '../form-validation.js';
 import { readbackIsCurrent, type Captured, type ElementRef } from '../observation.js';
-import type { ActResult, ElementInfo, GroundedAction, RunEffect, RunOptions, RunResult, RunVerification } from '../types.js';
+import type {
+  ActResult,
+  ElementInfo,
+  GroundedAction,
+  RunBlocker,
+  RunEffect,
+  RunOptions,
+  RunResult,
+  RunVerification,
+} from '../types.js';
 import { buildStagePlacementRequest, encodeState, type SubmitRefused } from './prompts.js';
 
 export type CommitPreCheckOutcome =
@@ -40,6 +49,7 @@ export interface CommitPreCheckContext {
   wait: (observed: Captured) => Promise<boolean>;
   perform: (action: GroundedAction, observed: Captured, kind: RunEffect['kind'], value?: string) => Promise<ActResult>;
   answerDialogs: (result: ActResult, observed: Captured) => Promise<RunResult | undefined>;
+  setBlockers: (blockers: RunBlocker[]) => void;
   finish: (status: RunResult['status'], reason: RunResult['reason']) => RunResult;
 }
 
@@ -75,18 +85,27 @@ export async function runCommitPreCheck(ctx: CommitPreCheckContext): Promise<Com
     return { kind: 'finish', result: ctx.finish('stopped', 'validation') };
   }
 
+  const commitRef = action.target ? observed.refs.get(action.target.id) : undefined;
+  const formRef = authority.form ?? commitRef;
+  const preInspection = formRef ? await inspectFormValidation(formRef, commitRef) : undefined;
+
   // A changed value is repairable drift, not a rejection of the supplied value.
-  for (const input of inputs.filter(item => item.ref)) {
-    const expected = inputAction(input, input.ref!.info);
-    const current = await readControl(input.ref!);
-    if (expected && matchesControl(current, expected.expected) && !current.valid) {
-      return { kind: 'finish', result: ctx.finish('stopped', 'validation') };
+  if (!preInspection?.bypassed) {
+    for (const input of inputs.filter(item => item.ref)) {
+      const expected = inputAction(input, input.ref!.info);
+      const current = await readControl(input.ref!);
+      if (expected && matchesControl(current, expected.expected) && !current.valid) {
+        if (preInspection?.validationErrors.length) {
+          ctx.setBlockers(toFormBlockers(preInspection.validationErrors, 'validation', observed));
+        }
+        return { kind: 'finish', result: ctx.finish('stopped', 'validation') };
+      }
     }
   }
 
   // Ask about only the remaining required fields, rather than doubling every binding question.
   const unbound: { target: ElementInfo; ref: ElementRef }[] = [];
-  if (authority.form) {
+  if (authority.form && !preInspection?.bypassed) {
     for (const target of observed.data.elements.filter(
       el => el.required && el.fillable && !el.disabled && !el.readOnly,
     )) {
@@ -156,19 +175,31 @@ export async function runCommitPreCheck(ctx: CommitPreCheckContext): Promise<Com
     if (!expected || !current || !matchesControl(current, expected.expected)) {
       input.applied = false;
       drift = true;
-    } else if (!current.valid) {
+    } else if (!current.valid && !preInspection?.bypassed) {
+      const latest = formRef ? await inspectFormValidation(formRef, commitRef) : undefined;
+      if (latest?.validationErrors.length) {
+        ctx.setBlockers(toFormBlockers(latest.validationErrors, 'validation', observed));
+      }
       return { kind: 'finish', result: ctx.finish('stopped', 'validation') };
     }
   }
   if (drift) return { kind: 'continue' };
 
-  if (authority.form && !(await nativeFormValid(authority.form))) {
-    // Same send-back for a goal whose quoted values are fill candidates: the form is still invalid
-    // and a fill is on offer, so the actor gets one more decision before the run stops.
-    if (!ctx.submitRefused && [...actions.values()].some(candidate => candidate.kind === 'fill')) {
-      return { kind: 'continue', clearLastRequest: true, submitRefused: { form: 'invalid' } };
+  if (formRef) {
+    const inspection = await inspectFormValidation(formRef, commitRef);
+    if (inspection.hasForm && !inspection.valid) {
+      if (inspection.validationErrors.length > 0) {
+        ctx.setBlockers(toFormBlockers(inspection.validationErrors, 'validation', observed));
+        return { kind: 'finish', result: ctx.finish('stopped', 'validation') };
+      }
+      // Same send-back for a goal whose quoted values are fill candidates: the form is still missing
+      // required inputs and a fill is on offer, so the actor gets one more decision before the run stops.
+      if (!ctx.submitRefused && [...actions.values()].some(candidate => candidate.kind === 'fill')) {
+        return { kind: 'continue', clearLastRequest: true, submitRefused: { form: 'invalid' } };
+      }
+      ctx.setBlockers(toFormBlockers(inspection.missingRequired, 'missing-value', observed));
+      return { kind: 'finish', result: ctx.finish('stopped', 'missing-input') };
     }
-    return { kind: 'finish', result: ctx.finish('stopped', 'missing-input') };
   }
 
   return { kind: 'proceed' };
