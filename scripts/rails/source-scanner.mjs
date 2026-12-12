@@ -120,6 +120,25 @@ export function findLintSuppressions(file, source) {
   return hits;
 }
 
+export function findWaitForTimeoutCalls(file, source) {
+  const parsed = parseSource(file, source);
+  const lineStarts = buildLineStarts(source);
+  const hits = [];
+  walkAst(parsed.program, node => {
+    if (node.type !== 'CallExpression') return;
+    const callee = unwrapExpr(node.callee);
+    if (!callee) return;
+    const isWaitForTimeout =
+      (callee.type === 'Identifier' && callee.name === 'waitForTimeout') ||
+      memberPropertyName(callee) === 'waitForTimeout';
+    if (isWaitForTimeout) {
+      const raw = source.slice(node.start, node.end).trim().split('\n')[0];
+      hits.push({ file, line: lineNumberAt(lineStarts, node.start), text: raw });
+    }
+  });
+  return hits;
+}
+
 export function hasPrivateClassField(file, source, fieldName) {
   const parsed = parseSource(file, source);
   let found = false;

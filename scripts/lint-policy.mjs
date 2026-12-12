@@ -8,9 +8,10 @@ import {
   checkRepoLongFileRatchet,
   validateLongFileBaseline,
 } from './rails/long-file-ratchet.mjs';
-import { findLintSuppressions, trackedFiles } from './rails/source-scanner.mjs';
+import { findLintSuppressions, findWaitForTimeoutCalls, trackedFiles } from './rails/source-scanner.mjs';
 
 const REPO_ROOT = path.resolve(import.meta.dirname, '..');
+const TEST_FILE_RE = /^test\/[^/]+\.test\.mjs$/;
 const failures = [];
 
 function runSelfChecks() {
@@ -33,6 +34,27 @@ function runSelfChecks() {
     findLintSuppressions('synthetic/string.ts', stringLiteral).length,
     0,
     'mutation check: must not flag suppression text inside string literals',
+  );
+
+  const waitForTimeoutCall = 'async function t(page) { await page.waitForTimeout(100); }';
+  assert.equal(
+    findWaitForTimeoutCalls('test/synthetic.test.mjs', waitForTimeoutCall).length,
+    1,
+    'mutation check: must catch page.waitForTimeout(100) in test files',
+  );
+
+  const waitForTimeoutVariants = "async function t(page) { await page?.waitForTimeout(50); await page['waitForTimeout'](50); }";
+  assert.equal(
+    findWaitForTimeoutCalls('test/synthetic.test.mjs', waitForTimeoutVariants).length,
+    2,
+    'mutation check: must catch optional-chained and bracketed waitForTimeout calls',
+  );
+
+  const waitForTimeoutIgnored = "const note = 'page.waitForTimeout(100)';\n// page.waitForTimeout(100)\n";
+  assert.equal(
+    findWaitForTimeoutCalls('test/synthetic.test.mjs', waitForTimeoutIgnored).length,
+    0,
+    'mutation check: must ignore waitForTimeout in string literals and comments',
   );
 
   assert.throws(
@@ -58,10 +80,20 @@ const files = trackedFiles(
   rel => /^(?:src|scripts|test|examples)\/.*\.[cm]?[jt]s$/.test(rel) && !rel.endsWith('.d.ts'),
 );
 
+let testFilesChecked = 0;
 for (const file of files) {
-  const hits = findLintSuppressions(file, readFileSync(path.join(REPO_ROOT, file), 'utf8'));
+  const source = readFileSync(path.join(REPO_ROOT, file), 'utf8');
+  const hits = findLintSuppressions(file, source);
   for (const hit of hits) {
     failures.push(`lint-suppression: ${hit.file}:${hit.line}: ${hit.text}`);
+  }
+  if (TEST_FILE_RE.test(file)) {
+    testFilesChecked += 1;
+    for (const hit of findWaitForTimeoutCalls(file, source)) {
+      failures.push(
+        `no-wait-for-timeout: ${hit.file}:${hit.line}: ${hit.text} (use a deterministic condition wait such as waitUntil() instead of waitForTimeout)`,
+      );
+    }
   }
 }
 
@@ -76,7 +108,7 @@ try {
   }
 
   console.log(
-    `lint:policy passed (${files.length} src/scripts/test/examples files checked for zero suppressions, ${ratchet.fileCount} files checked by long-file ratchet, self-checks verified).`,
+    `lint:policy passed (${files.length} src/scripts/test/examples files checked for zero suppressions, ${testFilesChecked} test files checked for zero waitForTimeout, ${ratchet.fileCount} files checked by long-file ratchet, self-checks verified).`,
   );
 } catch (error) {
   failures.push(`long-file-ratchet: ${error instanceof Error ? error.message : String(error)}`);

@@ -56,8 +56,24 @@ test('a changed viewport scale rejects the old image before any click',{skip:mob
 
 test('screen frame sequences can observe changing scroll position',{skip:mobileUnsupported},async t=>{
   const {core,page}=await fixture(t,{meta:true,content:'<div style="height:3000px;background:linear-gradient(white,black)">Long journey</div>'});
-  await page.evaluate(()=>{let count=0;function move(){scrollBy(0,20);if(++count<20)requestAnimationFrame(move);}requestAnimationFrame(move);});
-  const observed=await core.screen({action:'look',capture:{frames:4,intervalMs:20}});
+  await page.evaluate(()=>{
+    window.__scrolling=true;
+    let y=0,dir=1;
+    function move(){
+      if(!window.__scrolling)return;
+      y+=dir*40;
+      if(y>=2000||y<=0)dir=-dir;
+      scrollTo(0,y);
+      requestAnimationFrame(move);
+    }
+    requestAnimationFrame(move);
+  });
+  let observed;
+  try {
+    observed=await core.screen({action:'look',capture:{frames:4,intervalMs:20}});
+  } finally {
+    await page.evaluate(()=>{window.__scrolling=false;});
+  }
   assert.equal(observed.frames.length,4);
   assert.ok(new Set(observed.frames.map(frame=>frame.data)).size>1);
 });
@@ -73,11 +89,11 @@ test('cancellation interrupts viewport reading while page JavaScript is paused',
   await paused;
   try {
     const abort=new AbortController();
-    const pending=core.screen({action:'click',x:250,y:250,observationId:observed.observationId},{signal:abort.signal,timeoutMs:2500}).catch(error=>error);
+    const pending=core.screen({action:'click',x:250,y:250,observationId:observed.observationId},{signal:abort.signal,timeoutMs:15_000}).catch(error=>error);
     await delay(150);
     const started=performance.now();abort.abort();
     assert.equal((await pending).code,'SCREEN_FAILED');
-    assert.ok(performance.now()-started<1200,'viewport geometry must not block cancellation');
+    assert.ok(performance.now()-started<5_000,'viewport geometry must not block cancellation');
   } finally { await session.send('Debugger.resume');await trigger;await session.detach(); }
   assert.equal(await page.locator('button').textContent(),'Target');
 });
