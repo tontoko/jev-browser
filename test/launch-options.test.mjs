@@ -9,6 +9,8 @@ import { fileURLToPath } from 'node:url';
 import { Client } from '@modelcontextprotocol/client';
 import { StdioClientTransport } from '@modelcontextprotocol/client/stdio';
 import { parseCLI } from '../dist/cli-options.js';
+import { buildLaunchArgs, resolveBrowserName } from '../dist/browser/node-launch.js';
+import { gpuLaunchArgs } from '../dist/gpu-lab.js';
 import { JevBrowser } from '../dist/index.js';
 import { httpServer } from './helpers.mjs';
 import { chromium } from 'playwright-core';
@@ -211,4 +213,42 @@ test('the MCP stdio server launches its lazy browser with CLI context options', 
   const snapshot = await client.callTool({ name: 'browser_snapshot', arguments: {} });
   assert.notEqual(snapshot.isError, true, JSON.stringify(snapshot.content));
   assert.equal(reported(snapshot.structuredContent), '414x896 reduce dark ja-JP');
+});
+
+test('GPU launch args follow the resolved browser name while preserving custom launchOptions.args', () => {
+  const customArgs = ['--custom-flag=1'];
+  for (const envBrowser of ['firefox', 'webkit']) {
+    const resolved = resolveBrowserName(undefined, { JEV_BROWSER: envBrowser });
+    assert.equal(resolved, envBrowser);
+    for (const gpu of ['auto', 'hardware', 'swiftshader']) {
+      assert.deepEqual(
+        buildLaunchArgs(resolved, { gpu, launchOptions: { args: customArgs } }),
+        customArgs,
+        `JEV_BROWSER=${envBrowser} with gpu=${gpu} must omit Chromium GPU flags`,
+      );
+      assert.deepEqual(buildLaunchArgs(resolved, { gpu }), []);
+    }
+    const explicitChromium = resolveBrowserName('chromium', { JEV_BROWSER: envBrowser });
+    assert.equal(explicitChromium, 'chromium');
+    assert.deepEqual(
+      buildLaunchArgs(explicitChromium, { gpu: 'auto', launchOptions: { args: customArgs } }),
+      [...gpuLaunchArgs('auto'), ...customArgs],
+    );
+  }
+  const defaultBrowser = resolveBrowserName(undefined, {});
+  assert.equal(defaultBrowser, 'chromium');
+  assert.deepEqual(
+    buildLaunchArgs(defaultBrowser, { gpu: 'swiftshader', launchOptions: { args: customArgs } }),
+    [...gpuLaunchArgs('swiftshader'), ...customArgs],
+  );
+  assert.throws(() => resolveBrowserName(undefined, { JEV_BROWSER: 'edge' }), { code: 'CONFIG' });
+});
+
+test('JevBrowser.launch({ gpu: "auto" }) succeeds offline on the active JEV_BROWSER engine', async t => {
+  const core = await JevBrowser.launch({ gpu: 'auto', apiKey: '' });
+  t.after(() => core.close());
+  await core.goto(site.url);
+  const snap = await core.snapshot();
+  assert.equal(snap.url.replace(/\/$/, ''), site.url.replace(/\/$/, ''));
+  assert.ok(reported(snap), 'launched browser rendered the local fixture');
 });

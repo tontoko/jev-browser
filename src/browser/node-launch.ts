@@ -22,6 +22,27 @@ export function stripLaunchOptions(options: BrowserLaunchOptions): Omit<BrowserO
   return coreOptions;
 }
 
+export type ResolvedBrowserName = 'chromium' | 'firefox' | 'webkit';
+
+export function resolveBrowserName(
+  browser?: BrowserLaunchOptions['browser'],
+  env: { JEV_BROWSER?: string } = process.env,
+): ResolvedBrowserName {
+  const name = browser ?? env.JEV_BROWSER ?? 'chromium';
+  if (name === 'chromium' || name === 'firefox' || name === 'webkit') {
+    return name;
+  }
+  throw new BrowserError('CONFIG', 'Browser must be chromium, firefox or webkit.');
+}
+
+export function buildLaunchArgs(
+  browser: ResolvedBrowserName,
+  options: Pick<BrowserLaunchOptions, 'gpu' | 'launchOptions'>,
+): string[] {
+  const gpuArgs = browser === 'chromium' ? gpuLaunchArgs(options.gpu) : [];
+  return [...gpuArgs, ...(options.launchOptions?.args ?? [])];
+}
+
 export async function launchBrowser<T>(
   options: BrowserLaunchOptions,
   createCore: (coreOptions: BrowserOptions, cleanup: () => Promise<void>, meta?: LaunchCoreMeta) => Promise<T>,
@@ -30,12 +51,9 @@ export async function launchBrowser<T>(
   if ([options.userDataDir, options.cdpEndpoint, options.wsEndpoint].filter(Boolean).length > 1) {
     throw new BrowserError('CONFIG', 'Choose only one persistent profile, CDP endpoint, or WebSocket endpoint.');
   }
-  const name = options.browser ?? process.env.JEV_BROWSER ?? 'chromium';
-  if (!['chromium', 'firefox', 'webkit'].includes(name)) {
-    throw new BrowserError('CONFIG', 'Browser must be chromium, firefox or webkit.');
-  }
+  const name = resolveBrowserName(options.browser);
   const { chromium, firefox, webkit } = await import('playwright-core');
-  const type = { chromium, firefox, webkit }[name as 'chromium' | 'firefox' | 'webkit'];
+  const type = { chromium, firefox, webkit }[name];
   const start = <R>(open: () => Promise<R>): Promise<R> =>
     open().catch(error => {
       throw launchError(error, name);
@@ -53,7 +71,7 @@ export async function launchBrowser<T>(
   }
   const coreBase = stripLaunchOptions(options);
   const launchMeta: LaunchCoreMeta = {
-    browserEngine: name as 'chromium' | 'firefox' | 'webkit',
+    browserEngine: name,
     launchEvidence: redactLaunchEvidence(options),
   };
   const contextOptions = {
@@ -90,8 +108,7 @@ export async function launchBrowser<T>(
     if (options.wsEndpoint) {
       return headers ? type.connect({ wsEndpoint: options.wsEndpoint, headers }) : type.connect(options.wsEndpoint);
     }
-    const gpuArgs = (options.browser ?? 'chromium') === 'chromium' ? gpuLaunchArgs(options.gpu) : [];
-    const mergedArgs = [...gpuArgs, ...(options.launchOptions?.args ?? [])];
+    const mergedArgs = buildLaunchArgs(name, options);
     return type.launch({
       headless: options.headless ?? true,
       ...options.launchOptions,
