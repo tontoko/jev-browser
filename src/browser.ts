@@ -27,6 +27,7 @@ import { buildDiagnoseResult, captureAnnotatedScreenshot, executeWebMcp, extract
 import { ensureScreenController, runScreenOp, screenDecideOp, screenJudgeOp } from './browser/screen-ops.js';
 import { compareSemanticBatchOp, locateSemanticBatchOp } from './browser/semantic-ops.js';
 import { SETTLE_GRACE_MS, buildView, classifyFailure, positiveInteger, remainingTime, resolveTrajectoryConfig, settle, tabClosed, within, wrapDecisionCache, type ContinuationState, type Limits, type Operation, type Pending, type ResolvedTrajectoryConfig, type View } from './browser/shared.js';
+import { assertTabAllowedByPolicy } from './browser/tab-helpers.js';
 
 const pendingLaunchMeta = new WeakMap<BrowserOptions, LaunchCoreMeta>();
 
@@ -167,6 +168,7 @@ export class JevBrowser {
 
   private async selectPage(page: Page): Promise<void> {
     assertPageLeaseOwner(page, this);
+    assertTabAllowedByPolicy(page, this.options, event => this.recordBlocked(event));
     if (this.active) acquirePageLease(page, this, this.leasedPages);
     await this.redirectGuard?.guardPage(page);
     await this.invalidate();
@@ -285,7 +287,7 @@ export class JevBrowser {
     if (this.active || hasPageLease(this.page)) {
       throw new BrowserError('BUSY', 'This Page already has an active operation. Await it, or use a separate Page.', { retryable: true });
     }
-    if (this.page.isClosed() && command !== 'tabs' && command !== 'screen') throw tabClosed();
+    if (this.page.isClosed() && command !== 'tabs' && command !== 'screen' && command !== 'handle_dialog') throw tabClosed();
     if (!(command === 'screen' && this.screenOnly)) this.nativeBrowser.guard(command);
     const timeoutMs = positiveInteger(options.timeoutMs ?? this.timeoutMs, 'timeoutMs');
     const budget = AbortSignal.timeout(timeoutMs);

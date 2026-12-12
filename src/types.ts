@@ -60,10 +60,13 @@ export interface Snapshot {
   truncatedTexts: boolean;
   scroll: { y: number; maxY: number; height: number };
 }
-export type ActionKind = 'click' | 'fill' | 'check' | 'uncheck' | 'select' | 'deselect' | 'press' | 'scroll' | 'hover' | 'dialog';
+export interface OpenedTabInfo { index: number; pageId: number; url: string; title: string }
+export interface TabSummary extends OpenedTabInfo { selected: boolean }
+export type ActionKind = 'click' | 'fill' | 'check' | 'uncheck' | 'select' | 'deselect' | 'press' | 'scroll' | 'hover' | 'dialog' | 'switch_tab';
 export interface GroundedAction {
   kind: ActionKind;
   target?: ElementInfo;
+  tab?: OpenedTabInfo;
   valueKey?: string;
   option?: { index: number; label: string; value: string };
   optionIndices?: number[];
@@ -85,7 +88,7 @@ export interface ActionPlan {
 }
 /** `pageId` names the tab that opened the dialog, matching `tabs` results; Jev always sets it. */
 export interface BrowserDialog { id: number; type: string; message: string; defaultValue: string; pageId?: number }
-export interface ActResult { status: 'executed' | 'dialog'; plan: ActionPlan; url: string; dialog?: BrowserDialog }
+export interface ActResult { status: 'executed' | 'dialog'; plan: ActionPlan; url: string; dialog?: BrowserDialog; openedTabs?: OpenedTabInfo[] }
 export interface OperationOptions {
   signal?: AbortSignal;
   /** CSS selector, or a current snapshot/semantic_locate ref (`r…_e…_…`, optionally `ref:`-prefixed), bounding observation. run/resume accept CSS only. */

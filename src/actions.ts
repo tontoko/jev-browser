@@ -1,8 +1,13 @@
-import type { Snapshot, GroundedAction, ElementInfo, BrowserDialog } from './types.js';
+import type { Snapshot, GroundedAction, ElementInfo, BrowserDialog, OpenedTabInfo } from './types.js';
 import { BrowserError } from './errors.js';
 import { DECISION_REQUEST_BYTES, decisionRequestBytes, type DecisionRequest, type DecisionResult } from './decision.js';
 
-export function actionCandidates(snapshot: Snapshot, values: Record<string, string>, limit: number): Map<string, GroundedAction> {
+export function actionCandidates(
+  snapshot: Snapshot,
+  values: Record<string, string>,
+  limit: number,
+  tabs: readonly OpenedTabInfo[] = [],
+): Map<string, GroundedAction> {
   const result = new Map<string, GroundedAction>();
   const add = (action: GroundedAction) => {
     if (result.size >= limit) throw new BrowserError('CANDIDATE_LIMIT', 'Too many action candidates. Narrow scope or raise maxCandidates.');
@@ -28,6 +33,7 @@ export function actionCandidates(snapshot: Snapshot, values: Record<string, stri
     }
     if (target.popup && target.popup !== 'false' && ['button','link'].includes(target.role)) add({ kind: 'hover', target });
   }
+  for (const tab of tabs) add({ kind: 'switch_tab', tab: { index: tab.index, pageId: tab.pageId, url: tab.url, title: tab.title } });
   if (snapshot.scroll.y < snapshot.scroll.maxY) add({ kind: 'scroll', direction: 'down' });
   if (snapshot.scroll.y > 0) add({ kind: 'scroll', direction: 'up' });
   return result;
@@ -45,6 +51,7 @@ export function actionDescription(action: GroundedAction) {
     ...(action.deferred ? { optionChoice:'This long list is resolved separately, after choosing its control. Named inputs are applied automatically; do not select this merely to repeat an already bound input.' } : {}),
     ...(action.key ? { key: action.key } : {}),
     ...(action.direction ? { direction: action.direction } : {}),
+    ...(action.tab ? { tab: { index: action.tab.index, url: action.tab.url, title: action.tab.title } } : {}),
     ...(action.dialog ? { dialog: modelDialog(action.dialog), accept: action.accept } : {}),
   };
 }
