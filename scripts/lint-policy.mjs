@@ -6,6 +6,7 @@ import {
   PROD_MAX_LINES,
   TEST_MAX_LINES,
   checkRepoLongFileRatchet,
+  loadLongFileBaseline,
   validateLongFileBaseline,
 } from './rails/long-file-ratchet.mjs';
 import { findLintSuppressions, trackedFiles } from './rails/source-scanner.mjs';
@@ -45,6 +46,26 @@ function runSelfChecks() {
     /limits\.test/,
     'mutation check: must reject inflated limits.test',
   );
+  assert.throws(
+    () => loadLongFileBaseline(path.join(REPO_ROOT, 'lint-rules', 'missing-long-file-baseline.json')),
+    /Missing long-file baseline/,
+    'mutation check: must reject missing baseline file',
+  );
+  const validLimits = { prod: PROD_MAX_LINES, test: TEST_MAX_LINES };
+  for (const [label, mutated] of [
+    ['NaN value', { limits: validLimits, longFile: { 'src/a.ts': Number.NaN } }],
+    ['Infinity value', { limits: validLimits, longFile: { 'src/a.ts': Number.POSITIVE_INFINITY } }],
+    ['non-numeric string value', { limits: validLimits, longFile: { 'src/a.ts': '480' } }],
+    ['negative integer value', { limits: validLimits, longFile: { 'src/a.ts': -1 } }],
+    ['array longFile', { limits: validLimits, longFile: [] }],
+    ['array entry value', { limits: validLimits, longFile: { 'src/a.ts': [480] } }],
+  ]) {
+    assert.throws(
+      () => validateLongFileBaseline(mutated),
+      /longFile/,
+      `mutation check: must reject invalid longFile (${label})`,
+    );
+  }
 }
 
 try {

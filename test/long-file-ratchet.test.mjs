@@ -36,7 +36,7 @@ function repeatLines(count) {
 
 describe('long-file-ratchet rail', () => {
   test('lineLimitForPath enforces prod limit for src/scripts/examples and test limit for test/', () => {
-    assert.equal(PROD_MAX_LINES, 500);
+    assert.equal(PROD_MAX_LINES, 475);
     assert.equal(TEST_MAX_LINES, 550);
     assert.equal(lineLimitForPath('src/browser.ts'), PROD_MAX_LINES);
     assert.equal(lineLimitForPath('scripts/lint-policy.mjs'), PROD_MAX_LINES);
@@ -54,9 +54,9 @@ describe('long-file-ratchet rail', () => {
     const dir = mkdtempSync(path.join(tmpdir(), 'jev-ratchet-baseline-'));
     t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 8, retryDelay: 125 }));
 
-    // Missing file returns defaults
-    const missing = loadLongFileBaseline(path.join(dir, 'does-not-exist.json'));
-    assert.deepEqual(missing, { limits: { prod: PROD_MAX_LINES, test: TEST_MAX_LINES }, longFile: {} });
+    // Missing file fails closed
+    const missingPath = path.join(dir, 'does-not-exist.json');
+    assert.throws(() => loadLongFileBaseline(missingPath), /Missing long-file baseline/);
 
     // Valid tightened baseline
     const validPath = path.join(dir, 'valid.json');
@@ -72,16 +72,56 @@ describe('long-file-ratchet rail', () => {
 
     // Inflated prod limit throws
     const badProdPath = path.join(dir, 'bad-prod.json');
-    writeFileSync(badProdPath, JSON.stringify({ limits: { prod: PROD_MAX_LINES + 1, test: TEST_MAX_LINES } }), 'utf8');
+    writeFileSync(
+      badProdPath,
+      JSON.stringify({ limits: { prod: PROD_MAX_LINES + 1, test: TEST_MAX_LINES }, longFile: {} }),
+      'utf8',
+    );
     assert.throws(() => loadLongFileBaseline(badProdPath), /limits\.prod/);
 
     // Inflated or non-integer test limit throws
     assert.throws(
-      () => validateLongFileBaseline({ limits: { prod: PROD_MAX_LINES, test: TEST_MAX_LINES + 1 } }),
+      () => validateLongFileBaseline({ limits: { prod: PROD_MAX_LINES, test: TEST_MAX_LINES + 1 }, longFile: {} }),
       /limits\.test/,
     );
-    assert.throws(() => validateLongFileBaseline({ limits: { prod: 0, test: 100 } }), /limits\.prod/);
-    assert.throws(() => validateLongFileBaseline({ limits: { prod: 100, test: 10.5 } }), /limits\.test/);
+    assert.throws(() => validateLongFileBaseline({ limits: { prod: 0, test: 100 }, longFile: {} }), /limits\.prod/);
+    assert.throws(() => validateLongFileBaseline({ limits: { prod: 100, test: 10.5 }, longFile: {} }), /limits\.test/);
+
+    // Non-plain-object root, limits, or longFile throws
+    for (const badRoot of [null, [], 'baseline', 42]) {
+      assert.throws(() => validateLongFileBaseline(badRoot), /baseline root/);
+    }
+    for (const badLimits of [null, [], 'limits']) {
+      assert.throws(() => validateLongFileBaseline({ limits: badLimits, longFile: {} }), /limits must be a plain object/);
+    }
+    const okLimits = { prod: PROD_MAX_LINES, test: TEST_MAX_LINES };
+    for (const badLongFile of [null, undefined, [], 'none', 123]) {
+      assert.throws(
+        () => validateLongFileBaseline({ limits: okLimits, longFile: badLongFile }),
+        /longFile must be a plain object/,
+      );
+    }
+
+    // Empty keys and invalid longFile values throw
+    assert.throws(() => validateLongFileBaseline({ limits: okLimits, longFile: { '': 480 } }), /non-empty/);
+    assert.throws(() => validateLongFileBaseline({ limits: okLimits, longFile: { '   ': 480 } }), /non-empty/);
+    for (const badCap of [
+      Number.NaN,
+      Number.POSITIVE_INFINITY,
+      Number.NEGATIVE_INFINITY,
+      '480',
+      -1,
+      0,
+      480.5,
+      null,
+      [480],
+      {},
+    ]) {
+      assert.throws(
+        () => validateLongFileBaseline({ limits: okLimits, longFile: { 'src/legacy.ts': badCap } }),
+        /longFile\["src\/legacy\.ts"\]/,
+      );
+    }
   });
 
   test('evaluateLongFileRatchet detects growth, shrink drift, under-limit removal, and missing files', () => {
@@ -124,12 +164,12 @@ describe('long-file-ratchet rail', () => {
     writeTracked(
       dir,
       'lint-rules/long-file-baseline.json',
-      JSON.stringify({ limits: { prod: 500, test: 550 }, longFile: {} }),
+      JSON.stringify({ limits: { prod: 475, test: 550 }, longFile: {} }),
     );
     writeTracked(dir, 'src/core.ts', repeatLines(100));
     writeTracked(dir, 'scripts/tool.mjs', repeatLines(120));
     writeTracked(dir, 'test/core.test.mjs', repeatLines(550));
-    writeTracked(dir, 'examples/clean.mjs', repeatLines(500));
+    writeTracked(dir, 'examples/clean.mjs', repeatLines(475));
     writeTracked(dir, 'src/types.d.ts', repeatLines(600)); // .d.ts files are excluded
 
     const clean = checkRepoLongFileRatchet(dir);
@@ -137,11 +177,11 @@ describe('long-file-ratchet rail', () => {
     assert.deepEqual(clean.growth, []);
     assert.deepEqual(clean.drift, []);
 
-    // Growing an example file above 500 lines must fail the ratchet
-    writeTracked(dir, 'examples/oversized.ts', repeatLines(501));
+    // Growing an example file above 475 lines must fail the ratchet
+    writeTracked(dir, 'examples/oversized.ts', repeatLines(476));
     const over = checkRepoLongFileRatchet(dir);
     assert.equal(over.fileCount, 5);
-    assert.deepEqual(over.growth, ['examples/oversized.ts: 501 lines exceeds limit 500']);
+    assert.deepEqual(over.growth, ['examples/oversized.ts: 476 lines exceeds limit 475']);
     assert.deepEqual(over.drift, []);
   });
 

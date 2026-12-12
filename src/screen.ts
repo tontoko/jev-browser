@@ -1,68 +1,47 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import type { Frame, Page, Request } from 'playwright-core';
-import { z } from 'zod';
 import { getNodeRuntime, type FileAccessLike } from './browser/runtime-adapters.js';
 import { BrowserError } from './errors.js';
-import type { BrowserLaunchOptions, OperationContext } from './types.js';
+import {
+  captureSchema,
+  hashScreenFrames,
+  invalidScreenRequest,
+  redactLaunchEvidence,
+  screenActions,
+  screenDialogMessage,
+  screenSchema,
+  type ScreenFailureReason,
+  type ScreenFrame,
+  type ScreenRequest,
+  type ScreenResult,
+} from './screen/schemas.js';
+import {
+  dimensionsEqual,
+  imageSize,
+  sameGeometry,
+  screenshot,
+  scrollSettled,
+  viewportGeometry,
+  watchScroll,
+  type ViewportGeometry,
+} from './screen/viewport.js';
+import type { OperationContext } from './types.js';
 import { version } from './version.js';
 
-const required = (message: string) => ({ error: (issue: { input?: unknown }) => issue.input === undefined ? message : undefined });
-export const captureSchema = z.object({ frames: z.number().int().min(1).max(10), intervalMs: z.number().int().min(20).max(1000) }).strict();
-const capture = captureSchema.optional();
-const observationId = z.string(required('Required for this action. Use the observationId from the latest screen result.')).min(1);
-const observed = { observationId, capture };
-const coordinate = () => z.number(required('Required for this action, in viewport image pixels.')).finite();
-const point = { x: coordinate(), y: coordinate() };
-const navigationKeys = ['Enter','Tab','Escape','Backspace','Delete','ArrowLeft','ArrowRight','ArrowUp','ArrowDown','Home','End','PageUp','PageDown','Space'] as const;
-const editKeys = [
-  ...navigationKeys, 'Shift+Tab',
-  ...['Shift','Control','Meta','ControlOrMeta','Control+Shift','Meta+Shift','ControlOrMeta+Shift'].flatMap(modifier =>
-    ['ArrowLeft','ArrowRight','ArrowUp','ArrowDown','Home','End'].map(key => modifier+'+'+key)),
-  ...['Control','Meta','ControlOrMeta'].flatMap(modifier => ['a','A','z','Z','y','Y','Shift+z','Shift+Z'].map(key => modifier+'+'+key)),
-];
-const key = z.enum(editKeys, { error: 'Required for press: one editing or navigation key from the published enum.' });
-/** Pixels and physical inputs only; no selectors, DOM descriptions, arbitrary URL or JavaScript. */
-export const screenSchema = z.discriminatedUnion('action', [
-  z.object({ action: z.literal('look'), capture }).strict(),
-  z.object({ action: z.literal('click'), ...observed, ...point }).strict(),
-  z.object({ action: z.literal('move'), ...observed, ...point }).strict(),
-  z.object({ action: z.literal('drag'), ...observed, ...point, toX: coordinate(), toY: coordinate() }).strict(),
-  // An omitted wheel delta is 0; execution requires at least one of them.
-  z.object({ action: z.literal('scroll'), ...observed, deltaX: z.number().finite().optional(), deltaY: z.number().finite().optional(), x: z.number().finite().optional(), y: z.number().finite().optional() }).strict(),
-  z.object({ action: z.literal('type'), ...observed, text: z.string(required('Required for type: the literal text for the focused element.')).max(20000) }).strict(),
-  z.object({ action: z.literal('press'), ...observed, key }).strict(),
-  // History actions may omit observationId only while no current observation exists; execution enforces that.
-  z.object({ action: z.literal('back'), ...observed, observationId: observationId.optional() }).strict(),
-  z.object({ action: z.literal('forward'), ...observed, observationId: observationId.optional() }).strict(),
-  z.object({ action: z.literal('reload'), ...observed, observationId: observationId.optional() }).strict(),
-  // wait sends no input, so it observes without requiring an observationId.
-  z.object({ action: z.literal('wait'), ...observed, observationId: observationId.optional(), milliseconds: z.number(required('Required for wait: 0 to 10000.')).int().min(0).max(10000) }).strict(),
-], { error: (issue): string | undefined => issue.code === 'invalid_union' ? 'Expected one of '+[...actions].join(', ')+'.' : undefined });
-export type ScreenRequest = z.infer<typeof screenSchema>;
-export interface ScreenFrame { data: string; mimeType: 'image/png'; capturedAt: string; elapsedMs: number; path?: string }
-export function hashScreenFrames(
-  frames: readonly { data: string; capturedAt: string }[],
-): { capturedAt: string; sha256: string }[] {
-  return frames.map(frame => ({
-    capturedAt: frame.capturedAt,
-    sha256: createHash('sha256').update(Buffer.from(frame.data, 'base64')).digest('hex'),
-  }));
-}
-export interface ScreenResult {
-  observationId: string;
-  viewport: { width: number; height: number };
-  /** The main frame navigated during this operation; frames show the page after that navigation. */
-  navigated: boolean;
-  frames: ScreenFrame[];
-  action: { id: string; kind: ScreenRequest['action']; startedAt: string; durationMs: number; outcome: 'observed' | 'executed' | 'denied' | 'failed' | 'unknown' };
-  /** Only with screenFollowPopups: the observed page changed during this operation, to a new tab the page opened (`popup`)
-   * or, after a followed tab closed, back to the page that opened it (`opener`). Frames show that page; navigated refers to it. */
-  pageSwitched?: 'popup' | 'opener';
-}
-/** Sanitized SCREEN_FAILED/SCREEN_INTERRUPTED `details.reason`; never page content. */
-export type ScreenFailureReason = 'timeout' | 'cancelled' | 'navigation' | 'page-closed' | 'page-crashed' | 'dialog' | 'unknown';
-type ViewportGeometry = { width: number; height: number; scale: number; offsetX: number; offsetY: number; scrollX: number; scrollY: number };
+export {
+  captureSchema,
+  hashScreenFrames,
+  invalidScreenRequest,
+  redactLaunchEvidence,
+  screenDialogMessage,
+  screenSchema,
+  type ScreenFailureReason,
+  type ScreenFrame,
+  type ScreenRequest,
+  type ScreenResult,
+};
+
 type Observation = { id: string; page: Page; generation: number; viewport: ScreenResult['viewport']; configured: ReturnType<Page['viewportSize']>; geometry: ViewportGeometry };
 type Tracking = { page: Page; generation: number; navigations: Set<Request>; waiters: Set<() => void>; interrupt?: AbortController; popup?: Page; fileChooser?: boolean; crashed?: boolean; detach: () => void };
 /** A native dialog opened during a capture; the failure path reports it as SCREEN_FAILED reason dialog. */
@@ -72,101 +51,8 @@ class PopupOpened extends Error { override name = 'PopupOpened'; }
 type FrameEvidence = { sha256: string; width: number; height: number };
 type Capture = { frames: ScreenFrame[]; evidence: FrameEvidence[]; viewport: ScreenResult['viewport']; geometry: ViewportGeometry };
 type EvidenceAction = Omit<ScreenResult['action'],'kind'> & { kind: string };
-/** Shared by input-opened and held dialogs; the dialog text is never included. */
-export const screenDialogMessage = (dismissed: boolean) => 'A browser-native dialog opened'+(dismissed ? ' and was dismissed; observations continue on the same page' : '')+
-  '. It cannot be observed by this viewport tool; this is a tool capability limit, not a product failure.';
 const dialogMessage = screenDialogMessage(true);
-const actions = new Set(screenSchema.options.map(option => option.shape.action.value));
 const settleMs = 5_000;
-// A wheel scrolls asynchronously, sometimes animated across frames by the browser or the page.
-// Capture waits for scroll events to stop for two animation frames, or for none to start, within a cap.
-const scroll = { key: 'jev-browser.screen.scroll', quietFrames: 2, idleMs: 200, capMs: 1_500 };
-type ScrollWatch = { events: number; seen: number; quiet: number; start: number; stop: () => void };
-// Journal headers keep plain display settings; credentials, headers, paths, endpoints and other values become markers.
-const plainLaunch = new Set(['headless','channel','slowMo','chromiumSandbox','devtools']);
-const plainContext = new Set(['viewport','screen','deviceScaleFactor','isMobile','hasTouch','locale','timezoneId','colorScheme','reducedMotion','forcedColors','contrast','javaScriptEnabled','bypassCSP','ignoreHTTPSErrors','offline','acceptDownloads','serviceWorkers','userAgent','permissions']);
-const redact = (options: object | undefined, plain: Set<string>) => options &&
-  Object.fromEntries(Object.entries(options).filter(([, value]) => value !== undefined).map(([name, value]) => [name, plain.has(name) ? value : '[redacted]']));
-export function redactLaunchEvidence(options: Partial<BrowserLaunchOptions> = {}): Record<string, unknown> | undefined {
-  const { browser, headless, launchOptions, contextOptions, storageState, userDataDir, cdpEndpoint, wsEndpoint, cdpHeaders } = options;
-  const evidence = Object.entries({ browser, headless, launchOptions: redact(launchOptions, plainLaunch), contextOptions: redact(contextOptions, plainContext),
-    ...Object.fromEntries(Object.entries({ storageState, userDataDir, cdpEndpoint, wsEndpoint, cdpHeaders }).filter(([, value]) => value !== undefined).map(([name]) => [name, '[redacted]'])) })
-    .filter(([, value]) => value !== undefined);
-  return evidence.length ? Object.fromEntries(evidence) : undefined;
-}
-const dimensionsEqual = (a: ReturnType<Page['viewportSize']>, b: ReturnType<Page['viewportSize']>) =>
-  a === null || b === null ? a === b : a.width === b.width && a.height === b.height;
-const imageSize = (png: Buffer) => ({ width: png.readUInt32BE(16), height: png.readUInt32BE(20) });
-// Chromium refuses Page.captureScreenshot with "Unable to capture screenshot" while the page has no compositor frame yet,
-// e.g. a fresh or just-committed document on a loaded machine. The refusal is transient, so the screenshot is asked
-// for again after a short, growing pause until the operation budget or signal ends the wait.
-const noFrameYet = (error: unknown) => error instanceof Error && error.message.includes('Unable to capture screenshot');
-async function screenshot(page: Page, operation: () => OperationContext, signal: AbortSignal): Promise<Buffer> {
-  for (let pause = 20;; pause = Math.min(pause * 2, 200)) {
-    try { return await page.screenshot({ type:'png', scale:'css', animations:'allow', caret:'initial', timeout:operation().timeoutMs, signal }); }
-    catch (error) { if (!noFrameYet(error) || signal.aborted) throw error; }
-    await delay(pause, undefined, { signal });
-  }
-}
-const sameGeometry = (a: ViewportGeometry, b: ViewportGeometry) =>
-  (Object.keys(a) as (keyof ViewportGeometry)[]).every(key => a[key] === b[key]);
-async function viewportGeometry(page: Page, op: OperationContext): Promise<ViewportGeometry> {
-  // The first predicate evaluation returns only viewport numbers. A primitive handle avoids a
-  // second unbounded page evaluation during jsonValue; the native wait honors cancellation.
-  const value = await page.waitForFunction(() => {
-    const viewport = window.visualViewport;
-    return JSON.stringify({ width: viewport?.width ?? innerWidth, height: viewport?.height ?? innerHeight,
-      scale: viewport?.scale ?? 1, offsetX: viewport?.offsetLeft ?? 0, offsetY: viewport?.offsetTop ?? 0,
-      scrollX: window.scrollX, scrollY: window.scrollY });
-  }, undefined, { timeout: op.timeoutMs, signal: op.signal });
-  try {
-    const geometry = JSON.parse(await value.jsonValue()) as ViewportGeometry;
-    if (!geometry || !(['width','height','scale','offsetX','offsetY','scrollX','scrollY'] as const).every(key => Number.isFinite(geometry[key])) ||
-      geometry.width <= 0 || geometry.height <= 0 || geometry.scale <= 0)
-      throw new BrowserError('SCREEN_VIEWPORT_UNSUPPORTED', 'The browser viewport geometry could not be established.');
-    return geometry;
-  } finally { await value.dispose(); }
-}
-
-/** Starts counting scroll events on any element before a wheel is sent. */
-async function watchScroll(page: Page, op: OperationContext): Promise<void> {
-  const handle = await page.waitForFunction(key => {
-    const slot = window as unknown as Record<symbol, ScrollWatch | undefined>, id = Symbol.for(key);
-    slot[id]?.stop();
-    const watch: ScrollWatch = { events: 0, seen: 0, quiet: 0, start: 0, stop: () => removeEventListener('scroll', count, true) };
-    const count = () => { watch.events++; };
-    addEventListener('scroll', count, { capture: true, passive: true });
-    slot[id] = watch;
-    return true;
-  }, scroll.key, { timeout: op.timeoutMs, signal: op.signal });
-  await handle.dispose();
-}
-/** Waits, per animation frame, until the scroll that followed a wheel has settled. Its own cap only ends the wait. */
-async function scrollSettled(page: Page, op: OperationContext): Promise<void> {
-  const signal = AbortSignal.any([op.signal, AbortSignal.timeout(Math.min(op.timeoutMs, scroll.capMs + 500))]);
-  try {
-    const handle = await page.waitForFunction(({ key, quietFrames, idleMs, capMs }) => {
-      const slot = window as unknown as Record<symbol, ScrollWatch | undefined>, id = Symbol.for(key), watch = slot[id];
-      if (!watch) return true;
-      const now = performance.now();
-      watch.start ||= now;
-      if (watch.events !== watch.seen) { watch.seen = watch.events; watch.quiet = 0; } else watch.quiet++;
-      if (!(watch.events ? watch.quiet >= quietFrames : now - watch.start >= idleMs) && now - watch.start < capMs) return false;
-      watch.stop(); delete slot[id];
-      return true;
-    }, scroll, { polling: 'raf', timeout: 0, signal });
-    await handle.dispose();
-  } catch (error) { if (op.signal.aborted || page.isClosed()) throw error; }
-}
-
-/** Field-level feedback naming the action and field paths; never echoes supplied values. */
-export function invalidScreenRequest(input: unknown, issues: readonly { path: readonly PropertyKey[]; message: string }[], observationId?: string): BrowserError {
-  const kind = input && typeof input === 'object' && 'action' in input && typeof input.action === 'string' && (actions as Set<string>).has(input.action) ? input.action : undefined;
-  const fields = issues.map(issue => ({ path: issue.path.map(String).join('.') || 'request', message: issue.message }));
-  const error = new BrowserError('INVALID_ARGUMENT', `Invalid screen ${kind ? kind+' request' : 'request'}: ${fields.map(field => field.path+': '+field.message.replace(/\.$/, '')).join('; ')}.`);
-  error.details = { ...(kind ? { action: kind } : {}), issues: fields, ...(observationId ? { observationId } : {}) };
-  return error;
-}
 
 /** Owned by one JevBrowser and called under its existing operation/Page lease. */
 export class ScreenController {
@@ -347,7 +233,7 @@ export class ScreenController {
   }
   async execute(raw: ScreenRequest, operation: () => OperationContext, authorize?: (request: ScreenRequest, operation: OperationContext) => Promise<boolean>, perform: (action: () => Promise<void>) => Promise<void> = action => action()): Promise<ScreenResult> {
     const started = performance.now(), startedAt = new Date().toISOString();
-    const kind = raw && typeof raw === 'object' && 'action' in raw && actions.has(raw.action) ? raw.action : 'unsupported';
+    const kind = raw && typeof raw === 'object' && 'action' in raw && screenActions.has(raw.action) ? raw.action : 'unsupported';
     const action: EvidenceAction = { id: randomUUID(), kind, startedAt, durationMs: 0, outcome: 'failed' };
     const previous = this.observation;
     let request: ScreenRequest | undefined, input: Record<string,unknown> = {}, effectStarted = false, authorized = false, signal: AbortSignal | undefined, generation: number | undefined;
