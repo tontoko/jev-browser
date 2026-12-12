@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { inspect } from 'node:util';
 import { z } from 'zod';
 import * as sdk from '../dist/index.js';
-import { fixtureBrowser, engine, select, apiResult } from './helpers.mjs';
+import { fixtureBrowser, engine, select, apiResult, extractionCandidates } from './helpers.mjs';
 let browser;
 before(async()=>{browser=await fixtureBrowser();});
 after(async()=>{await browser?.close();});
@@ -102,7 +102,7 @@ test('select and checkbox use deterministic Playwright operations',async t=>{
   await core.act('同意する');assert.equal(await page.locator('input').isChecked(),true);
 });
 test('schema extraction copies observed values and returns their evidence',async t=>{
-  const decider=engine((q,request,name)=>c=>c&&typeof c==='object'&&c.value===(name==='f0'?'Invoice A':12800));
+  const decider=engine((q,request,name)=>extractionCandidates(q,request).find(([,c])=>c&&typeof c==='object'&&c.value===(name==='f0'?'Invoice A':12800))?.[0]??'__none__');
   const {core}=await fixture(t,'<h1>Invoice A</h1><p>¥12,800</p>',decider);
   const result=await core.extract('請求書の名前と合計',z.object({title:z.string(),total:z.number()}));
   assert.deepEqual(result.data,{title:'Invoice A',total:12800});assert.equal(result.evidence.total.text,'¥12,800');assert.equal(result.evidence.title.text,'Invoice A');
@@ -157,7 +157,7 @@ test('definition lists retain local label/value context and heading roles',async
   assert.equal(snap.texts.find(s=>s.text==='¥11,000').context,'合計 ¥11,000');
 });
 test('extraction presents observed sources in state, not only hypothetical answer criteria',async t=>{
-  const decider=engine(()=>c=>c&&typeof c==='object'&&c.value==='Invoice A');
+  const decider=engine((q,request)=>extractionCandidates(q,request).find(([,c])=>c&&typeof c==='object'&&c.value==='Invoice A')?.[0]??'__none__');
   const {core}=await fixture(t,'<h1>Invoice A</h1>',decider);
   await core.extract('title',z.object({title:z.string()}));
   assert.ok(decider.requests[0].state.sources.some(s=>s.text==='Invoice A'&&s.role==='heading'));

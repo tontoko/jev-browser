@@ -2,7 +2,7 @@ import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {z} from 'zod';
 import {extractStructured} from '../dist/structured.js';
-import {engine} from './helpers.mjs';
+import {engine,extractionCandidates} from './helpers.mjs';
 function rows(count){
   const texts=[],records=[];
   for(let i=0;i<count;i++){
@@ -13,9 +13,10 @@ function rows(count){
   return {id:'rows',url:'https://fixture.example.invalid/',title:'People',elements:[],texts,records,truncated:false,truncatedTexts:false,truncatedElements:false,scroll:{y:0,maxY:0,height:720}};
 }
 const schema=z.array(z.object({name:z.string(),amount:z.number()}));
-function choices(){return engine(q=>{
+function choices(){return engine((q,request)=>{
   if(q.criteria.include)return 'include';
-  return q.instructions.includes('"amount"')?candidate=>typeof candidate?.value==='number':candidate=>typeof candidate?.value==='string'&&candidate.value.startsWith('Person ');
+  const match=q.instructions.includes('"amount"')?candidate=>typeof candidate?.value==='number':candidate=>typeof candidate?.value==='string'&&candidate.value.startsWith('Person ');
+  return extractionCandidates(q,request).find(([,candidate])=>match(candidate))?.[0]??'__none__';
 });}
 test('structured batching: twenty records use two provider requests, not twenty-one',async()=>{
   const provider=choices();const result=await extractStructured(rows(20),'Read all people',schema,()=>provider,new AbortController().signal,250);

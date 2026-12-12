@@ -3,11 +3,11 @@ import {test,before,after} from 'node:test';
 import assert from 'node:assert/strict';
 import {z} from 'zod';
 import {JevBrowser} from '../dist/index.js';
-import {fixtureBrowser,engine} from './helpers.mjs';
+import {fixtureBrowser,engine,extractionCandidates} from './helpers.mjs';
 let browser;
 before(async()=>{browser=await fixtureBrowser();});after(async()=>{await browser?.close();});
 // Each field's description names the displayed value it should copy.
-const byDescription=()=>engine(q=>c=>c?.value===/COPY\(([^)]*)\)/.exec(q.instructions)?.[1]);
+const byDescription=()=>engine((q,request)=>extractionCandidates(q,request).find(([,c])=>c?.value===/COPY\(([^)]*)\)/.exec(q.instructions)?.[1])?.[0]??'__none__');
 async function extract(t,html,schema){
   const page=await browser.newPage();await page.setContent(html);
   const core=new JevBrowser({page,engine:byDescription()});t.after(async()=>{await core.close();await page.close();});

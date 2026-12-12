@@ -3,7 +3,7 @@ import { describe, test } from 'node:test';
 import { z } from 'zod';
 import { JevBrowser } from '../dist/index.js';
 import { parseTrace, replayTrace } from '../dist/trace.js';
-import { engine, fixtureBrowser, httpServer } from './helpers.mjs';
+import { engine, extractionCandidates, fixtureBrowser, httpServer } from './helpers.mjs';
 
 function makeSinglePageHtml() {
   return `<!doctype html>
@@ -147,7 +147,7 @@ describe('@tontoko/jev-browser/trace offline local browser replay', () => {
     try {
       browser = await fixtureBrowser();
       const page = await browser.newPage();
-      const deterministicEngine = engine(question => {
+      const deterministicEngine = engine((question, request) => {
         const entries = Object.entries(question.criteria);
         const prompt = String(question.instructions ?? '');
         if (/Increment/i.test(prompt)) {
@@ -158,7 +158,7 @@ describe('@tontoko/jev-browser/trace offline local browser replay', () => {
           const hit = entries.find(([, c]) => c?.kind === 'click' && c?.target?.name === 'Save Note');
           if (hit) return hit[0];
         }
-        const extractMatch = entries.find(([, c]) => c && typeof c === 'object' && c.value === 'release-ready');
+        const extractMatch = extractionCandidates(question, request).find(([, c]) => c && typeof c === 'object' && c.value === 'release-ready');
         if (extractMatch) return extractMatch[0];
         return entries[0]?.[0] ?? '__none__';
       });

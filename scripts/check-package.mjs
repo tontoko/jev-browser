@@ -79,8 +79,9 @@ try {
     const browser = await chromium.launch({ headless: true });
     const page = await browser.newPage();
     const engine = { async decide(request) {
+      const sources = new Map((request.state?.sources ?? []).map(source => [source.id, source]));
       const answers = Object.fromEntries(Object.entries(request.questions).map(([key, question]) => {
-        const choice = Object.entries(question.criteria).find(([, c]) => c?.kind === 'click' || c?.value === 'Saved')?.[0] ?? '__none__';
+        const choice = Object.entries(question.criteria).find(([, c]) => c?.kind === 'click' || (c?.value ?? sources.get(c?.sourceId)?.text) === 'Saved')?.[0] ?? '__none__';
         return [key, { choice, confidence: 1 }];
       })); return { answers, model: 'deterministic-package-test' };
     } };

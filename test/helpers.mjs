@@ -40,3 +40,27 @@ export function semanticCandidates(question, request) {
   const sources=new Map((request.state?.page?.sources??[]).map(source=>[source.id,source]));
   return Object.entries(question.criteria).map(([id,candidate])=>[id,sources.get(candidate?.sourceId)??candidate]);
 }
+
+export function extractionContext(question, request) {
+  const key = /Use only state\.contexts\.(g\d+)/.exec(question.instructions ?? '')?.[1];
+  return key ? request.state?.contexts?.[key] : request.state;
+}
+
+export function extractionCandidates(question, request) {
+  const context = extractionContext(question, request);
+  const sources = new Map((context?.sources ?? []).map(source => [source.id, source]));
+  const records = new Map((context?.records ?? []).map(record => [record.id, record]));
+  return Object.entries(question.criteria).map(([id, candidate]) => {
+    if (candidate && typeof candidate === 'object') {
+      if ('sourceId' in candidate) {
+        const source = sources.get(candidate.sourceId);
+        return [id, source ? { ...source, ...candidate, value: Object.hasOwn(candidate, 'value') ? candidate.value : source.text } : candidate];
+      }
+      if ('recordId' in candidate) {
+        const record = records.get(candidate.recordId);
+        return [id, record ? { ...candidate, record: record.context } : candidate];
+      }
+    }
+    return [id, candidate];
+  });
+}

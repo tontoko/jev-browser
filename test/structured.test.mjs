@@ -2,7 +2,7 @@ import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { z } from 'zod';
 import { JevBrowser } from '../dist/index.js';
-import { fixtureBrowser, engine } from './helpers.mjs';
+import { fixtureBrowser, engine, extractionCandidates } from './helpers.mjs';
 let browser;
 before(async () => { browser = await fixtureBrowser(); });
 after(async () => { await browser?.close(); });
@@ -13,9 +13,13 @@ async function fixture(t, html, decider) {
 }
 function recordsEngine(only) {
   return engine((q, req) => {
-    if ('include' in q.criteria) return only && !q.criteria.include.record.includes(only) ? 'exclude' : 'include';
+    const candidates = extractionCandidates(q, req);
+    if ('include' in q.criteria) {
+      const include = candidates.find(([id]) => id === 'include')?.[1];
+      return only && !include?.record?.includes(only) ? 'exclude' : 'include';
+    }
     const kind = q.instructions.includes('"amount"') ? 'number' : 'string';
-    return c => c && typeof c.value === kind && (kind === 'number' || ['Alice', 'Bob', 'Invoice A'].includes(c.value));
+    return candidates.find(([, c]) => c && typeof c === 'object' && typeof c.value === kind && (kind === 'number' || ['Alice', 'Bob', 'Invoice A'].includes(c.value)))?.[0] ?? '__none__';
   });
 }
 test('nested SDK objects copy observed values with dotted evidence paths', async t => {
@@ -48,7 +52,7 @@ test('scalar root schemas are grounded just like object fields', async t => {
   assert.equal(r.data, 'Invoice A'); assert.equal(r.evidence.value.text, 'Invoice A');
 });
 test('link destinations are available as attributed observed evidence', async t => {
-  const { core } = await fixture(t, '<a href="https://example.invalid/lesson/42">Lesson details</a>', engine(() => c => c?.value === 'https://example.invalid/lesson/42'));
+  const { core } = await fixture(t, '<a href="https://example.invalid/lesson/42">Lesson details</a>', engine((q, req) => extractionCandidates(q, req).find(([, c]) => c?.value === 'https://example.invalid/lesson/42')?.[0] ?? '__none__'));
   const r = await core.extract('Read the lesson link URL', z.object({ url: z.url() }));
   assert.equal(r.data.url, 'https://example.invalid/lesson/42');
   assert.equal(r.evidence.url.attribute, 'href');
