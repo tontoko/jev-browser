@@ -15,7 +15,7 @@ export interface NativeBrowserConfig {
 type Target = Locator | ElementHandle<Element>;
 export interface NativeHost {
   page(): Page;
-  select(page: Page): Promise<void>;
+  select(page: Page, options?: { created?: boolean }): Promise<void>;
   resolve(target: string, frame?: number): Promise<Target>;
   validateURL(url: string): Promise<string>;
 }

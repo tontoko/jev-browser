@@ -38,8 +38,27 @@ import {
   type View,
 } from './shared.js';
 
+export interface PageSelectionGuard {
+  assertCanSelect(page: Page): void;
+  onPageCreated?(page: Page): void;
+}
+
 const pageLeases = new WeakMap<Page, object>();
 const externalPages = new WeakSet<Page>();
+const pageSelectionGuards = new WeakMap<object, PageSelectionGuard>();
+
+export function setPageSelectionGuard(owner: object, guard: PageSelectionGuard | undefined): void {
+  if (guard) pageSelectionGuards.set(owner, guard);
+  else pageSelectionGuards.delete(owner);
+}
+
+export function assertPageSelectionAllowed(owner: object, page: Page): void {
+  pageSelectionGuards.get(owner)?.assertCanSelect(page);
+}
+
+export function notifyPageCreated(owner: object, page: Page): void {
+  pageSelectionGuards.get(owner)?.onPageCreated?.(page);
+}
 
 export function markExternalPage(page: Page): void {
   externalPages.add(page);
