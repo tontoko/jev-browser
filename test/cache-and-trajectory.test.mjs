@@ -437,3 +437,83 @@ test('stale cached trajectory missing a supplied input path cannot verify comple
   assert.ok(counter.calls > callsBefore, 'Missing supplied input must fall back to runGoal');
   assert.deepEqual(warm.inputs, [{ path: '/student', applied: true, readback: false }]);
 });
+
+test('canonical normalization replays across numeric routes/tracking params/whitespace, guards quoted act() bindings, and aborts on pageFingerprint mismatch', async t => {
+  const server = createServer((req, res) => {
+    const reqUrl = new URL(req.url, 'http://127.0.0.1');
+    res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+    if (reqUrl.pathname === '/customers/9999/edit') {
+      res.end(`<!doctype html><html><body><h1>Customer Locked</h1><button id="save" onclick="document.getElementById('out').textContent='WRONG_CLICK'">Save</button><button id="back" onclick="document.getElementById('out').textContent='BACK'">Back</button><p id="out"></p></body></html>`);
+      return;
+    }
+    res.end(`<!doctype html><html><body><h1>Edit Customer</h1><form id="f"><label>Student name <input name="student" type="text" required></label><button type="submit">Save</button><button type="button" id="del">Delete</button></form><p id="out"></p><script>document.getElementById('f').onsubmit=e=>{e.preventDefault();document.getElementById('out').textContent='SAVED:'+new FormData(e.target).get('student');};document.getElementById('del').onclick=()=>{document.getElementById('out').textContent='DELETED';};</script></body></html>`);
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  const origin = `http://127.0.0.1:${server.address().port}`;
+  let llmCalls = 0;
+  const decider = {
+    async decide(request, opts) {
+      llmCalls++;
+      return engine((q, r, id) => {
+        if (id.startsWith('bind_')) return r.state.page.elements.find(e => e.name === 'Student name')?.id ?? '__none__';
+        if (id.startsWith('effect_')) return r.state.actions?.[id.slice(7)]?.kind === 'click' ? 'commit' : 'advance';
+        if (id === 'action') {
+          const task = String(r.state.task ?? '');
+          if (task.includes('Fill "')) return c => c?.kind === 'fill';
+          if (task.includes('Delete')) return c => c?.kind === 'click' && c?.target?.name === 'Delete';
+          if (r.state.page.texts.some(x => x.text === 'Customer Locked')) return c => c?.kind === 'click' && c?.target?.name === 'Back';
+          return c => c?.kind === 'click' && c?.target?.name === 'Save';
+        }
+        return '__none__';
+      }).decide(request, opts);
+    },
+  };
+  const store = new MemoryTrajectoryStore();
+  const page = await browser.newPage();
+  const core = new JevBrowser({ page, engine: decider });
+  t.after(async () => { await core.close(); await page.close(); });
+
+  // 1. Numeric route + tracking params + whitespace -> zero LLM calls on warm run()
+  await page.goto(`${origin}/customers/1042/edit?utm_source=email&fbclid=abc&tab=info`);
+  const run1 = await core.run('Fill  the student name and submit.', {
+    values: { student: 'Alice' }, trajectory: store,
+    until: async p => (await p.locator('#out').textContent()) === 'SAVED:Alice', settleTimeoutMs: 500, timeoutMs: 8000,
+  });
+  assert.equal(run1.status, 'complete');
+  assert.equal(run1.replay?.hit, false);
+  const callsAfterRun1 = llmCalls;
+  await page.goto(`${origin}/customers/9876/edit?gclid=xyz&mc_cid=123&mc_eid=456&tab=info`);
+  const run2 = await core.run('  Fill the student name and submit. ', {
+    values: { student: 'Bob' }, trajectory: store,
+    until: async p => (await p.locator('#out').textContent()) === 'SAVED:Bob', settleTimeoutMs: 500, timeoutMs: 8000,
+  });
+  assert.equal(run2.status, 'complete');
+  assert.equal(run2.replay?.hit, true);
+  assert.equal(llmCalls, callsAfterRun1, 'Warm run across numeric route, tracking params, and whitespace must use zero LLM calls');
+
+  // 2. Quoted fill act() replays with zero LLM calls; quoted label clicks never collide
+  const actStore = new MemoryTrajectoryStore();
+  await page.goto(`${origin}/customers/1042/edit`);
+  const callsBeforeFill = llmCalls;
+  await core.act('Fill "Alice" into Student name', { trajectory: actStore, timeoutMs: 8000 });
+  assert.equal(await page.locator('input[name="student"]').inputValue(), 'Alice');
+  assert.equal(llmCalls, callsBeforeFill + 1);
+  await page.goto(`${origin}/customers/9876/edit`);
+  await core.act('Fill "Bob" into Student name', { trajectory: actStore, timeoutMs: 8000 });
+  assert.equal(await page.locator('input[name="student"]').inputValue(), 'Bob');
+  assert.equal(llmCalls, callsBeforeFill + 1, 'Quoted fill act() must replay with zero LLM calls');
+  await core.act('Click "Save"', { trajectory: actStore, timeoutMs: 8000 });
+  assert.equal(await page.locator('#out').textContent(), 'SAVED:Bob');
+  const callsAfterSave = llmCalls;
+  await core.act('Click "Delete"', { trajectory: actStore, timeoutMs: 8000 });
+  assert.equal(await page.locator('#out').textContent(), 'DELETED', 'Click "Delete" must never replay Click "Save"');
+  assert.equal(llmCalls, callsAfterSave + 1);
+
+  // 3. Same numeric route rendering a different page state aborts before clicking via pageFingerprint mismatch
+  const callsBeforeMismatch = llmCalls;
+  await page.goto(`${origin}/customers/9999/edit`);
+  await core.act('Click "Save"', { trajectory: actStore, timeoutMs: 8000 });
+  assert.equal(await page.locator('#out').textContent(), 'BACK', 'Fingerprint mismatch must abort replay before clicking Save and fall back to LLM');
+  assert.ok(llmCalls > callsBeforeMismatch);
+});

@@ -2,10 +2,17 @@ import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { inputBindings } from './actions.js';
 import { flattenInputs, inputAction } from './bindings.js';
-import { normalizeTextForCache, normalizeURLForCache, normalizedCacheKey, type CacheNormalizeOptions } from './cache-key.js';
+import { normalizeTextForCache, normalizeURLForCache, type CacheNormalizeOptions } from './cache-key.js';
 import { redactString } from './redact.js';
 import type { Captured } from './observation.js';
 import type { ActionKind, ActionPlan, ActResult, ElementInfo, GroundedAction, RunHostLike, RunOptions, RunResult, RunVerification, Snapshot } from './types.js';
+import {
+  actTrajectoryKeyFor,
+  canonicalizeInstructionForTrajectory,
+  isQuotedBoundStep,
+  pageFingerprint,
+  trajectoryKeyFor,
+} from './trajectory/key.js';
 import { formatLocatorPatch, repairStepTarget, type HealEvent, type TrajectoryRepairOptions } from './trajectory/repair.js';
 import {
   MemoryTrajectoryStore,
@@ -17,6 +24,11 @@ import {
 
 export {
   MemoryTrajectoryStore,
+  actTrajectoryKeyFor,
+  canonicalizeInstructionForTrajectory,
+  isQuotedBoundStep,
+  pageFingerprint,
+  trajectoryKeyFor,
   type HealEvent,
   type SemanticLocatorSpec,
   type TrajectoryRecord,
@@ -25,63 +37,23 @@ export {
   type TrajectoryStore,
 };
 
-export function pageFingerprint(snapshot: Snapshot, normalizeOptions?: CacheNormalizeOptions): string {
-  const route = normalizeURLForCache(snapshot.url, normalizeOptions);
-  const headings = snapshot.texts
-    .filter(t => t.role === 'heading')
-    .slice(0, 8)
-    .map(t => normalizeTextForCache(t.text, normalizeOptions));
-  const fields = [...new Set(snapshot.elements.map(e => e.fieldName).filter((n): n is string => Boolean(n)))].sort().slice(0, 24);
-  return normalizedCacheKey({ route, headings, fields }, normalizeOptions);
-}
-
-export function actTrajectoryKeyFor(
-  instruction: string,
-  startURL: string,
-  valueKeys: string[],
-  normalizeOptions?: CacheNormalizeOptions,
-): string {
-  return normalizedCacheKey(
-    {
-      kind: 'act',
-      instruction: normalizeTextForCache(instruction, normalizeOptions),
-      startRoute: normalizeURLForCache(startURL, normalizeOptions),
-      valueKeys: [...valueKeys].sort(),
-    },
-    normalizeOptions,
-  );
-}
-
-export function trajectoryKeyFor(
-  instruction: string,
-  startURL: string,
-  options: RunOptions,
-  normalizeOptions?: CacheNormalizeOptions,
-): string {
-  const inputPaths = options.values ? flattenInputs(options.values).map(i => i.path) : [];
-  return normalizedCacheKey(
-    {
-      instruction: normalizeTextForCache(instruction, normalizeOptions),
-      startRoute: normalizeURLForCache(startURL, normalizeOptions),
-      inputPaths,
-    },
-    normalizeOptions,
-  );
-}
-
 export function extractTrajectory(
   key: string,
   instruction: string,
   startURL: string,
   steps: ActResult[],
   normalizeOptions?: CacheNormalizeOptions,
+  stepSnapshots?: ReadonlyMap<string, Snapshot>,
 ): TrajectoryRecord {
   const recorded: TrajectoryStep[] = [];
   for (const step of steps) {
     const action = step.plan.action;
     const target = action.target;
+    const snapshot = stepSnapshots?.get(step.plan.snapshotId);
+    const fingerprint = snapshot ? pageFingerprint(snapshot, normalizeOptions) : undefined;
     recorded.push({
       route: normalizeURLForCache(step.url, normalizeOptions),
+      ...(fingerprint ? { fingerprint } : {}),
       kind: action.kind,
       ...(target
         ? {
@@ -253,7 +225,8 @@ export async function attemptTrajectoryReplay(
       // Fast-path: reuse previous snapshot across consecutive form-input steps on the same route (10 fields -> 1 DOM scan).
       if (reusableCapture && step.locator && formInputKinds.has(step.kind)) {
         const cachedRoute = normalizeURLForCache(reusableCapture.data.url, normalizeOptions);
-        if (!step.route || cachedRoute === step.route) {
+        const cachedFingerprintMatches = !step.fingerprint || pageFingerprint(reusableCapture.data, normalizeOptions) === step.fingerprint;
+        if ((!step.route || cachedRoute === step.route) && cachedFingerprintMatches) {
           const hit = matchSemanticElement(reusableCapture.data, step.locator, normalizeOptions);
           if (hit) {
             captured = reusableCapture;
@@ -267,10 +240,12 @@ export async function attemptTrajectoryReplay(
           host.operation().signal.throwIfAborted();
           captured = await host.capture();
           captures.add(captured);
-          if (!step.locator) break;
           const currentRoute = normalizeURLForCache(captured.data.url, normalizeOptions);
           const routeMatches = !step.route || currentRoute === step.route;
-          if (routeMatches) {
+          const fingerprintMatches = !step.fingerprint || pageFingerprint(captured.data, normalizeOptions) === step.fingerprint;
+          if (!step.locator) {
+            if (fingerprintMatches) break;
+          } else if (routeMatches && fingerprintMatches) {
             target = matchSemanticElement(captured.data, step.locator, normalizeOptions);
             if (target) break;
           }
@@ -281,6 +256,9 @@ export async function attemptTrajectoryReplay(
       }
 
       if (!captured) return fail(i);
+      if (step.fingerprint && pageFingerprint(captured.data, normalizeOptions) !== step.fingerprint) {
+        return fail(i);
+      }
       let stepConfidence = 1;
       let stepModel = 'trajectory-replay';
       if (step.locator && !target && repair?.engine) {
