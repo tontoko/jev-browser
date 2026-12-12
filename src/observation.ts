@@ -420,3 +420,36 @@ export async function semanticWithinScope(ref:{frame:Frame;handle:ElementHandle<
     return await ref.handle.evaluate(check,roots);
   }finally{await Promise.allSettled(roots.map(root=>root.dispose()));}
 }
+
+/** Run a JevDOM expression in a frame, ensuring the bundle is installed and skipping detached child frames. */
+export async function runJevDomInFrame<R>(
+  page: Page,
+  frame: Frame,
+  expression: string,
+  arg?: unknown,
+  signal?: AbortSignal,
+): Promise<R | undefined> {
+  signal?.throwIfAborted();
+  if (frame !== page.mainFrame() && frame.isDetached()) return undefined;
+  try {
+    const frameURL = frame.url();
+    if (installedFrames.get(frame) !== frameURL) await ensureDom(frame);
+    const call = domCallOrNull<{ ok: true; value: R } | null>('arg', `return { ok: true, value: (${expression}) };`);
+    let result = await frame.evaluate(call, arg);
+    if (result === null) {
+      await installDom(frame);
+      result = await frame.evaluate(call, arg);
+    }
+    return result?.value;
+  } catch (error) {
+    signal?.throwIfAborted();
+    if (
+      frame !== page.mainFrame() &&
+      (frame.isDetached() ||
+        (error instanceof Error && (detachedFrame.test(error.message) || /Execution context was destroyed/.test(error.message))))
+    ) {
+      return undefined;
+    }
+    throw error;
+  }
+}

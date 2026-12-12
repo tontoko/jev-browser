@@ -1,8 +1,9 @@
 import { createHash } from 'node:crypto';
 import type { Page } from 'playwright-core';
+import type { FrameActiveElement, FrameContentResult, FrameDiagnosticsResult } from '../dom-inspect.js';
 import { BrowserError } from '../errors.js';
 import type { NativeCommand } from '../native-schemas.js';
-import { publicURL, type Captured } from '../observation.js';
+import { publicURL, runJevDomInFrame, type Captured } from '../observation.js';
 import { runPerfAudit, type PerfAuditOptions, type PerfAuditResult } from '../perf-audit.js';
 import type {
   DiagnoseResult,
@@ -65,37 +66,57 @@ export async function captureAnnotatedScreenshot(
   let annotations: Array<{ index: number; ref: string; role: string; name: string }> | undefined;
   if (annotate) {
     const snap = await host.snapshot(options);
+    const fullPage = Boolean(nativeArgs.fullPage);
+    const viewport = await host.page().evaluate(() => ({
+      width: window.innerWidth,
+      height: window.innerHeight,
+      scrollX: window.scrollX,
+      scrollY: window.scrollY,
+    }));
     const boxes: Array<{ index: number; ref: string; role: string; name: string; x: number; y: number }> = [];
     let idx = 1;
     for (const el of snap.elements) {
-      if (el.frame !== 0 || boxes.length >= 60) continue;
+      if (boxes.length >= 60) break;
       const entry = host.snapshotCapture()?.refs.get(el.id);
       if (!entry) continue;
       const box = await entry.handle.boundingBox().catch(() => null);
       if (!box || box.width < 2 || box.height < 2) continue;
+      if (!fullPage) {
+        if (box.x + box.width <= 0 || box.y + box.height <= 0 || box.x >= viewport.width || box.y >= viewport.height) continue;
+      } else if (box.x + viewport.scrollX + box.width <= 0 || box.y + viewport.scrollY + box.height <= 0) {
+        continue;
+      }
+      const x = Math.max(0, Math.round(fullPage ? box.x + viewport.scrollX : box.x));
+      const y = Math.max(0, Math.round(fullPage ? box.y + viewport.scrollY : box.y));
       boxes.push({
         index: idx++,
         ref: el.id,
         role: el.role,
         name: el.name.slice(0, 80),
-        x: Math.max(0, Math.round(box.x)),
-        y: Math.max(0, Math.round(box.y)),
+        x,
+        y,
       });
     }
     annotations = boxes.map(({ index, ref, role, name }) => ({ index, ref, role, name }));
-    await host.page().evaluate(items => {
-      document.getElementById('__jev_som_overlay')?.remove();
-      const root = document.createElement('div');
-      root.id = '__jev_som_overlay';
-      root.style.cssText = 'position:fixed;inset:0;pointer-events:none;z-index:2147483647;';
-      for (const item of items) {
-        const badge = document.createElement('div');
-        badge.textContent = String(item.index);
-        badge.style.cssText = `position:fixed;left:${item.x}px;top:${item.y}px;background:#111;color:#ffd43b;border:1px solid #ffd43b;font:700 11px/1.2 monospace;padding:1px 4px;border-radius:3px;box-shadow:0 1px 3px rgba(0,0,0,.45);`;
-        root.appendChild(badge);
-      }
-      document.documentElement.appendChild(root);
-    }, boxes);
+    await host.page().evaluate(
+      ({ items, full }) => {
+        document.getElementById('__jev_som_overlay')?.remove();
+        const root = document.createElement('div');
+        root.id = '__jev_som_overlay';
+        const pos = full ? 'absolute' : 'fixed';
+        root.style.cssText = full
+          ? 'position:absolute;left:0;top:0;width:100%;height:100%;pointer-events:none;z-index:2147483647;'
+          : 'position:fixed;inset:0;pointer-events:none;z-index:2147483647;';
+        for (const item of items) {
+          const badge = document.createElement('div');
+          badge.textContent = String(item.index);
+          badge.style.cssText = `position:${pos};left:${item.x}px;top:${item.y}px;background:#111;color:#ffd43b;border:1px solid #ffd43b;font:700 11px/1.2 monospace;padding:1px 4px;border-radius:3px;box-shadow:0 1px 3px rgba(0,0,0,.45);`;
+          root.appendChild(badge);
+        }
+        document.documentElement.appendChild(root);
+      },
+      { items: boxes, full: fullPage },
+    );
   }
   try {
     const shot = await host.native({ command: 'take_screenshot', ...nativeArgs }, options);
@@ -119,51 +140,29 @@ export async function captureAnnotatedScreenshot(
 }
 
 export async function extractPageContent(page: Page, maxChars: number): Promise<ReadPageResult> {
-  const extracted = await page.evaluate(limit => {
-    const root = document.querySelector('main, article, [role=main]') ?? document.body;
-    const skip = new Set(['NAV', 'HEADER', 'FOOTER', 'ASIDE', 'SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE', 'SVG']);
-    const headings = Array.from(document.querySelectorAll('h1, h2, h3'))
-      .map(h => (h.textContent || '').replace(/\s+/g, ' ').trim())
-      .filter(Boolean)
-      .slice(0, 20);
-    const parts: string[] = [];
-    const walk = (node: Node) => {
-      if (node.nodeType === Node.TEXT_NODE) {
-        const t = (node.textContent || '').replace(/\s+/g, ' ').trim();
-        if (t) parts.push(t);
-        return;
-      }
-      if (node.nodeType !== Node.ELEMENT_NODE) return;
-      const el = node as Element;
-      if (skip.has(el.tagName)) return;
-      const style = window.getComputedStyle(el);
-      if (style.display === 'none' || style.visibility === 'hidden') return;
-      if (/^H[1-6]$/.test(el.tagName)) {
-        const level = Number(el.tagName[1]);
-        const headingText = (el.textContent || '').replace(/\s+/g, ' ').trim();
-        if (headingText) parts.push(`\n${'#'.repeat(level)} ${headingText}\n`);
-        return;
-      }
-      for (const child of Array.from(el.childNodes)) walk(child);
-      if (['P', 'DIV', 'LI', 'TR', 'SECTION', 'ARTICLE', 'BR'].includes(el.tagName)) parts.push('\n');
-    };
-    if (root) walk(root);
-    const raw = parts
-      .join(' ')
-      .replace(/[ \t]+\n/g, '\n')
-      .replace(/\n{3,}/g, '\n\n')
-      .replace(/[ \t]{2,}/g, ' ')
-      .trim();
-    const truncated = raw.length > limit;
-    return {
-      title: document.title,
-      headings,
-      text: truncated ? raw.slice(0, limit) : raw,
-      length: raw.length,
-      truncated,
-    };
-  }, maxChars);
-  return { url: publicURL(page.url()), ...extracted };
+  const headings: string[] = [];
+  const textSegments: string[] = [];
+  let title = '';
+  const mainFrame = page.mainFrame();
+  for (const frame of page.frames()) {
+    const content = await runJevDomInFrame<FrameContentResult>(page, frame, 'JevDOM.readFrameContent()');
+    if (!content) continue;
+    if (frame === mainFrame) title = content.title;
+    for (const heading of content.headings) {
+      if (headings.length < 20) headings.push(heading);
+    }
+    if (content.text) textSegments.push(content.text);
+  }
+  const raw = textSegments.join('\n\n').trim();
+  const truncated = raw.length > maxChars;
+  return {
+    url: publicURL(page.url()),
+    title,
+    headings,
+    text: truncated ? raw.slice(0, maxChars) : raw,
+    length: raw.length,
+    truncated,
+  };
 }
 
 export async function executeWebMcp(
@@ -246,44 +245,61 @@ export async function runPerfAuditOp(
 }
 
 async function collectDomDiagnostics(page: Page) {
-  const frames = page.frames().length;
-  const stats = await page.evaluate(() => {
-    const dialogs = Array.from(document.querySelectorAll('dialog[open], [role=dialog], [role=alertdialog], [aria-modal=true]')).filter(el => {
-      const style = window.getComputedStyle(el);
-      return style.display !== 'none' && style.visibility !== 'hidden' && style.opacity !== '0';
-    });
-    const modals = dialogs
-      .slice(0, 5)
-      .map(el => (el.getAttribute('aria-label') || el.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 140))
-      .filter(Boolean);
-    const headings = Array.from(document.querySelectorAll('h1, h2, h3'))
-      .map(h => (h.textContent || '').replace(/\s+/g, ' ').trim())
-      .filter(Boolean)
-      .slice(0, 10);
-    const ae = document.activeElement;
-    const activeElement =
-      ae && ae !== document.body
-        ? {
-            tag: ae.tagName.toLowerCase(),
-            id: ae.id || '',
-            role: ae.getAttribute('role') || '',
-            name: (ae.getAttribute('aria-label') || (ae as HTMLInputElement).name || '').slice(0, 80),
-          }
-        : null;
-    return {
-      readyState: document.readyState,
-      forms: document.forms.length,
-      inputs: document.querySelectorAll('input, textarea, select').length,
-      buttons: document.querySelectorAll('button, [role=button], input[type=submit], input[type=button]').length,
-      links: document.querySelectorAll('a[href]').length,
-      iframes: document.querySelectorAll('iframe').length,
-      dialogs: dialogs.length,
-      modals,
-      headings,
-      activeElement,
-    };
-  });
-  return { frames, ...stats };
+  const pageFrames = page.frames();
+  const mainFrame = page.mainFrame();
+  let readyState = 'complete';
+  let forms = 0;
+  let inputs = 0;
+  let buttons = 0;
+  let links = 0;
+  let iframes = 0;
+  let dialogs = 0;
+  const modals: string[] = [];
+  const headings: string[] = [];
+  let mainActive: FrameActiveElement | null = null;
+  let focusedChildActive: FrameActiveElement | null = null;
+  let fallbackChildActive: FrameActiveElement | null = null;
+
+  for (const frame of pageFrames) {
+    const stats = await runJevDomInFrame<FrameDiagnosticsResult>(page, frame, 'JevDOM.diagnoseFrame()');
+    if (!stats) continue;
+    if (frame === mainFrame) {
+      readyState = stats.readyState;
+      mainActive = stats.activeElement;
+    } else if (stats.activeElement && stats.activeElement.tag !== 'iframe') {
+      if (stats.hasFocus) focusedChildActive = stats.activeElement;
+      fallbackChildActive = stats.activeElement;
+    }
+    forms += stats.forms;
+    inputs += stats.inputs;
+    buttons += stats.buttons;
+    links += stats.links;
+    iframes += stats.iframes;
+    dialogs += stats.dialogs;
+    for (const modal of stats.modals) {
+      if (modals.length < 5) modals.push(modal);
+    }
+    for (const heading of stats.headings) {
+      if (headings.length < 10) headings.push(heading);
+    }
+  }
+
+  const activeElement =
+    mainActive?.tag === 'iframe' ? (focusedChildActive ?? fallbackChildActive ?? mainActive) : mainActive;
+
+  return {
+    frames: pageFrames.length,
+    readyState,
+    forms,
+    inputs,
+    buttons,
+    links,
+    iframes,
+    dialogs,
+    modals,
+    headings,
+    activeElement,
+  };
 }
 
 export async function buildDiagnoseResult(
