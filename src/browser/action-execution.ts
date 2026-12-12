@@ -8,6 +8,7 @@ import {
   modelTexts,
   resolveSelectChoice,
 } from '../actions.js';
+import { filterPrivateValues } from '../bindings.js';
 import {
   DECISION_REQUEST_BYTES,
   decisionRequestBytes,
@@ -16,6 +17,7 @@ import {
   type DecisionState,
 } from '../decision.js';
 import { BrowserError, diagnostic, obscuredTarget } from '../errors.js';
+import { attachValidationProbe, collectValidationProbe } from '../form-validation.js';
 import type { NativeBrowser } from '../native.js';
 import { parseNative, type NativeCommand } from '../native-schemas.js';
 import {
@@ -89,6 +91,7 @@ export async function chooseActionOp(
     if (allowDone) {
       criteria.__done__ = 'The goal appears already fulfilled by visible evidence. This is only a model opinion, not a verified assertion.';
     }
+    const redactElements = options.values ? filterPrivateValues(options.values) : <T>(data: T) => data;
     const request: DecisionRequest = {
       state: json({
         task: instruction,
@@ -96,7 +99,7 @@ export async function chooseActionOp(
           url: observed.data.url,
           title: observed.data.title,
           texts: modelTexts(observed.data.texts),
-          elements: observed.data.elements.map(modelElement),
+          elements: redactElements(observed.data.elements.map(modelElement)),
         },
         inputs,
         history,
@@ -234,6 +237,10 @@ export async function executeCapturedOp(
   }
   operation.effect = true;
   started();
+  const shouldProbeValidation = Boolean(
+    ref && (action.kind === 'click' || (action.kind === 'press' && action.key === 'Enter')),
+  );
+  const probeKey = shouldProbeValidation ? await attachValidationProbe(ref!).catch(() => null) : null;
   try {
     const outcome =
       action.kind === 'dialog'
@@ -254,7 +261,20 @@ export async function executeCapturedOp(
         url: publicURL(host.page().url()),
       };
     }
+    if (probeKey) {
+      const errors = await collectValidationProbe(ref!.frame, probeKey);
+      if (errors.length > 0) {
+        const filter = filterPrivateValues(values);
+        return filter({
+          status: 'validation-blocked',
+          plan: structuredClone(plan),
+          url: publicURL(host.page().url()),
+          validationErrors: errors,
+        });
+      }
+    }
   } catch (error) {
+    if (probeKey) await collectValidationProbe(ref!.frame, probeKey).catch(() => []);
     const cancelled = operation.signal.aborted && (operation.signal.reason as Error | undefined)?.name !== 'TimeoutError';
     const obscured = obscuredTarget(error);
     if (obscured && !cancelled) throw obscured;

@@ -389,11 +389,13 @@ test('single-step act() trajectory replay succeeds with zero LLM calls without u
   t.after(async () => { await core.close(); await page.close(); });
 
   await page.goto(url);
+  await page.fill('input[name="student"]', 'Alice');
   const act1 = await core.act('Click Save booking', { trajectory: store, timeoutMs: 8000 });
   assert.equal(act1.status, 'executed');
   assert.equal(llmCalls, 1);
 
   await page.goto(url);
+  await page.fill('input[name="student"]', 'Bob');
   const act2 = await core.act('Click Save booking', { trajectory: store, timeoutMs: 8000 });
   assert.equal(act2.status, 'executed');
   assert.equal(llmCalls, 1, 'Second act() must replay with zero LLM calls');

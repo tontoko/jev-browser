@@ -8,6 +8,44 @@ function inert(el: Element): boolean {
   return root instanceof ShadowRoot && inert(root.host);
 }
 const visible = (el: Element) => !inert(el) && !isInaccessible(el) && el.getClientRects().length > 0;
+const isDisabled = (el: Element): boolean => el.matches(':disabled,[aria-disabled="true"]');
+type ValidatableElement = HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement;
+const isValidatable = (el: Element): el is ValidatableElement =>
+  el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement || el instanceof HTMLSelectElement;
+const isAriaInvalid = (el: Element): boolean => {
+  const value = el.getAttribute('aria-invalid');
+  return value !== null && value !== '' && value !== 'false';
+};
+const isNativeInvalid = (el: Element): boolean => isValidatable(el) && el.willValidate && !el.validity.valid;
+const MAX_VALIDATION_MESSAGE_LEN = 240;
+const MAX_PATTERN_LEN = 160;
+const MAX_BOUND_LEN = 64;
+function resolveErrorMessage(el: Element): string | undefined {
+  const ids = (el.getAttribute('aria-errormessage') ?? '').split(/\s+/).filter(Boolean);
+  if (!ids.length) return undefined;
+  const root = el.getRootNode() as Document | ShadowRoot;
+  if (typeof root.getElementById !== 'function') return undefined;
+  const parts: string[] = [];
+  for (const id of ids) {
+    const node = root.getElementById(id);
+    if (!node || !visible(node)) continue;
+    const text = normalize((node as HTMLElement).innerText ?? node.textContent);
+    if (text) parts.push(text);
+  }
+  const joined = normalize(parts.join(' ')).slice(0, MAX_VALIDATION_MESSAGE_LEN);
+  return joined || undefined;
+}
+function readConstraints(el: Element): { pattern?: string; min?: string; max?: string } | undefined {
+  if (!(el instanceof HTMLInputElement)) return undefined;
+  const pattern = el.getAttribute('pattern');
+  const min = el.getAttribute('min');
+  const max = el.getAttribute('max');
+  const out: { pattern?: string; min?: string; max?: string } = {};
+  if (pattern) out.pattern = pattern.slice(0, MAX_PATTERN_LEN);
+  if (min) out.min = min.slice(0, MAX_BOUND_LEN);
+  if (max) out.max = max.slice(0, MAX_BOUND_LEN);
+  return Object.keys(out).length ? out : undefined;
+}
 const editableHost = (el: Element) => el instanceof HTMLElement && el.isContentEditable && !(el.parentElement instanceof HTMLElement && el.parentElement.isContentEditable);
 /** Editable content and native option labels are values, not surrounding context. */
 const valueHost = (el: Element) => ['SELECT','DATALIST','OPTION','OPTGROUP','TEXTAREA','INPUT'].includes(el.tagName) || el instanceof HTMLElement && el.isContentEditable;
@@ -71,9 +109,22 @@ export function describe(el: Element) {
       formName: computeAccessibleName((el as HTMLInputElement).form!),
     } : {}),
     required: el.matches('[required],[aria-required="true"]'),
-    disabled: el.matches(':disabled,[aria-disabled="true"]'),
+    disabled: isDisabled(el),
     readOnly: el.matches('[readonly],[aria-readonly="true"]'),
     fillable: isFillable(el),
+    ...(() => {
+      const nativeInvalid = isNativeInvalid(el);
+      const invalid = nativeInvalid || isAriaInvalid(el);
+      const validationMessage = nativeInvalid ? normalize((el as ValidatableElement).validationMessage).slice(0, MAX_VALIDATION_MESSAGE_LEN) : '';
+      const errorMessage = resolveErrorMessage(el);
+      const constraints = readConstraints(el);
+      return {
+        ...(invalid ? { invalid: true } : {}),
+        ...(validationMessage ? { validationMessage } : {}),
+        ...(errorMessage ? { errorMessage } : {}),
+        ...(constraints ? { constraints } : {}),
+      };
+    })(),
     ...(['checkbox', 'radio', 'switch'].includes(role) ? { checked: checkedState(el) } : {}),
     ...(isFillable(el)
       ? { filled: el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement ? el.value.length > 0 : normalize(el.textContent).length > 0 } : {}),
@@ -112,7 +163,30 @@ function ensureMutationTracker(): void {
     mo.observe(document.documentElement, { subtree: true, childList: true, attributes: true, characterData: true });
     document.addEventListener('input', bump, { capture: true, passive: true });
     document.addEventListener('change', bump, { capture: true, passive: true });
+    document.addEventListener('invalid', bump, { capture: true, passive: true });
   } catch { /* ignore restricted documents */ }
+}
+
+const PROGRESS_INTERACTIVE_SELECTOR = 'input,textarea,select,button,a,[role="button"],[role="combobox"],[role="option"],[role="checkbox"],[role="switch"],[contenteditable="true"]';
+const PROGRESS_CONTENT_SELECTOR = 'h1,h2,h3,[role="status"],[role="alert"],[aria-busy],article,tbody tr,[role="row"]';
+function progressEntry(el: Element): unknown[] | undefined {
+  if (el.matches(PROGRESS_INTERACTIVE_SELECTOR)) {
+    return [
+      el.tagName,
+      el.getAttribute('name'),
+      el.getAttribute('aria-label'),
+      isDisabled(el),
+      el.getAttribute('aria-invalid'),
+      isValidatable(el) ? el.validity.valid : null,
+      checkedState(el),
+      el instanceof HTMLAnchorElement ? el.href : null,
+      el instanceof HTMLSelectElement ? Array.from(el.options, o => [o.value, o.label, o.disabled, o.selected]) : (el as HTMLElement).innerText,
+    ];
+  }
+  if (el.matches(PROGRESS_CONTENT_SELECTOR)) {
+    return [el.tagName, el.getAttribute('role'), el.getAttribute('aria-busy'), (el as HTMLElement).innerText?.slice(0, 1000)];
+  }
+  return undefined;
 }
 
 export function progressChanged(previous?: string, scopedRoots?: Element[]): string | boolean {
@@ -136,10 +210,8 @@ export function progressChanged(previous?: string, scopedRoots?: Element[]): str
     if (!visible(el)) continue;
     const evidence = observedText(el,getRole(el) ?? '');
     if (evidence !== undefined) parts.push(['evidence',shortened(evidence)]);
-    if (el.matches('input,textarea,select,button,a,[role="button"],[role="combobox"],[role="option"],[role="checkbox"],[role="switch"],[contenteditable="true"]'))
-      parts.push([el.tagName,el.getAttribute('name'),el.getAttribute('aria-label'),el.matches(':disabled'),checkedState(el),el instanceof HTMLAnchorElement?el.href:null,el instanceof HTMLSelectElement ? Array.from(el.options,o=>[o.value,o.label,o.disabled,o.selected]) : (el as HTMLElement).innerText]);
-    else if (el.matches('h1,h2,h3,[role="status"],[role="alert"],[aria-busy],article,tbody tr,[role="row"]'))
-      parts.push([el.tagName,el.getAttribute('role'),el.getAttribute('aria-busy'),(el as HTMLElement).innerText?.slice(0,1000)]);
+    const entry = progressEntry(el);
+    if (entry !== undefined) parts.push(entry);
   }
   const key=JSON.stringify(parts);
   if (previous !== undefined) {
@@ -184,10 +256,8 @@ export function observe(options: { maxElements: number; maxTexts: number; maxHre
       const text = observedText(el,role);
       if (singlePassChange) {
         if (text !== undefined) changeParts.push(['evidence', shortened(text)]);
-        if (el.matches('input,textarea,select,button,a,[role="button"],[role="combobox"],[role="option"],[role="checkbox"],[role="switch"],[contenteditable="true"]'))
-          changeParts.push([el.tagName,el.getAttribute('name'),el.getAttribute('aria-label'),el.matches(':disabled'),checkedState(el),el instanceof HTMLAnchorElement?el.href:null,el instanceof HTMLSelectElement ? Array.from(el.options,o=>[o.value,o.label,o.disabled,o.selected]) : (el as HTMLElement).innerText]);
-        else if (el.matches('h1,h2,h3,[role="status"],[role="alert"],[aria-busy],article,tbody tr,[role="row"]'))
-          changeParts.push([el.tagName,el.getAttribute('role'),el.getAttribute('aria-busy'),(el as HTMLElement).innerText?.slice(0,1000)]);
+        const entry = progressEntry(el);
+        if (entry !== undefined) changeParts.push(entry);
       }
       if (text !== undefined) {
         if (displayed >= options.maxTexts) truncatedTexts = true;
@@ -223,7 +293,7 @@ export function matchingComboboxOptions(element: Element, wanted: string): Eleme
     const popup = root.getElementById(id);
     if (!popup || popup.getAttribute('role') !== 'listbox' || !visible(popup)) continue;
     for (const option of popup.querySelectorAll('[role="option"]'))
-      if (option.closest('[role="listbox"]') === popup && visible(option) && !option.matches(':disabled,[aria-disabled="true"]') && normalize(computeAccessibleName(option)) === normalize(wanted)) matches.add(option);
+      if (option.closest('[role="listbox"]') === popup && visible(option) && !isDisabled(option) && normalize(computeAccessibleName(option)) === normalize(wanted)) matches.add(option);
   }
   return [...matches];
 }

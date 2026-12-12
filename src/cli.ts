@@ -165,7 +165,7 @@ async function main(): Promise<void> {
     } else {
       const result = await execute(request!); await write({ ok: true, result });
       if ('status' in result && String(result.status) === 'healed') process.exitCode = 3;
-      else if ('status' in result && ['stopped', 'unverified', 'dialog'].includes(String(result.status))) process.exitCode = 2;
+      else if ('status' in result && ['stopped', 'unverified', 'dialog', 'validation-blocked'].includes(String(result.status))) process.exitCode = 2;
       else if ('passed' in result && result.passed === false) process.exitCode = 2;
     }
   } finally {

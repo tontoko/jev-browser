@@ -2,8 +2,8 @@ import type { ElementInfo, Snapshot, TextEvidence } from './types.js';
 
 export interface ElementChange {
   key: string;
-  before: Pick<ElementInfo, 'disabled' | 'readOnly' | 'filled' | 'checked' | 'expanded'>;
-  after: Pick<ElementInfo, 'id' | 'role' | 'name' | 'disabled' | 'readOnly' | 'filled' | 'checked' | 'expanded'>;
+  before: Pick<ElementInfo, 'disabled' | 'readOnly' | 'filled' | 'checked' | 'expanded' | 'invalid'>;
+  after: Pick<ElementInfo, 'id' | 'role' | 'name' | 'disabled' | 'readOnly' | 'filled' | 'checked' | 'expanded' | 'invalid'>;
 }
 
 export interface SnapshotDiff {
@@ -83,12 +83,30 @@ export function diffSnapshots(previous: Snapshot | undefined, current: Snapshot)
       before.readOnly !== el.readOnly ||
       before.filled !== el.filled ||
       before.checked !== el.checked ||
-      before.expanded !== el.expanded
+      before.expanded !== el.expanded ||
+      Boolean(before.invalid) !== Boolean(el.invalid)
     ) {
       changedElements.push({
         key,
-        before: { disabled: before.disabled, readOnly: before.readOnly, filled: before.filled, checked: before.checked, expanded: before.expanded },
-        after: { id: el.id, role: el.role, name: el.name, disabled: el.disabled, readOnly: el.readOnly, filled: el.filled, checked: el.checked, expanded: el.expanded },
+        before: {
+          disabled: before.disabled,
+          readOnly: before.readOnly,
+          filled: before.filled,
+          checked: before.checked,
+          expanded: before.expanded,
+          ...(before.invalid !== undefined ? { invalid: before.invalid } : {}),
+        },
+        after: {
+          id: el.id,
+          role: el.role,
+          name: el.name,
+          disabled: el.disabled,
+          readOnly: el.readOnly,
+          filled: el.filled,
+          checked: el.checked,
+          expanded: el.expanded,
+          ...(el.invalid !== undefined ? { invalid: el.invalid } : {}),
+        },
       });
     }
   }

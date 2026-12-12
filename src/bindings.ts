@@ -70,6 +70,18 @@ export function privateFilter(inputs: InputBinding[]): <T>(data: T) => T {
   return <T>(data: T) => walk(data) as T;
 }
 
+/** Redact named string values through privateFilter() outside runner input bindings (e.g. act() validation messages). */
+export function filterPrivateValues(values: Record<string, string>): <T>(data: T) => T {
+  const bindings: InputBinding[] = Object.entries(values).map(([key, value]) => ({
+    path: key,
+    label: key,
+    value,
+    applied: true,
+    readback: false,
+  }));
+  return privateFilter(bindings);
+}
+
 export const needsBinding = (input: InputBinding) => !input.checkpointed && (!input.applied || !input.ref);
 
 export function bindingQuestions(snapshot: Snapshot, inputs: InputBinding[], allowLater = false): DecisionRequest['questions'] {
@@ -163,12 +175,6 @@ export async function sameNativeForm(a: ElementRef, b: ElementRef): Promise<bool
     const form=(el as HTMLInputElement).form??el.closest('form');
     return !!form&&form===((other as HTMLInputElement).form??other.closest('form'));
   },b.handle);
-}
-export async function nativeFormValid(ref: ElementRef): Promise<boolean> {
-  return ref.handle.evaluate(el=>{
-    const form=(el as HTMLInputElement).form??el.closest('form');
-    return !!form&&Array.from(form.elements).every(control=>(!('validity' in control)||(control as HTMLInputElement).validity.valid)&&control.getAttribute('aria-invalid')!=='true');
-  });
 }
 export async function nativeFormBusy(ref: ElementRef): Promise<boolean> {
   return ref.handle.evaluate(el => {
