@@ -8,7 +8,7 @@ import { actionCandidates, actionDescription, modelElementId, inputBindings, res
 import { decideFrontier, type DecisionUsage } from './frontier.js';
 import { bindingQuestions, flattenInputs, inputAction, matchesControl, privateFilter, publicInputs, readControl, bindingAuthority, nativeFormBusy, needsBinding, sameNativeForm, type InputBinding } from './bindings.js';
 import { recordCounts, waitForRelevantChange } from './completion.js';
-import { type Captured, type ElementRef, type RegionIndex } from './observation.js';
+import { isObservedElementVisible, type Captured, type ElementRef, type RegionIndex } from './observation.js';
 import type { ActionPlan, ActResult, GoalCheckpoint, GroundedAction, OperationContext, RunEffect, RunOptions, RunResult, RunVerification, RunAssertion, RunBlocker, SelectionResolution } from './types.js';
 import { reconcileCommitted, runCommitPreCheck } from './runner/commit.js';
 import {
@@ -98,7 +98,7 @@ export async function runGoal(host: RunHost, instruction: string, options: RunOp
   }
   async function capture(purpose:'act'|'readback'='act'): Promise<Captured> {
     const current=activeRegions.get(purpose);
-    if(current&&current.url===host.page().url()&&await current.ref.handle.evaluate(el=>el.isConnected&&!el.closest('[inert],[aria-hidden="true"]')).catch(()=>false)&&await current.ref.handle.isVisible().catch(()=>false)){
+    if(current&&current.url===host.page().url()&&await isObservedElementVisible(current.ref)&&await current.ref.handle.isVisible().catch(()=>false)){
       const scoped=await host.captureRegion(current.ref);captures.add(scoped);return scoped;
     }
     activeRegions.delete(purpose);
