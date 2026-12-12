@@ -42,7 +42,7 @@ test('close force-closes an owned browser while an operation is stuck in a hung 
     await page.setContent('<button>Save</button>');
     hang(page);
     const pending=assert.rejects(within(core.snapshot(),30000),{code:'CANCELLED',retryable:false});
-    await inside;
+    await within(inside,15000);
     await within(core.close(),20000);
     assert.equal(owned.isConnected(),false);
     await pending;
@@ -51,8 +51,10 @@ test('close force-closes an owned browser while an operation is stuck in a hung 
 test('a decision engine that ignores cancellation cannot hold an operation past its timeout',async t=>{
   const {inside,decider}=stuck();
   const {core}=await fixture(t,'<button>Save</button>',decider);
-  const pending=assert.rejects(within(core.observe('Save',{timeoutMs:300}),15000),error=>error.code==='TIMEOUT'&&error.retryable===true&&/300 ms/.test(error.message));
-  await inside;
+  // Warm up DOM helper injection and allow enough budget for Firefox snapshot capture to reach decider.decide().
+  await core.snapshot();
+  const pending=assert.rejects(within(core.observe('Save',{timeoutMs:1500}),15000),error=>error.code==='TIMEOUT'&&error.retryable===true&&/1500 ms/.test(error.message));
+  await within(inside,15000);
   await pending;
   assert.equal((await core.snapshot()).elements[0].name,'Save','the core accepts the next operation');
 });
@@ -60,7 +62,7 @@ test('close does not wait indefinitely for work that ignores cancellation on a b
   const {inside,decider}=stuck();
   const {core,page}=await fixture(t,'<button>Save</button>',decider);
   const pending=assert.rejects(within(core.observe('Save'),30000),error=>error.code==='CANCELLED'&&/closed/.test(error.message));
-  await inside;
+  await within(inside,15000);
   await within(core.close(),15000);
   await pending;
   assert.equal(page.isClosed(),false);
