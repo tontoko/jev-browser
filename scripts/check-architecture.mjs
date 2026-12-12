@@ -15,6 +15,7 @@ import {
   checkPackageFilesPolicy,
   checkRedactionWiring,
   checkWorkersBoundary,
+  findUndescribedSchemaProperties,
 } from './rails/architecture-checks.mjs';
 import {
   checkDocsAndCliParity,
@@ -325,6 +326,64 @@ await check('contract-wiring', async () => {
       { hover: 'Execute native Playwright hover on the selected browser session. No model call.' },
     ).length > 0,
     'mutation check: contract-wiring must fail on fallback descriptions',
+  );
+});
+
+await check('mcp-schema-descriptions', async () => {
+  const [{ Client, InMemoryTransport }, { createMcpServer }] = await Promise.all([
+    import('@modelcontextprotocol/client'),
+    import('../dist/mcp.js'),
+  ]);
+  const server = createMcpServer(
+    async () => {
+      throw new Error('Unexpected browser startup during schema check');
+    },
+    { toolProfile: 'full', vision: true },
+  );
+  const client = new Client({ name: 'check-architecture', version: '1' });
+  const [ct, st] = InMemoryTransport.createLinkedPair();
+  try {
+    await server.connect(st);
+    await client.connect(ct);
+    const { tools } = await client.listTools();
+    assert.equal(tools.length, commandCount, `expected ${commandCount} MCP tools with vision: true, got ${tools.length}`);
+    const undescribed = tools.flatMap(tool => findUndescribedSchemaProperties(tool.name, tool.inputSchema));
+    assert.deepEqual(undescribed, [], `undescribed MCP schema properties: ${undescribed.join(', ')}`);
+  } finally {
+    await client.close();
+    await server.close();
+  }
+
+  const syntheticSchema = {
+    type: 'object',
+    properties: {
+      items: {
+        type: 'array',
+        description: 'Outer list.',
+        items: {
+          type: 'object',
+          properties: {
+            ok: { type: 'string', description: 'Described.' },
+            missing: { type: 'string' },
+          },
+        },
+      },
+      extra: {
+        type: 'object',
+        description: 'Map of entries.',
+        additionalProperties: {
+          anyOf: [
+            { type: 'string' },
+            { type: 'object', properties: { nested: { type: 'boolean' } } },
+          ],
+        },
+      },
+    },
+  };
+  assert.deepEqual(
+    findUndescribedSchemaProperties('browser_synthetic', syntheticSchema),
+    ['browser_synthetic.items[].missing', 'browser_synthetic.extra.*.anyOf[1].nested'],
+    'mutation check: recursive schema checker must catch undescribed nested properties',
   );
 });
 

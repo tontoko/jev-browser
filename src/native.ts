@@ -146,7 +146,7 @@ export class NativeBrowser extends BrowserEvents {
       }
       case 'tabs': {
         const pages = this.context.pages();
-        if (c.action === 'new') { const url = c.url ? await this.host.validateURL(c.url) : undefined; const created = await this.context.newPage(); await this.host.select(created); if (url) await created.goto(url, { ...time, waitUntil: 'domcontentloaded' }); }
+        if (c.action === 'new') { const url = c.url !== undefined ? await this.host.validateURL(c.url) : undefined; const created = await this.context.newPage(); await this.host.select(created); if (url !== undefined) await created.goto(url, { ...time, waitUntil: 'domcontentloaded' }); }
         if (c.action === 'select') { const selected = pages[c.index!]; if (!selected) throw new BrowserError('INVALID_ARGUMENT', 'Tab index is not present.'); await this.host.select(selected); }
         if (c.action === 'close') { const selected = c.index === undefined ? page : pages[c.index]; if (!selected) throw new BrowserError('INVALID_ARGUMENT', 'Tab index is not present.'); if (selected === page) { const replacement = pages.find(p => p !== selected) ?? await this.context.newPage(); await this.host.select(replacement); } await selected.close(); }
         return { tabs: await Promise.all(this.context.pages().map(async (p, index) => ({ index, pageId: this.pageId(p), selected: p === this.host.page(), url: publicURL(p.url()), title: await p.title() }))) };
@@ -180,7 +180,6 @@ export class NativeBrowser extends BrowserEvents {
       case 'network_requests': return { requests: this.scoped(this.requests, c.allTabs, c.clear) };
       case 'evaluate': {
         if (!this.config.allowEvaluate) throw new BrowserError('CAPABILITY_DISABLED', 'Page evaluation requires allowEvaluate / --caps evaluate.');
-        if (c.target || c.ref) throw new BrowserError('INVALID_ARGUMENT', 'Evaluation accepts a page function. Use a selector inside that function, or the SDK Page for element callbacks.');
         // This expression is evaluated by Playwright in the page, never as Node code.
         const value = await page.evaluate(`(${c.function})(${JSON.stringify(c.arg ?? null)})`);
         return { value: value ?? null };

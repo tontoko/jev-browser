@@ -187,3 +187,38 @@ export function checkCommandContracts(schemas, descriptions) {
   }
   return violations;
 }
+
+export function findUndescribedSchemaProperties(rootPath, schema) {
+  const undescribed = [];
+  const walk = (node, currentPath) => {
+    if (!node || typeof node !== 'object') return;
+    if (node.properties && typeof node.properties === 'object' && !Array.isArray(node.properties)) {
+      for (const [key, propSchema] of Object.entries(node.properties)) {
+        const propPath = `${currentPath}.${key}`;
+        if (!propSchema || typeof propSchema !== 'object' || typeof propSchema.description !== 'string' || !propSchema.description.trim()) {
+          undescribed.push(propPath);
+        }
+        walk(propSchema, propPath);
+      }
+    }
+    if (node.items && typeof node.items === 'object') {
+      if (Array.isArray(node.items)) {
+        for (const [index, itemSchema] of node.items.entries()) walk(itemSchema, `${currentPath}[${index}]`);
+      } else {
+        walk(node.items, `${currentPath}[]`);
+      }
+    }
+    if (node.additionalProperties && typeof node.additionalProperties === 'object' && !Array.isArray(node.additionalProperties)) {
+      walk(node.additionalProperties, `${currentPath}.*`);
+    }
+    for (const combinator of ['anyOf', 'oneOf', 'allOf']) {
+      if (Array.isArray(node[combinator])) {
+        for (const [index, branch] of node[combinator].entries()) {
+          walk(branch, `${currentPath}.${combinator}[${index}]`);
+        }
+      }
+    }
+  };
+  walk(schema, rootPath);
+  return undescribed;
+}
