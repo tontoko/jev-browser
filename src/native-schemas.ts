@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { BrowserError } from './errors.js';
+import { parseWithSchema } from './validation.js';
 
 // Descriptions carry the rules JSON Schema cannot express; refinements still enforce them.
 // Indexes share the 32-bit bound used for CLI and MCP integers instead of Number.MAX_SAFE_INTEGER.
@@ -59,8 +60,6 @@ export type ParsedNativeCommand = { [K in NativeName]: { command: K } & z.output
 export function parseNative(input: NativeCommand): ParsedNativeCommand {
   const { command, ...args } = input;
   if (!Object.hasOwn(nativeSchemas, command)) throw new BrowserError('INVALID_ARGUMENT', 'Unknown native browser operation.');
-  const result = nativeSchemas[command].safeParse(args);
-  if (!result.success) throw new BrowserError('INVALID_ARGUMENT', `Invalid arguments for ${command}.`);
-  return { command, ...result.data } as ParsedNativeCommand;
+  return { command, ...parseWithSchema(command, nativeSchemas[command], args) } as ParsedNativeCommand;
 }
 export const nativeReadOnly = new Set<NativeName>(['frames', 'console_messages', 'network_requests', 'assert', 'wait_for']);

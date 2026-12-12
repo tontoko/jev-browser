@@ -3,7 +3,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import type { Frame, Page, Request } from 'playwright-core';
 import { z } from 'zod';
 import { getNodeRuntime, type FileAccessLike } from './browser/runtime-adapters.js';
-import { BrowserError } from './errors.js';
+import { BrowserError, formatValidationSummary, sanitizeValidationIssues } from './errors.js';
 import type { BrowserLaunchOptions, OperationContext } from './types.js';
 import { version } from './version.js';
 
@@ -162,8 +162,8 @@ async function scrollSettled(page: Page, op: OperationContext): Promise<void> {
 /** Field-level feedback naming the action and field paths; never echoes supplied values. */
 export function invalidScreenRequest(input: unknown, issues: readonly { path: readonly PropertyKey[]; message: string }[], observationId?: string): BrowserError {
   const kind = input && typeof input === 'object' && 'action' in input && typeof input.action === 'string' && (actions as Set<string>).has(input.action) ? input.action : undefined;
-  const fields = issues.map(issue => ({ path: issue.path.map(String).join('.') || 'request', message: issue.message }));
-  const error = new BrowserError('INVALID_ARGUMENT', `Invalid screen ${kind ? kind+' request' : 'request'}: ${fields.map(field => field.path+': '+field.message.replace(/\.$/, '')).join('; ')}.`);
+  const fields = sanitizeValidationIssues(issues);
+  const error = new BrowserError('INVALID_ARGUMENT', `Invalid screen ${kind ? kind+' request' : 'request'}: ${formatValidationSummary(fields)}.`);
   error.details = { ...(kind ? { action: kind } : {}), issues: fields, ...(observationId ? { observationId } : {}) };
   return error;
 }

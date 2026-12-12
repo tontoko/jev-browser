@@ -2,6 +2,7 @@ import { z } from 'zod';
 import type { JevBrowser } from './browser.js';
 import type { DecisionRequest } from './decision.js';
 import { BrowserError, publicError } from './errors.js';
+import { validationError } from './validation.js';
 import { requireCapability, type Capability } from './capabilities.js';
 import { formatCompactDiff, formatCompactFindResults, formatCompactSnapshot } from './compact.js';
 import { nativeSchemas, nativeReadOnly, type NativeCommand, type NativeName } from './native-schemas.js';
@@ -216,7 +217,7 @@ export function parseCommand(input: unknown): Command {
   const { command, ...args } = input;
   const name = command as CommandName;
   const parsed = commandSchemas[name].safeParse(args);
-  if (!parsed.success) throw name === 'screen' ? invalidScreenRequest(args, parsed.error.issues) : new BrowserError('INVALID_ARGUMENT', `Invalid arguments for ${name}. See --help or the tool input schema.`);
+  if (!parsed.success) throw name === 'screen' ? invalidScreenRequest(args, parsed.error.issues) : validationError(name, parsed.error.issues);
   return { command: name, ...parsed.data } as Command;
 }
 export async function executeCommand(browser: JevBrowser, request: Command, signal?: AbortSignal, capabilities?: readonly Capability[]): Promise<object> {
