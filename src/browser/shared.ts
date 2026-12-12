@@ -82,7 +82,8 @@ export const viewKeys = ['maxElements', 'maxTexts', 'maxCandidates', 'exclude'] 
 
 export const json = (value: object): Record<string, DecisionJson> =>
   JSON.parse(JSON.stringify(value)) as Record<string, DecisionJson>;
-export const refId = (value: string): string => (value.startsWith('ref:') ? value.slice(4) : value);
+export const refId = (value: string): string =>
+  value.startsWith('ref:') ? value.slice(4) : value.startsWith('@') ? value.slice(1) : value;
 export const isRefScope = (scope: string | undefined): scope is string =>
   typeof scope === 'string' && elementRef.test(refId(scope));
 

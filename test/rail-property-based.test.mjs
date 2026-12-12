@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test, { describe } from 'node:test';
-import { formatCompactSnapshot } from '../dist/compact.js';
+import { formatCompactDiff, formatCompactFindResults, formatCompactSnapshot } from '../dist/compact.js';
+import { elementRef, isRefScope, refId } from '../dist/browser/shared.js';
 import { redactSecrets, redactString } from '../dist/redact.js';
 import { policyDenies } from '../dist/redirect-guard.js';
 import { evaluateSafetyPolicy, globToRegExp, matchesAllowedDomain } from '../dist/safety-policy.js';
@@ -208,6 +209,105 @@ describe('Deterministic property-based rails (PBT)', () => {
       const fpB = pageFingerprint(snapshot);
       assert.equal(fpA, fpB, `iteration ${i}: pageFingerprint must be deterministic`);
       assert.ok(typeof fpA === 'string' && fpA.length > 0);
+    }
+  });
+
+  test('PBT: @-prefixed refs from compact snapshot, diff, and find round-trip through refId, elementRef, and isRefScope while malformed prefixes fail (100 cases)', () => {
+    const rng = createRng(0x52454640);
+    const hexChars = '0123456789abcdef';
+    const roles = ['button', 'link', 'textbox', 'checkbox'];
+    const randomHex = len => {
+      let out = '';
+      for (let j = 0; j < len; j += 1) out += hexChars[Math.floor(rng() * hexChars.length)];
+      return out;
+    };
+    const makeEl = (id, frame, role, name, disabled = false) => ({
+      id,
+      frame,
+      role,
+      name,
+      context: '',
+      tag: 'button',
+      inputType: '',
+      disabled,
+      readOnly: false,
+      fillable: role === 'textbox',
+    });
+
+    for (let i = 0; i < 100; i += 1) {
+      const hex = randomHex(8);
+      const count = 2 + Math.floor(rng() * 5);
+      const elements = Array.from({ length: count }, (_, idx) => {
+        const frame = idx % 2;
+        const id = `r${hex}_e${frame}_${idx}`;
+        return makeEl(id, frame, pick(rng, roles), `Item ${randomAlphaNum(rng, 2, 8)}`, rng() < 0.3);
+      });
+      const snapshot = {
+        id: `snap-${i}`,
+        url: `https://app.example.test/refs/${i}`,
+        title: `Refs ${i}`,
+        truncated: false,
+        truncatedElements: false,
+        truncatedTexts: false,
+        scroll: { y: 0, maxY: 0, height: 720 },
+        elements,
+        texts: [],
+      };
+      const addedEl = elements[0];
+      const changedBefore = { ...elements[1], disabled: false };
+      const changedAfter = { ...elements[1], disabled: true };
+      const diff = {
+        fromUrl: snapshot.url,
+        toUrl: snapshot.url,
+        fromTitle: snapshot.title,
+        toTitle: snapshot.title,
+        urlChanged: false,
+        titleChanged: false,
+        addedElements: [addedEl],
+        removedElements: [],
+        changedElements: [{ before: changedBefore, after: changedAfter }],
+        addedTexts: [],
+        removedTexts: [],
+        summary: { addedElements: 1, removedElements: 0, changedElements: 1, addedTexts: 0, removedTexts: 0 },
+      };
+      const findRes = { url: snapshot.url, title: snapshot.title, total: elements.length, elements };
+
+      const snapCompact = formatCompactSnapshot(snapshot).compact;
+      const diffCompact = formatCompactDiff(diff).compact;
+      const findCompact = formatCompactFindResults(findRes).compact;
+
+      const emittedTokens = [
+        ...snapCompact.split('\n').filter(line => line.startsWith('@')).map(line => line.split(' ')[0]),
+        ...diffCompact.split('\n').filter(line => /^[+~] @/.test(line)).map(line => line.slice(2).split(' ')[0]),
+        ...findCompact.split('\n').filter(line => line.startsWith('@')).map(line => line.split(' ')[0]),
+      ];
+      assert.equal(emittedTokens.length, count + 2 + count, `iteration ${i}: expected all compact refs to be extracted`);
+
+      for (const token of emittedTokens) {
+        const bare = refId(token);
+        assert.equal(token, `@${bare}`, `iteration ${i}: compact token ${token} must normalize to bare id`);
+        assert.equal(elementRef.test(bare), true, `iteration ${i}: refId(${token}) must satisfy elementRef`);
+        assert.equal(isRefScope(token), true, `iteration ${i}: isRefScope(${token}) must be true`);
+      }
+
+      for (const el of elements) {
+        assert.equal(refId(el.id), el.id);
+        assert.equal(refId(`ref:${el.id}`), el.id);
+        assert.equal(refId(`@${el.id}`), el.id);
+        assert.equal(isRefScope(el.id), true);
+        assert.equal(isRefScope(`ref:${el.id}`), true);
+        assert.equal(isRefScope(`@${el.id}`), true);
+
+        for (const malformed of [`@@${el.id}`, `@ref:${el.id}`, `ref:@${el.id}`, `ref:ref:${el.id}`]) {
+          assert.equal(elementRef.test(refId(malformed)), false, `iteration ${i}: malformed ${malformed} must fail elementRef`);
+          assert.equal(isRefScope(malformed), false, `iteration ${i}: malformed ${malformed} must fail isRefScope`);
+        }
+      }
+
+      for (const selector of ['#submit', '.card > button', '@media', 'ref:', 'button[data-ref="r1a2b3c4_e0_0"]']) {
+        assert.equal(elementRef.test(refId(selector)), false, `iteration ${i}: selector ${selector} must not match elementRef`);
+        assert.equal(isRefScope(selector), false, `iteration ${i}: selector ${selector} must not match isRefScope`);
+      }
     }
   });
 

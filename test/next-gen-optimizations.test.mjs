@@ -52,19 +52,47 @@ test('compact format cuts snapshot/diff/find_elements payload size dramatically 
   assert.ok(compactLen < jsonLen * 0.6, `Expected compact (${compactLen}) < 60% of json (${jsonLen})`);
   assert.match(compactSnap.structuredContent.compact, /@r[a-f0-9]+_e0_\d+ button "Save Profile"/);
 
-  // Extract live ref from compact snapshot and click it
-  const refMatch = compactSnap.structuredContent.compact.match(/@(r[a-f0-9]+_e0_\d+) button "Save Profile"/);
-  assert.ok(refMatch, 'Live ref must appear in compact output');
+  // Extract verbatim @-prefixed live ref from compact snapshot and click it directly
+  const refMatch = compactSnap.structuredContent.compact.match(/(@r[a-f0-9]+_e0_\d+) button "Save Profile"/);
+  assert.ok(refMatch, 'Live @-prefixed ref must appear in compact output');
   const clickRes = await client.callTool({ name: 'browser_click', arguments: { ref: refMatch[1] } });
   assert.notEqual(clickRes.isError, true);
+  assert.equal(await page.locator('#btn').textContent(), 'Done');
 
   const diffCompact = await client.callTool({ name: 'browser_snapshot_diff', arguments: { format: 'compact' } });
   assert.notEqual(diffCompact.isError, true);
   assert.match(diffCompact.structuredContent.compact, /Done/);
+  const diffRefMatch = diffCompact.structuredContent.compact.match(/(@r[a-f0-9]+_e0_\d+) button "Done"/);
+  assert.ok(diffRefMatch, 'Live @-prefixed ref must appear in compact diff output');
 
+  // Semantic assertion resolves verbatim @-prefixed ref through shared refId
+  const semRes = await core.compareSemantic({ actual: { ref: diffRefMatch[1] }, expected: 'Done' });
+  assert.equal(semRes.status, 'passed');
+  assert.equal(semRes.source, 'deterministic');
+
+  const scopedSnap = await client.callTool({ name: 'browser_snapshot', arguments: { scope: diffRefMatch[1], format: 'compact' } });
+  assert.notEqual(scopedSnap.isError, true);
+  assert.match(scopedSnap.structuredContent.compact, /button "Done"/);
+
+  // Re-snapshot full page and use verbatim @-prefixed ref from compact find_elements in browser_type and scoped snapshot
+  await client.callTool({ name: 'browser_snapshot', arguments: { format: 'compact' } });
   const findCompact = await client.callTool({ name: 'browser_find_elements', arguments: { role: 'textbox', format: 'compact' } });
   assert.notEqual(findCompact.isError, true);
   assert.match(findCompact.structuredContent.compact, /Email Address/);
+  const emailRefMatch = findCompact.structuredContent.compact.match(/(@r[a-f0-9]+_e0_\d+) textbox "Email Address"/);
+  assert.ok(emailRefMatch, 'Live @-prefixed ref must appear in compact find output');
+  const typeRes = await client.callTool({ name: 'browser_type', arguments: { ref: emailRefMatch[1], text: 'ada@example.test' } });
+  assert.notEqual(typeRes.isError, true);
+  assert.equal(await page.locator('#email').inputValue(), 'ada@example.test');
+  const scopedEmailSnap = await client.callTool({ name: 'browser_snapshot', arguments: { scope: emailRefMatch[1], format: 'compact' } });
+  assert.notEqual(scopedEmailSnap.isError, true);
+  assert.match(scopedEmailSnap.structuredContent.compact, /textbox "Email Address"/);
+
+  // Edge cases: expired @r... refs throw STALE_TARGET (never fall through to CSS parsing), and run rejects @r... scope
+  await assert.rejects(() => core.native({ command: 'click', ref: diffRefMatch[1] }), err => err.code === 'STALE_TARGET');
+  await assert.rejects(() => core.snapshot({ scope: diffRefMatch[1] }), err => err.code === 'STALE_TARGET');
+  await assert.rejects(() => core.compareSemantic({ actual: { ref: diffRefMatch[1] }, expected: 'Done' }), err => err.code === 'STALE_TARGET');
+  await assert.rejects(() => core.run('Click Save Profile', { scope: emailRefMatch[1] }), err => err.code === 'INVALID_ARGUMENT');
 });
 
 test('take_screenshot annotate overlays Set-of-Marks badges, cleans up DOM, and ifChanged skips duplicate image bytes', async t => {
