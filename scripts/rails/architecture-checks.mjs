@@ -10,6 +10,7 @@ export const PURE_LEAF_AND_LAB_MODULES = [
   'src/redact.ts',
   'src/compact.ts',
   'src/cache-key.ts',
+  'src/frame-identity.ts',
   'src/gpu-lab.ts',
   'src/gpu-lab/launch.ts',
   'src/gpu-lab/gpu-info.ts',

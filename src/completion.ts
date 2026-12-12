@@ -1,4 +1,4 @@
-import type { Page } from 'playwright-core';
+import type { Frame, Page } from 'playwright-core';
 import type { DecisionRequest, DecisionResult } from './decision.js';
 import type { Captured } from './observation.js';
 import { waitForFrameProgress } from './observation.js';
@@ -126,15 +126,53 @@ export async function waitForRelevantChange(page: Page, captured: Captured, time
   if(timeoutMs<=0)return false;
   const abort=new AbortController(),combined=AbortSignal.any([signal,abort.signal]);
   // Only frames and roots that were observed count; an unrelated frame or region never ends the wait.
-  const tasks=[...captured.frames].filter(([index])=>captured.changeKeys[index]!==undefined).map(async([index,observed])=>{
+  const entries=[...captured.frames].filter(([index])=>captured.changeKeys[index]!==undefined);
+  if(!entries.length)return false;
+  const observedFrames=new Set<Frame>();
+  const unscopedObservedFrames=new Set<Frame>();
+  for(const [,observed] of entries){
+    observedFrames.add(observed.frame);
+    if(!observed.roots?.length)unscopedObservedFrames.add(observed.frame);
+  }
+  if(unscopedObservedFrames.size>0){
+    const alreadyAttached=page.frames().some(frame=>!observedFrames.has(frame)&&frame.parentFrame()!==null&&unscopedObservedFrames.has(frame.parentFrame()!));
+    if(alreadyAttached){signal.throwIfAborted();return true;}
+  }
+  const tasks=entries.map(async([index,observed])=>{
     const {frame,rawURL,roots}=observed;
     // A detached or navigated observed frame is a change in itself.
     if(frame.isDetached()||!page.frames().includes(frame)||frame.url()!==rawURL)return;
     try{await waitForFrameProgress(frame,captured.changeKeys[index]!,timeoutMs,combined,roots);}
     catch(error){if(frame.isDetached()||frame.url()!==rawURL)return;throw error;}
   });
-  if(!tasks.length)return false;
-  try {await Promise.any(tasks);signal.throwIfAborted();return true;}
+  let onFrameAttached: ((frame: Frame) => void) | undefined;
+  let attachTimer: ReturnType<typeof setTimeout> | undefined;
+  if(unscopedObservedFrames.size>0 && typeof page.on==='function'){
+    tasks.push(new Promise<void>((resolve,reject)=>{
+      const cleanup=()=>{
+        if(attachTimer){clearTimeout(attachTimer);attachTimer=undefined;}
+        if(onFrameAttached)page.off('frameattached',onFrameAttached);
+        combined.removeEventListener('abort',onAbort);
+      };
+      const onAbort=()=>{cleanup();reject(combined.reason ?? new Error('aborted'));};
+      onFrameAttached=(frame: Frame)=>{
+        const parent=frame.parentFrame();
+        if(parent&&unscopedObservedFrames.has(parent)){cleanup();resolve();}
+      };
+      if(combined.aborted){onAbort();return;}
+      attachTimer=setTimeout(()=>{cleanup();reject(new Error('timeout'));},timeoutMs);
+      combined.addEventListener('abort',onAbort,{once:true});
+      page.on('frameattached',onFrameAttached);
+    }));
+  }
+  let changed = false;
+  try {await Promise.any(tasks);changed=true;signal.throwIfAborted();return true;}
   catch{signal.throwIfAborted();return page.url()!==captured.rawURL;}
-  finally{abort.abort();await Promise.allSettled(tasks);}
+  finally{
+    if(attachTimer){clearTimeout(attachTimer);attachTimer=undefined;}
+    if(onFrameAttached)page.off('frameattached',onFrameAttached);
+    abort.abort();
+    if(!changed)await Promise.allSettled(tasks);
+    else for(const task of tasks)void task.catch(()=>undefined);
+  }
 }

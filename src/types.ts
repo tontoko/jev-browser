@@ -4,6 +4,7 @@ import type { DecisionEngine, DecisionResult, JevOptions } from './decision.js';
 import type { ImageUnderstanding, ImageUnderstandingOptions } from './image-understanding.js';
 import type { ScreenJudge, ScreenJudgeOptions, ScreenJudgeRequest, ScreenJudgeResult } from './screen-judge.js';
 import type { CacheNormalizeOptions } from './cache-key.js';
+import type { FrameDescriptor } from './frame-identity.js';
 import type { HealEvent, TrajectoryStore } from './trajectory.js';
 import type { BlockedPolicyEvent, SafetyPolicy } from './safety-policy.js';
 import type { DesignAuditResult } from './design-audit.js';
@@ -53,6 +54,7 @@ export interface Snapshot {
   id: string;
   url: string;
   title: string;
+  frames?: FrameDescriptor[];
   elements: ElementInfo[];
   texts: TextEvidence[];
   truncated: boolean;
@@ -64,6 +66,7 @@ export type ActionKind = 'click' | 'fill' | 'check' | 'uncheck' | 'select' | 'de
 export interface GroundedAction {
   kind: ActionKind;
   target?: ElementInfo;
+  frameDescriptor?: FrameDescriptor;
   valueKey?: string;
   option?: { index: number; label: string; value: string };
   optionIndices?: number[];

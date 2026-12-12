@@ -1,4 +1,6 @@
+import type { CacheNormalizeOptions } from '../cache-key.js';
 import type { DecisionEngine, DecisionRequest } from '../decision.js';
+import { resolveFrameIndex } from '../frame-identity.js';
 import type { ActionKind, ElementInfo, Snapshot } from '../types.js';
 import type { SemanticLocatorSpec, TrajectoryStep } from './store.js';
 
@@ -26,6 +28,39 @@ function compatibleForStep(el: ElementInfo, step: TrajectoryStep): boolean {
   return true;
 }
 
+function selectRepairCandidates(
+  snapshot: Snapshot,
+  step: TrajectoryStep,
+  normalizeOptions?: CacheNormalizeOptions,
+): { candidates: ElementInfo[]; annotateFrame: boolean } {
+  const locator = step.locator;
+  if (!locator) return { candidates: [], annotateFrame: false };
+  const descriptor = locator.frameDescriptor;
+  if (!descriptor) {
+    return {
+      candidates: snapshot.elements.filter(el => el.frame === locator.frame && compatibleForStep(el, step)),
+      annotateFrame: false,
+    };
+  }
+  const matchedFrame = resolveFrameIndex(snapshot.frames, descriptor, normalizeOptions);
+  if (matchedFrame !== undefined) {
+    return {
+      candidates: snapshot.elements.filter(el => el.frame === matchedFrame && compatibleForStep(el, step)),
+      annotateFrame: !descriptor.isMain,
+    };
+  }
+  const sameTierFrames = new Set<number>();
+  for (const [index, frameDesc] of (snapshot.frames ?? []).entries()) {
+    if (frameDesc && Boolean(frameDesc.isMain) === Boolean(descriptor.isMain)) sameTierFrames.add(index);
+  }
+  const candidates = snapshot.elements.filter(
+    el =>
+      (sameTierFrames.size > 0 ? sameTierFrames.has(el.frame) : descriptor.isMain ? el.frame === 0 : el.frame > 0) &&
+      compatibleForStep(el, step),
+  );
+  return { candidates, annotateFrame: true };
+}
+
 /**
  * Lightweight 1-question self-healing for a drifted semantic locator during trajectory replay.
  * Uses a fast Decision model to pick the renamed/moved equivalent among compatible live elements
@@ -38,9 +73,10 @@ export async function repairStepTarget(
   repairEngine: DecisionEngine,
   minConfidence: number,
   signal: AbortSignal,
+  normalizeOptions?: CacheNormalizeOptions,
 ): Promise<{ element: ElementInfo; confidence: number; usage?: { input_tokens: number; output_tokens: number }; elapsedMs?: number } | undefined> {
   if (!step.locator) return undefined;
-  const candidates = snapshot.elements.filter(el => el.frame === step.locator!.frame && compatibleForStep(el, step));
+  const { candidates, annotateFrame } = selectRepairCandidates(snapshot, step, normalizeOptions);
   if (!candidates.length || candidates.length > 64) return undefined;
 
   const criteria: DecisionRequest['questions'][string]['criteria'] = {
@@ -51,6 +87,7 @@ export async function repairStepTarget(
   for (const [idx, el] of candidates.entries()) {
     const cid = `c${idx}`;
     byId.set(cid, el);
+    const frameDesc = annotateFrame ? snapshot.frames?.[el.frame] : undefined;
     criteria[cid] = {
       role: el.role,
       name: el.name,
@@ -59,6 +96,16 @@ export async function repairStepTarget(
       ...(el.fieldName ? { fieldName: el.fieldName } : {}),
       ...(el.formName ? { formName: el.formName } : {}),
       ...(el.context ? { context: el.context.slice(0, 200) } : {}),
+      ...(frameDesc
+        ? {
+            frame: {
+              ...(frameDesc.name ? { name: frameDesc.name } : {}),
+              url: frameDesc.url,
+              ...(frameDesc.title ? { title: frameDesc.title } : {}),
+              ...(frameDesc.path.length ? { path: frameDesc.path } : {}),
+            },
+          }
+        : {}),
     };
   }
   const request: DecisionRequest = {

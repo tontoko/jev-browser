@@ -111,7 +111,14 @@ async function resolveSemanticActual(
       sourceSemantic: false,
       sourceConfidence: 1,
       readCurrent: async () => {
-        if (host.page().url() !== observed.rawURL || observed.frame.url() !== observed.frameURL) return;
+        if (
+          host.page().url() !== observed.rawURL ||
+          observed.frame.isDetached() ||
+          !host.page().frames().includes(observed.frame) ||
+          observed.frame.url() !== observed.frameURL
+        ) {
+          return;
+        }
         try {
           const current = await readLocatorEvidence(host.page(), locator, property, attribute, sourceId, {
             scope,
@@ -155,6 +162,12 @@ async function resolveSemanticActual(
     sourceConfidence: confidence,
     ...(semantic ? { sourceModel: actual.model, sourceModels: actual.models } : {}),
   };
+}
+
+function semanticEvidenceUnchanged(current: SemanticEvidence, original: SemanticEvidence): boolean {
+  const { frame: _currentFrame, ...currentContent } = current;
+  const { frame: _originalFrame, ...originalContent } = original;
+  return isDeepStrictEqual(currentContent, originalContent);
 }
 
 function assertSemanticResults(results: SemanticComparisonResult[], expected: string[]): SemanticComparisonResult[] {
@@ -264,7 +277,7 @@ export async function compareSemanticBatchOp(
                 : source
                   ? await currentSemanticEvidence(host.page(), source, result.evidence, scope)
                   : undefined;
-              result.freshness = current && isDeepStrictEqual(current, result.evidence) ? 'verified' : 'changed';
+              result.freshness = current && semanticEvidenceUnchanged(current, result.evidence) ? 'verified' : 'changed';
               if (result.freshness === 'changed') {
                 result.status = 'inconclusive';
                 if (current) result.currentEvidence = current;

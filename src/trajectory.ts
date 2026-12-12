@@ -3,6 +3,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { inputBindings } from './actions.js';
 import { flattenInputs, inputAction } from './bindings.js';
 import { normalizeTextForCache, normalizeURLForCache, normalizedCacheKey, type CacheNormalizeOptions } from './cache-key.js';
+import { normalizeFrameDescriptor, resolveFrameIndex } from './frame-identity.js';
 import { redactString } from './redact.js';
 import type { Captured } from './observation.js';
 import type { ActionKind, ActionPlan, ActResult, ElementInfo, GroundedAction, RunHostLike, RunOptions, RunResult, RunVerification, Snapshot } from './types.js';
@@ -87,6 +88,7 @@ export function extractTrajectory(
         ? {
             locator: {
               frame: target.frame,
+              ...(action.frameDescriptor ? { frameDescriptor: normalizeFrameDescriptor(action.frameDescriptor, normalizeOptions) } : {}),
               role: target.role,
               name: redactString(normalizeTextForCache(target.name, normalizeOptions)),
               tag: target.tag,
@@ -123,7 +125,11 @@ export function matchSemanticElement(
   spec: SemanticLocatorSpec,
   normalizeOptions?: CacheNormalizeOptions,
 ): ElementInfo | undefined {
-  const enabled = snapshot.elements.filter(el => !el.disabled && el.frame === spec.frame);
+  const targetFrame = spec.frameDescriptor
+    ? resolveFrameIndex(snapshot.frames, spec.frameDescriptor, normalizeOptions)
+    : spec.frame;
+  if (targetFrame === undefined) return undefined;
+  const enabled = snapshot.elements.filter(el => !el.disabled && el.frame === targetFrame);
   const norm = (s: string | undefined) => normalizeTextForCache(s ?? '', normalizeOptions);
 
   const filters: ((el: ElementInfo) => boolean)[] = [
@@ -284,7 +290,7 @@ export async function attemptTrajectoryReplay(
       let stepConfidence = 1;
       let stepModel = 'trajectory-replay';
       if (step.locator && !target && repair?.engine) {
-        const repaired = await repairStepTarget(captured.data, step, instruction, repair.engine, repair.minConfidence ?? 0.85, host.operation().signal);
+        const repaired = await repairStepTarget(captured.data, step, instruction, repair.engine, repair.minConfidence ?? 0.85, host.operation().signal, normalizeOptions);
         if (repaired) {
           target = repaired.element;
           stepConfidence = repaired.confidence;

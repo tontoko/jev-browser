@@ -232,6 +232,14 @@ export async function executeCapturedOp(
   if (action.kind === 'dialog' && !host.nativeBrowser.isCurrentDialog(action.dialog!)) {
     throw new BrowserError('STALE_DIALOG', 'The dialog changed during authorization; nothing was accepted.');
   }
+  const clonedPlan = (): ActionPlan => {
+    const saved = structuredClone(plan);
+    const descriptor = saved.action.target ? captured.data.frames?.[saved.action.target.frame] : undefined;
+    if (descriptor && !saved.action.frameDescriptor) {
+      saved.action.frameDescriptor = structuredClone(descriptor);
+    }
+    return saved;
+  };
   operation.effect = true;
   started();
   try {
@@ -250,7 +258,7 @@ export async function executeCapturedOp(
       return {
         status: 'dialog',
         dialog: outcome.dialog as ActResult['dialog'],
-        plan: structuredClone(plan),
+        plan: clonedPlan(),
         url: publicURL(host.page().url()),
       };
     }
@@ -273,7 +281,7 @@ export async function executeCapturedOp(
       { cause: error },
     );
   }
-  return { status: 'executed', plan: structuredClone(plan), url: publicURL(host.page().url()) };
+  return { status: 'executed', plan: clonedPlan(), url: publicURL(host.page().url()) };
 }
 
 async function executePlanOp(host: ActionExecutionHost, id: string, operation: Operation): Promise<ActResult> {

@@ -19,6 +19,8 @@ export { ChatCompletionsImageUnderstanding, decideFromScreen } from './image-und
 export type { VisualObservation, ImageDescription, ImageUnderstanding, ImageUnderstandingOptions, VisualEvidence, VisualDecisionResult, ScreenDecideRequest } from './image-understanding.js';
 export { normalizeURLForCache, normalizeTextForCache, normalizeValueForCache, normalizedCacheKey, MemoryDecisionCache, CachedDecisionEngine } from './cache-key.js';
 export type { CacheNormalizer, CacheNormalizeOptions, DecisionCacheStore } from './cache-key.js';
+export { buildFrameDescriptor, normalizeFrameDescriptor, resolveFrameIndex } from './frame-identity.js';
+export type { FrameDescriptor } from './frame-identity.js';
 export { MemoryTrajectoryStore, trajectoryKeyFor, extractTrajectory, matchSemanticElement } from './trajectory.js';
 export type { SemanticLocatorSpec, TrajectoryStep, TrajectoryRecord, TrajectoryStore } from './trajectory.js';
 export { JsonFileDecisionCache, JsonFileTrajectoryStore } from './node-stores.js';

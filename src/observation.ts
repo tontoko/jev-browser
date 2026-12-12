@@ -5,6 +5,7 @@ import { isDeepStrictEqual } from 'node:util';
 import type { ElementHandle, JSHandle, Page, Frame, Locator } from 'playwright-core';
 import type { Snapshot, ElementInfo, SemanticEvidence, SemanticLocatorProperty } from './types.js';
 import { BrowserError, browserError, sanitizePublicUrl, type BrowserErrorCode } from './errors.js';
+import { buildFrameDescriptor } from './frame-identity.js';
 import type * as DOM from './dom.js';
 
 let bundle: string | undefined;
@@ -115,7 +116,7 @@ async function captureOnce(page: Page, options: CaptureOptions): Promise<Capture
     page.evaluate(() => ({ y: window.scrollY, maxY: Math.max(0, document.documentElement.scrollHeight - window.innerHeight), height: window.innerHeight })),
   ]);
   const data: Snapshot = {
-    id: randomUUID(), url: publicURL(rawURL), title, elements: [], texts: [], records: [],
+    id: randomUUID(), url: publicURL(rawURL), title, frames: [], elements: [], texts: [], records: [],
     truncated: false, truncatedElements: false, truncatedTexts: false, recordInventoryComplete:true,
     scroll,
   };
@@ -144,7 +145,7 @@ async function captureOnce(page: Page, options: CaptureOptions): Promise<Capture
       const observe = domCallOrNull('args', `return JevDOM.observe(${JSON.stringify(frameOptions)}, args.roots, args.recordRoots, args.excluded);`) as (args: { roots?: Element[]; recordRoots?: Element[]; excluded?: Element[] }) => ReturnType<typeof DOM.observe> | null;
       let result = await frame.evaluateHandle(observe, { roots, recordRoots, excluded });
       let [observed, nodes, textNodes] = await Promise.all([
-        result.evaluate(r => r === null ? null : ({ elements: r.elements, texts: r.texts, textKinds: r.textKinds, records: r.records, recordInventoryComplete: r.recordInventoryComplete, busy: r.busy, changeKey: r.changeKey, truncatedElements: r.truncatedElements, truncatedTexts: r.truncatedTexts })),
+        result.evaluate(r => r === null ? null : ({ title: r.title, elements: r.elements, texts: r.texts, textKinds: r.textKinds, records: r.records, recordInventoryComplete: r.recordInventoryComplete, busy: r.busy, changeKey: r.changeKey, truncatedElements: r.truncatedElements, truncatedTexts: r.truncatedTexts })),
         result.getProperty('nodes').catch(() => undefined),
         options.semanticRefs ? result.getProperty('textNodes').catch(() => undefined) : Promise.resolve(undefined),
       ]);
@@ -153,7 +154,7 @@ async function captureOnce(page: Page, options: CaptureOptions): Promise<Capture
         await installDom(frame);
         result = await frame.evaluateHandle(observe, { roots, recordRoots, excluded });
         [observed, nodes, textNodes] = await Promise.all([
-          result.evaluate(r => ({ elements: r!.elements, texts: r!.texts, textKinds: r!.textKinds, records: r!.records, recordInventoryComplete: r!.recordInventoryComplete, busy: r!.busy, changeKey: r!.changeKey, truncatedElements: r!.truncatedElements, truncatedTexts: r!.truncatedTexts })),
+          result.evaluate(r => ({ title: r!.title, elements: r!.elements, texts: r!.texts, textKinds: r!.textKinds, records: r!.records, recordInventoryComplete: r!.recordInventoryComplete, busy: r!.busy, changeKey: r!.changeKey, truncatedElements: r!.truncatedElements, truncatedTexts: r!.truncatedTexts })),
           result.getProperty('nodes'),
           options.semanticRefs ? result.getProperty('textNodes') : Promise.resolve(undefined),
         ]);
@@ -167,6 +168,7 @@ async function captureOnce(page: Page, options: CaptureOptions): Promise<Capture
       ]);
       scopeFound ||= !!roots?.length;
       changeKeys[frameIndex] = observed.changeKey;
+      data.frames![frameIndex] = buildFrameDescriptor(frame, observed.title);
       // A frame where the scope matched nothing yet is watched whole, so the scope appearing there still counts as progress.
       frames.set(frameIndex, { frame, rawURL: frameURL, ...(roots?.length ? { roots } : {}) });
       data.busy ||= observed.busy;
@@ -269,26 +271,38 @@ export async function verifyCapturedTarget(page: Page, captured: Captured, ref: 
   await verifyTarget(ref, signal);
 }
 /** The facts a readback judgment used: the result record with its sources, and page-level headings/status/alerts. */
-function readbackFacts(snapshot: Snapshot, recordId: string) {
-  const strip = ({ id: _id, ...text }: Snapshot['texts'][number]) => text;
+function readbackFacts(captured: Captured, recordId: string, frameKey: (frames: Map<number, CapturedFrame>, index: number) => number) {
+  const snapshot = captured.data;
+  const strip = ({ id: _id, frame, ...text }: Snapshot['texts'][number]) => ({ ...text, frame: frameKey(captured.frames, frame) });
   const record = snapshot.records?.find(entry => entry.id === recordId);
   const ids = new Set(record?.textIds);
   return {
-    record: record ? { frame: record.frame, context: record.context, readOnly: record.readOnly, sources: snapshot.texts.filter(text => ids.has(text.id)).map(strip) } : undefined,
+    record: record ? { frame: frameKey(captured.frames, record.frame), context: record.context, readOnly: record.readOnly, sources: snapshot.texts.filter(text => ids.has(text.id)).map(strip) } : undefined,
     page: snapshot.texts.filter(text => ['heading', 'status', 'alert'].includes(text.role)).map(strip),
   };
 }
 /** Re-read the Page before a readback judgment is adopted: the same result record and page status must still be shown. */
 export async function readbackIsCurrent(page: Page, captured: Captured, recordId: string): Promise<boolean> {
-  const before = readbackFacts(captured.data, recordId);
+  const frameIds = new Map<Frame, number>();
+  const frameKey = (frames: Map<number, CapturedFrame>, index: number): number => {
+    const entry = frames.get(index);
+    if (!entry) return -(index + 1);
+    let id = frameIds.get(entry.frame);
+    if (id === undefined) {
+      id = frameIds.size;
+      frameIds.set(entry.frame, id);
+    }
+    return id;
+  };
+  const before = readbackFacts(captured, recordId, frameKey);
   if (!before.record || page !== captured.page || page.isClosed() || page.url() !== captured.rawURL) return false;
   let fresh: Captured | undefined;
   try {
     fresh = await captured.reread();
     if (fresh.data.truncatedTexts || page.url() !== captured.rawURL) return false;
     const current = fresh.data;
-    if (!isDeepStrictEqual(before.page, readbackFacts(current, '').page)) return false;
-    return (current.records ?? []).some(record => isDeepStrictEqual(before.record, readbackFacts(current, record.id).record));
+    if (!isDeepStrictEqual(before.page, readbackFacts(fresh, '', frameKey).page)) return false;
+    return (current.records ?? []).some(record => isDeepStrictEqual(before.record, readbackFacts(fresh!, record.id, frameKey).record));
   } catch { return false; }
   finally { await fresh?.dispose(); }
 }
@@ -361,11 +375,13 @@ export async function verifyOwnedOption(control:ElementRef,option:ElementRef):Pr
 
 /** Re-read the same observed source rather than a same-position replacement. */
 export async function currentSemanticEvidence(page: Page, captured: Captured, evidence: SemanticEvidence, scope?:Scope): Promise<SemanticEvidence | undefined> {
-  if (page.url() !== captured.rawURL) return;
+  if (page !== captured.page || page.isClosed() || page.url() !== captured.rawURL) return;
   const element = captured.refs.get(evidence.sourceId);
   const text = captured.textRefs?.get(evidence.sourceId);
   const ref = element ?? text;
-  if (!ref || page.frames()[evidence.frame] !== ref.frame) return;
+  if (!ref || ref.frame.isDetached() || !page.frames().includes(ref.frame)) return;
+  const boundary = [...captured.frames.values()].find(entry => entry.frame === ref.frame);
+  if (!boundary || ref.frame.url() !== boundary.rawURL) return;
   try {
     if(!await semanticWithinScope(ref,scope))return;
     if (element) {
@@ -397,7 +413,7 @@ export async function readLocatorEvidence(page:Page,locator:Locator,property:Sem
   try{
     if(!handle)throw new BrowserError('SEMANTIC_NO_MATCH','The semantic Locator target is absent.');
     const frame=await handle.ownerFrame();
-    if(!frame||page.url()!==rawURL)throw new BrowserError('STALE_TARGET','The semantic Locator page changed during observation.');
+    if(!frame||frame.isDetached()||!page.frames().includes(frame)||page.url()!==rawURL)throw new BrowserError('STALE_TARGET','The semantic Locator page changed during observation.');
     const frameURL=frame.url();
     if(options.scope)roots.push(...await scopeHandles(frame,options.scope));
     await ensureDom(frame);
@@ -406,7 +422,7 @@ export async function readLocatorEvidence(page:Page,locator:Locator,property:Sem
     options.signal.throwIfAborted();
     if(value.error)throw new BrowserError(value.error as BrowserErrorCode,value.error==='INVALID_ARGUMENT'?'The Locator does not support the requested property.':'No visible semantic evidence is available within the caller scope.');
     const {error:_error,...evidence}=value;
-    if(page.url()!==rawURL||frame.url()!==frameURL)throw new BrowserError('STALE_TARGET','The semantic Locator document changed during observation.');
+    if(page.url()!==rawURL||frame.isDetached()||!page.frames().includes(frame)||frame.url()!==frameURL)throw new BrowserError('STALE_TARGET','The semantic Locator document changed during observation.');
     return {evidence:{sourceId,frame:page.frames().indexOf(frame),...evidence} as SemanticEvidence,frame,frameURL,rawURL};
   }finally{await Promise.allSettled([...(handle?[handle]:[]),...roots].map(node=>node.dispose()));}
 }
