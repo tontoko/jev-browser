@@ -4,6 +4,7 @@ import { transitiveClosure } from './source-scanner.mjs';
 export const PURE_LEAF_AND_LAB_MODULES = [
   'src/types.ts',
   'src/errors.ts',
+  'src/ip-classifier.ts',
   'src/url-policy.ts',
   'src/safety-policy.ts',
   'src/safety-policy-core.ts',

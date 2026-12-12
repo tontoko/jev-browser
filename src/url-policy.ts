@@ -1,4 +1,5 @@
 import { BrowserError } from './errors.js';
+import { classifyIpLiteral, isLoopbackIp } from './ip-classifier.js';
 
 export interface AllowedOriginRule {
   scheme?: 'http:' | 'https:';
@@ -155,82 +156,17 @@ export function matchesAllowedDomain(url: string, allowedDomains: readonly strin
   return matchesParsedUrl(parsed, allowedDomains);
 }
 
-function parseIpv4Octets(host: string): [number, number, number, number] | undefined {
-  const match = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
-  if (!match) return undefined;
-  const octets = [Number(match[1]), Number(match[2]), Number(match[3]), Number(match[4])] as [
-    number,
-    number,
-    number,
-    number,
-  ];
-  if (octets.some(n => !Number.isInteger(n) || n < 0 || n > 255)) return undefined;
-  return octets;
-}
-
-function isPrivateIpv4(octets: [number, number, number, number]): boolean {
-  const [a, b, c] = octets;
-  if (a === 0) return true; // 0.0.0.0/8
-  if (a === 10) return true; // 10.0.0.0/8 RFC1918
-  if (a === 100 && b >= 64 && b <= 127) return true; // 100.64.0.0/10 CGNAT / Alibaba IMDS
-  if (a === 127) return true; // 127.0.0.0/8 loopback
-  if (a === 169 && b === 254) return true; // 169.254.0.0/16 link-local / cloud IMDS
-  if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12 RFC1918
-  if (a === 192 && b === 168) return true; // 192.168.0.0/16 RFC1918
-  if (a === 192 && b === 0 && c === 0) return true; // 192.0.0.0/24 IETF protocol assignments
-  if (a >= 224) return true; // multicast / reserved / broadcast
-  return false;
-}
-
-function parseIpv6Groups(raw: string): number[] | undefined {
-  const stripped = raw.startsWith('[') && raw.endsWith(']') ? raw.slice(1, -1) : raw;
-  const zoneIdx = stripped.indexOf('%');
-  const addr = zoneIdx >= 0 ? stripped.slice(0, zoneIdx) : stripped;
-  if (!addr.includes(':')) return undefined;
-
-  const halves = addr.split('::');
-  if (halves.length > 2) return undefined;
-
-  const parsePart = (part: string): number[] | undefined => {
-    if (!part) return [];
-    const tokens = part.split(':');
-    const out: number[] = [];
-    for (let i = 0; i < tokens.length; i++) {
-      const token = tokens[i]!;
-      if (i === tokens.length - 1 && token.includes('.')) {
-        const ipv4 = parseIpv4Octets(token);
-        if (!ipv4) return undefined;
-        out.push((ipv4[0] << 8) | ipv4[1], (ipv4[2] << 8) | ipv4[3]);
-      } else {
-        if (!/^[0-9a-f]{1,4}$/i.test(token)) return undefined;
-        out.push(Number.parseInt(token, 16));
-      }
-    }
-    return out;
-  };
-
-  const left = parsePart(halves[0]!);
-  if (!left) return undefined;
-  if (halves.length === 1) return left.length === 8 ? left : undefined;
-
-  const right = parsePart(halves[1]!);
-  if (!right) return undefined;
-  const missing = 8 - (left.length + right.length);
-  if (missing < 1) return undefined;
-  return [...left, ...Array<number>(missing).fill(0), ...right];
-}
-
 /** Strict loopback check used for local model endpoints (localhost, [::1], 127.0.0.0/8). */
 export function isLoopbackHost(host: string): boolean {
   const normalized = host.trim().toLowerCase().replace(/\.+$/, '');
-  if (normalized === 'localhost' || normalized === '[::1]') return true;
-  const ipv4 = parseIpv4Octets(normalized);
-  return ipv4 !== undefined && ipv4[0] === 127;
+  if (normalized === 'localhost') return true;
+  return isLoopbackIp(normalized);
 }
 
 /**
- * Returns true for loopback, RFC1918 private, CGNAT, link-local, IPv6 ULA,
- * IPv4-mapped/compatible private IPv6, multicast/reserved, and cloud metadata hostnames.
+ * Returns true for loopback, RFC1918 private, CGNAT, link-local, RFC 2544 benchmarking,
+ * IPv6 ULA/site-local/discard/NAT64/SIIT/6to4/Teredo private ranges, multicast/reserved,
+ * malformed IP literals, and cloud metadata hostnames.
  */
 export function isPrivateOrMetadataHost(host: string): boolean {
   const normalized = host.trim().toLowerCase().replace(/\.+$/, '');
@@ -238,27 +174,8 @@ export function isPrivateOrMetadataHost(host: string): boolean {
   if (normalized === 'localhost' || normalized.endsWith('.localhost')) return true;
   if (METADATA_HOSTS.has(normalized)) return true;
 
-  const ipv4 = parseIpv4Octets(normalized);
-  if (ipv4) return isPrivateIpv4(ipv4);
-
-  if (normalized.includes(':')) {
-    const groups = parseIpv6Groups(normalized);
-    if (!groups) return true; // Fail closed on malformed IPv6 literal.
-    const g0 = groups[0]!;
-    const g5 = groups[5]!;
-    const g6 = groups[6]!;
-    const g7 = groups[7]!;
-    const firstFiveZero = groups[0] === 0 && groups[1] === 0 && groups[2] === 0 && groups[3] === 0 && groups[4] === 0;
-    if (firstFiveZero && g5 === 0 && g6 === 0 && (g7 === 0 || g7 === 1)) return true; // :: or ::1
-    if (firstFiveZero && (g5 === 0xffff || g5 === 0)) {
-      return isPrivateIpv4([(g6 >> 8) & 0xff, g6 & 0xff, (g7 >> 8) & 0xff, g7 & 0xff]);
-    }
-    if ((g0 & 0xfe00) === 0xfc00) return true; // fc00::/7 ULA (includes AWS IPv6 IMDS fd00:ec2::254)
-    if ((g0 & 0xffc0) === 0xfe80) return true; // fe80::/10 link-local
-    if ((g0 & 0xff00) === 0xff00) return true; // ff00::/8 multicast
-  }
-
-  return false;
+  const classification = classifyIpLiteral(normalized);
+  return classification === 'special' || classification === 'invalid';
 }
 
 /**
@@ -344,14 +261,50 @@ function decodePercentOnce(value: string): string {
 }
 
 /**
- * Expands a URL into its raw, canonicalized, and bounded fixed-point percent-decoded forms (up to maxPasses).
- * Reports `exceededDecodeLimit: true` when decoding still mutates after the pass cap so callers can fail closed.
+ * Normalizes a URL's authority via WHATWG URL.parse(): lowercases scheme and hostname,
+ * removes default ports (:80, :443), strips username/password, and strips trailing hostname dots.
+ */
+export function normalizeUrlAuthority(input: string): string | undefined {
+  const parsed = URL.parse(input);
+  if (!parsed) return undefined;
+  parsed.username = '';
+  parsed.password = '';
+  if (parsed.hostname) {
+    const strippedHost = parsed.hostname.replace(/\.+$/, '');
+    if (strippedHost && strippedHost !== parsed.hostname) {
+      parsed.hostname = strippedHost;
+    }
+  }
+  return parsed.href;
+}
+
+function addExpandedVariants(variants: Set<string>, candidate: string): void {
+  variants.add(candidate);
+  const canonical = canonicalizeUrlPath(candidate);
+  variants.add(canonical);
+  const normalized = normalizeUrlAuthority(candidate);
+  if (normalized) {
+    variants.add(normalized);
+    variants.add(canonicalizeUrlPath(normalized));
+  }
+  if (canonical !== candidate) {
+    const normalizedCanonical = normalizeUrlAuthority(canonical);
+    if (normalizedCanonical) {
+      variants.add(normalizedCanonical);
+      variants.add(canonicalizeUrlPath(normalizedCanonical));
+    }
+  }
+}
+
+/**
+ * Expands a URL into its raw, authority-normalized, path-canonicalized, and bounded fixed-point
+ * percent-decoded forms (up to maxPasses). Reports `exceededDecodeLimit: true` when decoding still
+ * mutates after the pass cap so callers can fail closed.
  */
 export function expandUrlVariants(url: string, maxPasses = MAX_PERCENT_DECODE_PASSES): UrlVariantsResult {
   const trimmed = url.trim();
   const variants = new Set<string>([url]);
-  if (trimmed !== url) variants.add(trimmed);
-  variants.add(canonicalizeUrlPath(trimmed));
+  addExpandedVariants(variants, trimmed);
 
   let current = trimmed;
   for (let pass = 0; pass < maxPasses; pass++) {
@@ -359,8 +312,7 @@ export function expandUrlVariants(url: string, maxPasses = MAX_PERCENT_DECODE_PA
     if (decoded === current) {
       return { variants: [...variants], exceededDecodeLimit: false };
     }
-    variants.add(decoded);
-    variants.add(canonicalizeUrlPath(decoded));
+    addExpandedVariants(variants, decoded);
     current = decoded;
   }
 

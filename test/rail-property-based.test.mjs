@@ -373,14 +373,25 @@ describe('Deterministic property-based rails (PBT)', () => {
     for (let i = 0; i < 150; i += 1) {
       const a = 1 + Math.floor(rng() * 250);
       const b = 1 + Math.floor(rng() * 250);
+      const hexPair = ((a << 8) | b).toString(16).padStart(4, '0');
+      const teredoLow = (((a << 8) | b) ^ 0xffff).toString(16).padStart(4, '0');
       const privateTarget = pick(rng, [
         `http://127.0.${a}.${b}/p`,
         `http://10.${a}.${b}.1/p`,
         `http://172.${16 + Math.floor(rng() * 16)}.${a}.${b}/p`,
         `http://192.168.${a}.${b}/p`,
+        `http://198.${18 + (i % 2)}.${a}.${b}/p`,
         `http://169.254.${a}.${b}/latest/meta-data/`,
         `http://[::1]:${1000 + a}/p`,
+        `http://[::ffff:0:127.0.${a}.${b}]/p`,
+        `http://[64:ff9b::10.${a}.${b}.1]/p`,
+        `http://[64:ff9b:1::${a.toString(16)}:${b.toString(16)}]/p`,
+        `http://[2002:7f00:${hexPair}::1]/p`,
+        `http://[2002:c612:${hexPair}::1]/p`,
+        `http://[2001:0:4136:e378:8000:63bf:80ff:${teredoLow}]/p`,
         `http://[fd${a.toString(16).padStart(2, '0')}::1]/p`,
+        `http://[fec0::${a.toString(16)}:${b.toString(16)}]/p`,
+        `http://[100::${a.toString(16)}:${b.toString(16)}]/p`,
         `http://metadata.google.internal/${randomAlphaNum(rng, 2, 6)}`,
       ]);
       assert.ok(policyDenies(policy, { url: privateTarget, method: 'GET', isNavigation: false }), `iteration ${i}: must block private subresource ${privateTarget}`);
@@ -388,6 +399,46 @@ describe('Deterministic property-based rails (PBT)', () => {
       const publicCdn = `https://cdn-${randomAlphaNum(rng, 3, 6).toLowerCase()}.example.net/${randomAlphaNum(rng, 3, 8)}.js`;
       assert.equal(policyDenies(policy, { url: publicCdn, method: 'GET', isNavigation: false }), undefined);
       assert.ok(policyDenies(strictPolicy, { url: publicCdn, method: 'GET', isNavigation: false }));
+    }
+  });
+
+  test('PBT: authority mutations (default ports, userinfo, trailing dots) combined with encoding/traversal never evade origin-anchored block rules (150 cases)', () => {
+    const rng = createRng(0x41555448);
+    const patternPolicy = {
+      blockedUrlPatterns: ['https://example.com/admin/*', 'http://example.com/admin/*'],
+    };
+    const requestPolicy = {
+      blockedRequests: [
+        { method: 'POST', urlPattern: 'https://example.com/admin/*' },
+        { method: 'POST', urlPattern: 'http://example.com/admin/*' },
+      ],
+    };
+    const redirectPolicy = { allowedDomains: [], safetyPolicy: patternPolicy };
+
+    for (let i = 0; i < 150; i += 1) {
+      const isHttps = i % 2 === 0;
+      const scheme = isHttps ? pick(rng, ['https', 'HTTPS', 'Https']) : pick(rng, ['http', 'HTTP', 'Http']);
+      const port = pick(rng, ['', isHttps ? ':443' : ':80']);
+      const user = randomAlphaNum(rng, 3, 8);
+      const pass = randomAlphaNum(rng, 4, 8);
+      const userinfo = pick(rng, ['', `${user}@`, `${user}:${pass}@`]);
+      const host = `${pick(rng, ['example.com', 'EXAMPLE.COM', 'Example.Com'])}${pick(rng, ['', '.', '..'])}`;
+      const slug = randomAlphaNum(rng, 2, 8);
+      const pathVariant = pick(rng, [
+        `/admin/${slug}`,
+        `/%61dmin/${slug}`,
+        `/%2561dmin/${slug}`,
+        `/${randomAlphaNum(rng, 2, 5)}/../admin/${slug}`,
+        `/admin//${slug}`,
+        `/admin/./${slug}`,
+      ]);
+      const blockedUrl = `${scheme}://${userinfo}${host}${port}${pathVariant}`;
+      assert.ok(evaluateSafetyPolicy(patternPolicy, { url: blockedUrl, method: 'GET' }), `iteration ${i}: blockedUrlPatterns must block ${blockedUrl}`);
+      assert.ok(evaluateSafetyPolicy(requestPolicy, { url: blockedUrl, method: 'POST' }), `iteration ${i}: blockedRequests must block POST ${blockedUrl}`);
+      assert.ok(policyDenies(redirectPolicy, { url: blockedUrl, method: 'GET', isNavigation: false }), `iteration ${i}: policyDenies must block ${blockedUrl}`);
+
+      const safeUrl = `${scheme}://${userinfo}${host}${port}/public/${slug}`;
+      assert.equal(evaluateSafetyPolicy(patternPolicy, { url: safeUrl, method: 'GET' }), undefined, `iteration ${i}: benign path must remain allowed: ${safeUrl}`);
     }
   });
 

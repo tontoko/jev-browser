@@ -17,6 +17,7 @@ import {
 } from '../dist/safety-policy.js';
 import { SqliteDecisionCache, SqliteTrajectoryStore } from '../dist/sqlite-store.js';
 import { extractTrajectory } from '../dist/trajectory.js';
+import { evaluateOriginPolicy, isPrivateOrMetadataHost } from '../dist/url-policy.js';
 
 describe('Security & fail-closed invariant rails', () => {
   test('SafetyPolicy fails closed on disallowed origins, uppercase schemes, userinfo tricks, and dangerous schemes', () => {
@@ -450,6 +451,71 @@ describe('Security & fail-closed invariant rails', () => {
     assert.equal(policyDenies(redirectPolicy, { url: 'https://cdn.example.net/app.css', method: 'GET', isNavigation: false }), undefined);
     assert.ok(evaluateSafetyPolicy(strictPolicy, { url: 'https://cdn.example.net/app.css', isNavigation: false }));
     assert.equal(evaluateSafetyPolicy({ allowedOrigins: ['127.0.0.1'] }, { url: 'http://127.0.0.1:3000/api', isNavigation: false }), undefined);
+    assert.equal(evaluateSafetyPolicy({ allowedOrigins: ['[::1]'] }, { url: 'http://[::1]:3000/api', isNavigation: false }), undefined);
+    assert.equal(evaluateSafetyPolicy({ allowedOrigins: ['[::1]'] }, { url: 'http://[::1]:3000/home', isNavigation: true }), undefined);
+  });
+
+  test('128-bit IP classifier blocks SIIT, NAT64, 6to4, Teredo, site-local, discard, RFC 2544, and malformed literals while allowing public IPs', () => {
+    const specialHosts = [
+      '[::ffff:0:127.0.0.1]',
+      '[64:ff9b::127.0.0.1]',
+      '[64:ff9b:1::127.0.0.1]',
+      '[2002:7f00:1::]',
+      '[2001:0:4136:e378:8000:63bf:80ff:fffe]',
+      '[fec0::1]',
+      '[100::1]',
+      '198.18.0.1',
+      '198.19.255.254',
+    ];
+    const safetyPolicy = { allowedOrigins: ['https://app.example'] };
+    const redirectPolicy = { allowedDomains: ['https://app.example'] };
+    for (const host of specialHosts) {
+      const url = `http://${host}/probe`;
+      assert.equal(isPrivateOrMetadataHost(host), true, `expected private/special host: ${host}`);
+      assert.ok(evaluateOriginPolicy(url, ['https://app.example'], { isNavigation: false, label: 'allowedOrigins' }), `evaluateOriginPolicy must block ${url}`);
+      assert.ok(evaluateSafetyPolicy(safetyPolicy, { url, isNavigation: false }), `evaluateSafetyPolicy must block ${url}`);
+      assert.ok(policyDenies(redirectPolicy, { url, method: 'GET', isNavigation: false }), `policyDenies must block ${url}`);
+    }
+    for (const malformed of ['[::1', '[zzzz::1]', '1:2:3:4:5:6:7:8:9']) {
+      assert.equal(isPrivateOrMetadataHost(malformed), true, `malformed IP must fail closed: ${malformed}`);
+    }
+    for (const publicHost of ['93.184.216.34', '198.17.255.255', '198.20.0.0', '[2606:4700:4700::1111]', '[2001:4860:4860::8888]']) {
+      assert.equal(isPrivateOrMetadataHost(publicHost), false, `public IP must be allowed: ${publicHost}`);
+      assert.equal(evaluateOriginPolicy(`https://${publicHost}/asset.js`, ['https://app.example'], { isNavigation: false, label: 'allowedOrigins' }), undefined);
+    }
+  });
+
+  test('authority normalizer blocks default ports, userinfo, and trailing dots across blockedUrlPatterns, blockedRequests, and policyDenies', () => {
+    const safetyPolicy = {
+      blockedUrlPatterns: ['https://example.com/admin/*', 'http://example.com/internal/*'],
+      blockedRequests: [
+        { method: 'POST', urlPattern: 'https://example.com/admin/*' },
+        { method: 'DELETE', urlPattern: 'http://example.com/internal/*' },
+      ],
+    };
+    const redirectPolicy = { allowedDomains: [], safetyPolicy };
+    const httpsMutations = [
+      'https://example.com:443/admin/users',
+      'https://user@example.com/admin/users',
+      'https://user:pass@example.com/admin/users',
+      'https://example.com./admin/users',
+      'HTTPS://user:pass@EXAMPLE.COM.:443/admin/users',
+      'https://user:pass@example.com.:443/%2561dmin/users',
+      'https://user@example.com:443/a/../admin//users',
+      'https://example.com.:443/a/%2f..%2fadmin/users',
+    ];
+    for (const url of httpsMutations) {
+      assert.ok(evaluateSafetyPolicy(safetyPolicy, { url, method: 'GET' }), `blockedUrlPatterns must block ${url}`);
+      assert.ok(evaluateSafetyPolicy({ blockedRequests: safetyPolicy.blockedRequests }, { url, method: 'POST' }), `blockedRequests must block POST ${url}`);
+      assert.ok(policyDenies(redirectPolicy, { url, method: 'GET', isNavigation: false }), `policyDenies must block ${url}`);
+    }
+    for (const url of ['http://example.com:80/internal/status', 'http://user:pass@example.com.:80/x/../%69nternal/status']) {
+      assert.ok(evaluateSafetyPolicy(safetyPolicy, { url, method: 'GET' }), `blockedUrlPatterns must block ${url}`);
+      assert.ok(evaluateSafetyPolicy({ blockedRequests: safetyPolicy.blockedRequests }, { url, method: 'DELETE' }), `blockedRequests must block DELETE ${url}`);
+      assert.ok(policyDenies(redirectPolicy, { url, method: 'DELETE', isNavigation: false }), `policyDenies must block ${url}`);
+    }
+    assert.equal(evaluateSafetyPolicy(safetyPolicy, { url: 'https://example.com:443/public/ok', method: 'GET' }), undefined);
+    assert.equal(evaluateSafetyPolicy({ blockedRequests: safetyPolicy.blockedRequests }, { url: 'https://example.com:443/admin/users', method: 'GET' }), undefined);
   });
 
 });
