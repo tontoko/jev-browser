@@ -11,14 +11,36 @@ import { httpServer } from './helpers.mjs';
 const cli = fileURLToPath(new URL('../dist/cli.js', import.meta.url));
 const browserType = { chromium, firefox, webkit }[process.env.JEV_BROWSER ?? 'chromium'];
 const freePort = () => new Promise((resolve, reject) => { const server = createServer(); server.once('error', reject); server.listen(0, '127.0.0.1', () => { const { port } = server.address(); server.close(() => resolve(port)); }); });
+const isAddrInUse = error => error?.code === 'EADDRINUSE' || /EADDRINUSE/i.test(String(error?.message ?? error));
 // A Playwright browser server stands in for a remote browser that is not up yet, then goes away.
-async function remoteBrowser(t) {
-  const port = await freePort(), wsPath = `/${randomUUID()}`;
+async function remoteBrowser(t, { started = false } = {}) {
+  const wsPath = `/${randomUUID()}`;
   let server;
   t.after(() => server?.close());
+  let port;
+  let endpoint;
+  if (started) {
+    server = await browserType.launchServer({ host: '127.0.0.1', port: 0, wsPath });
+    endpoint = server.wsEndpoint();
+    port = Number(new URL(endpoint).port);
+  } else {
+    port = await freePort();
+    endpoint = `ws://127.0.0.1:${port}${wsPath}`;
+  }
   return {
-    endpoint: `ws://127.0.0.1:${port}${wsPath}`,
-    async start() { server = await browserType.launchServer({ host: '127.0.0.1', port, wsPath }); },
+    endpoint,
+    async start() {
+      const maxAttempts = 10;
+      for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+        try {
+          server = await browserType.launchServer({ host: '127.0.0.1', port, wsPath });
+          return;
+        } catch (error) {
+          if (!isAddrInUse(error) || attempt === maxAttempts) throw error;
+          await new Promise(resolve => setTimeout(resolve, attempt * 50));
+        }
+      }
+    },
     async stop() { await server.close(); server = undefined; },
   };
 }
@@ -46,8 +68,7 @@ test('a failed lazy MCP launch is not cached, so the next tool call can start th
 
 for (const screenOnly of [false, true]) {
   test(`a disconnected MCP browser ${screenOnly ? 'ends a screen-only session' : 'is replaced by the next tool call'}`, async t => {
-    const remote = await remoteBrowser(t);
-    await remote.start();
+    const remote = await remoteBrowser(t, { started: true });
     const { client, site } = await connect(t, ['--ws-endpoint', remote.endpoint, ...(screenOnly ? ['--screen-only'] : [])]);
     const call = () => screenOnly ? client.callTool({ name: 'browser_screen', arguments: { action: 'look' } }) : client.callTool({ name: 'browser_goto', arguments: { url: site.url } });
     const first = await call();

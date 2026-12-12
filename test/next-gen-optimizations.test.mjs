@@ -1,10 +1,9 @@
 import assert from 'node:assert/strict';
-import http from 'node:http';
 import test from 'node:test';
 import { Client, InMemoryTransport } from '@modelcontextprotocol/client';
 import { JevBrowser, matchesAllowedDomain } from '../dist/index.js';
 import { createMcpServer } from '../dist/mcp.js';
-import { fixtureBrowser } from './helpers.mjs';
+import { fixtureBrowser, httpServer } from './helpers.mjs';
 
 async function connectMcp(t, core, options = {}) {
   const server = createMcpServer(core, options);
@@ -131,7 +130,7 @@ test('browser_read extracts clean main text and strips nav/footer/script noise',
 
 test('blockResources aborts blocked types and allowedDomains blocks unauthorized hosts', async t => {
   let imageRequested = false;
-  const server = http.createServer((req, res) => {
+  const server = await httpServer((req, res) => {
     if (req.url === '/pixel.png') {
       imageRequested = true;
       res.writeHead(200, { 'content-type': 'image/png' });
@@ -141,8 +140,6 @@ test('blockResources aborts blocked types and allowedDomains blocks unauthorized
     res.writeHead(200, { 'content-type': 'text/html' });
     res.end('<html><body><h1>Fast Page</h1><img src="/pixel.png" /></body></html>');
   });
-  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
-  const { port } = server.address();
   t.after(() => server.close());
 
   const browser = await fixtureBrowser();
@@ -151,13 +148,13 @@ test('blockResources aborts blocked types and allowedDomains blocks unauthorized
   // Only Chromium can check redirect hops; the other engines refuse the allowlist unless the caller accepts that.
   if ((process.env.JEV_BROWSER ?? 'chromium') !== 'chromium') {
     const refused = new JevBrowser({ page, allowedDomains: ['127.0.0.1'] });
-    await assert.rejects(refused.goto(`http://127.0.0.1:${port}/`), err => err.code === 'CONFIG' && /allowedDomains cannot check HTTP redirect hops/.test(err.message));
+    await assert.rejects(refused.goto(`${server.url}/`), err => err.code === 'CONFIG' && /allowedDomains cannot check HTTP redirect hops/.test(err.message));
     await refused.close();
   }
   const core = new JevBrowser({ page, blockResources: ['image'], allowedDomains: ['127.0.0.1'], ...((process.env.JEV_BROWSER ?? 'chromium') === 'chromium' ? {} : { allowUnverifiedRedirects: true }) });
   t.after(async () => { await core.close(); await context.close(); await browser.close(); });
 
-  await core.goto(`http://127.0.0.1:${port}/`);
+  await core.goto(`${server.url}/`);
   assert.equal(imageRequested, false, 'Blocked image resource must never hit the server');
 
   await assert.rejects(

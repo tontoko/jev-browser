@@ -1,7 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
-import http from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -16,7 +15,7 @@ import {
 } from '../dist/index.js';
 import { parseCLI } from '../dist/cli-options.js';
 import { createMcpServer } from '../dist/mcp.js';
-import { engine, fixtureBrowser } from './helpers.mjs';
+import { engine, fixtureBrowser, httpServer } from './helpers.mjs';
 
 async function connectMcp(t, core, options = {}) {
   const server = createMcpServer(core, options);
@@ -116,7 +115,7 @@ test('mobile-one-hand preset detects sticky-bar occlusion, <44px touch targets, 
 });
 
 test('perf_audit aggregates Server-Timing, detects HTTP 5xx & console errors, and evaluates budgets', async t => {
-  const server = http.createServer((req, res) => {
+  const site = await httpServer((req, res) => {
     if (req.url === '/api/fail') {
       res.writeHead(500, { 'content-type': 'application/json', 'server-timing': 'db;dur=42.5, render;dur=12.0' });
       res.end('{"error":"boom"}');
@@ -133,9 +132,7 @@ test('perf_audit aggregates Server-Timing, detects HTTP 5xx & console errors, an
       </body></html>
     `);
   });
-  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
-  const { port } = server.address();
-  t.after(() => server.close());
+  t.after(() => site.close());
 
   const browser = await fixtureBrowser();
   const context = await browser.newContext();
@@ -143,7 +140,7 @@ test('perf_audit aggregates Server-Timing, detects HTTP 5xx & console errors, an
   const core = new JevBrowser({ page });
   t.after(async () => { await core.close(); await context.close(); await browser.close(); });
 
-  await core.goto(`http://127.0.0.1:${port}/`);
+  await core.goto(`${site.url}/`);
   await page.waitForTimeout(150);
 
   const audit = await core.perfAudit({
@@ -183,7 +180,7 @@ test('storageState TTL freshness check and SafetyPolicy block checkout/destructi
 
   // 3. Live browser enforcement of SafetyPolicy
   let deleteHitServer = false;
-  const server = http.createServer((req, res) => {
+  const site = await httpServer((req, res) => {
     if (req.url === '/api/account/delete') {
       deleteHitServer = true;
       res.writeHead(200);
@@ -193,9 +190,7 @@ test('storageState TTL freshness check and SafetyPolicy block checkout/destructi
     res.writeHead(200, { 'content-type': 'text/html' });
     res.end('<html><body><button id="del" onclick="fetch(\'/api/account/delete\', { method: \'POST\' }).catch(()=>{})">Delete</button></body></html>');
   });
-  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
-  const { port } = server.address();
-  t.after(() => server.close());
+  t.after(() => site.close());
 
   const browser = await fixtureBrowser();
   const context = await browser.newContext();
@@ -205,10 +200,10 @@ test('storageState TTL freshness check and SafetyPolicy block checkout/destructi
   t.after(async () => { await core.close(); await context.close(); await browser.close(); });
 
   // Blocked navigation to /checkout
-  await assert.rejects(core.goto(`http://127.0.0.1:${port}/checkout/start`), { code: 'ACTION_DENIED' });
+  await assert.rejects(core.goto(`${site.url}/checkout/start`), { code: 'ACTION_DENIED' });
 
   // Allowed page, then destructive POST is blocked before hitting the server
-  await core.goto(`http://127.0.0.1:${port}/dashboard`);
+  await core.goto(`${site.url}/dashboard`);
   await core.native({ command: 'click', target: '#del' });
   await page.waitForTimeout(100);
   assert.equal(deleteHitServer, false, 'Destructive POST must never reach the server');
@@ -246,14 +241,12 @@ test('SafetyPolicy rules treat a literal ? as the query separator and case or pe
 
 test('SafetyPolicy stops a percent-encoded click before it leaves the browser', async t => {
   let deleteHitServer = false;
-  const server = http.createServer((req, res) => {
+  const site = await httpServer((req, res) => {
     if (req.url.startsWith('/%64elete') || req.url.startsWith('/delete')) { deleteHitServer = true; res.writeHead(200); res.end('deleted'); return; }
     res.writeHead(200, { 'content-type': 'text/html' });
     res.end('<html><body><a id="l" href="/%64elete?id=7">go</a></body></html>');
   });
-  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
-  const { port } = server.address();
-  t.after(() => server.close());
+  t.after(() => site.close());
 
   const browser = await fixtureBrowser();
   const context = await browser.newContext();
@@ -261,7 +254,7 @@ test('SafetyPolicy stops a percent-encoded click before it leaves the browser', 
   const core = new JevBrowser({ page, safetyPolicy: { blockedUrlPatterns: ['**/delete**'] }, ...unverifiedRedirects() });
   t.after(async () => { await core.close(); await context.close(); await browser.close(); });
 
-  await core.goto(`http://127.0.0.1:${port}/dashboard`);
+  await core.goto(`${site.url}/dashboard`);
   await core.native({ command: 'click', target: '#l' }).catch(() => undefined);
   await page.waitForTimeout(200);
   assert.equal(deleteHitServer, false, 'The encoded destructive navigation must never reach the server');
@@ -271,12 +264,17 @@ test('SafetyPolicy stops a percent-encoded click before it leaves the browser', 
 // Playwright's route() never sees the request a 302/307 leads to; before the guard the redirected request reached the
 // server. Chromium reports every redirected request to the per-page CDP session the guard holds, so the hop is judged
 // before it leaves the browser, by the same rules as any request.
-/** GET /redir answers 302 to /checkout/start, POST /pay 307 to /account/purge, GET /away 302 to the same port on localhost. */
-function redirectSite() {
+/** GET /redir answers 302 to /checkout/start, POST /pay 307 to /account/purge, GET /away 302 to a second 127.0.0.1 origin. */
+async function redirectSite(t) {
   const hits = [];
-  const server = http.createServer((req, res) => {
+  const otherServer = await httpServer((req, res) => {
     hits.push(`${req.method} ${req.url}`);
-    const location = req.url === '/away' ? `http://localhost:${server.address().port}/landing`
+    res.writeHead(200, { 'content-type': 'text/html' });
+    res.end(`<html><body>other ${req.url}</body></html>`);
+  });
+  const mainServer = await httpServer((req, res) => {
+    hits.push(`${req.method} ${req.url}`);
+    const location = req.url === '/away' ? `${otherServer.url}/landing`
       : req.url === '/pay' && req.method === 'POST' ? '/account/purge' : '/checkout/start';
     if (req.url === '/away' || req.url === '/redir' || (req.url === '/pay' && req.method === 'POST')) {
       res.writeHead(req.method === 'POST' ? 307 : 302, { location });
@@ -286,13 +284,8 @@ function redirectSite() {
     res.writeHead(200, { 'content-type': 'text/html' });
     res.end(`<html><body>shop ${req.url}</body></html>`);
   });
-  return {
-    hits, server,
-    async listen() {
-      await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
-      return `http://127.0.0.1:${server.address().port}`;
-    },
-  };
+  t.after(async () => { await mainServer.close(); await otherServer.close(); });
+  return { hits, base: mainServer.url, other: otherServer.url };
 }
 /** A browser and a context; every core made on it is closed after the test, before the browser. */
 async function policyFixture(t) {
@@ -304,10 +297,9 @@ async function policyFixture(t) {
 }
 
 test('SafetyPolicy stops server redirect hops (GET 302 and POST 307) before they leave the browser', { skip: chromiumOnly }, async t => {
-  const site = redirectSite();
-  const base = await site.listen();
+  const site = await redirectSite(t);
+  const { base } = site;
   const { core } = await policyFixture(t);
-  t.after(() => { site.server.closeAllConnections(); site.server.close(); });
   const guarded = await core({
     safetyPolicy: { blockedUrlPatterns: ['**/checkout**'], blockedRequests: [{ method: 'POST', urlPattern: '**/purge**', reason: 'Destructive purge' }] },
   });
@@ -327,32 +319,30 @@ test('SafetyPolicy stops server redirect hops (GET 302 and POST 307) before they
 });
 
 test('a redirect the policy allows is followed normally and a hop outside allowedDomains is stopped', { skip: chromiumOnly }, async t => {
-  const site = redirectSite();
-  const base = await site.listen(), other = `http://localhost:${site.server.address().port}`;
+  const site = await redirectSite(t);
+  const { base, other } = site;
   const { core } = await policyFixture(t);
-  t.after(() => { site.server.closeAllConnections(); site.server.close(); });
 
-  // A hop to an allowed host is followed like any other navigation.
-  const open = await core({ allowedDomains: ['127.0.0.1', 'localhost'] });
+  // A hop to an allowed origin is followed like any other navigation.
+  const open = await core({ allowedDomains: [base, other] });
   assert.equal((await open.goto(`${base}/away`)).url, `${other}/landing`);
   assert.deepEqual(site.hits, ['GET /away', 'GET /landing']);
   await open.close();
 
-  // A hop to a host outside the allowlist is stopped inside the browser and recorded.
+  // A hop to an origin outside the allowlist is stopped inside the browser and recorded.
   site.hits.length = 0;
-  const strict = await core({ allowedDomains: ['127.0.0.1'] });
+  const strict = await core({ allowedDomains: [base] });
   await assert.rejects(strict.goto(`${base}/away`), /ERR_BLOCKED_BY_CLIENT/);
   assert.deepEqual(site.hits, ['GET /away']);
   assert.deepEqual(strict.getBlockedPolicyEvents().map(e => [e.method, e.url, e.reason]), [
-    ['GET', `${other}/landing`, 'Redirect hop: Navigation to localhost is blocked by allowedDomains.'],
+    ['GET', `${other}/landing`, 'Redirect hop: Navigation to 127.0.0.1 is blocked by allowedDomains.'],
   ]);
 });
 
 test('a tab the library opens is checked before it navigates, and a page-opened popup from its next navigation on', { skip: chromiumOnly }, async t => {
-  const site = redirectSite();
-  const base = await site.listen();
+  const site = await redirectSite(t);
+  const { base } = site;
   const { context, core } = await policyFixture(t);
-  t.after(() => { site.server.closeAllConnections(); site.server.close(); });
   const main = await core({ safetyPolicy: { blockedUrlPatterns: ['**/checkout**'] } });
   await main.goto(`${base}/dashboard`);
 
@@ -378,10 +368,9 @@ test('a tab the library opens is checked before it navigates, and a page-opened 
 test('an engine that cannot pause redirect hops refuses allowedDomains and safetyPolicy unless unverified redirects are accepted', {
   skip: engineName === 'chromium' && 'Chromium checks every redirect hop; there is nothing to accept.',
 }, async t => {
-  const site = redirectSite();
-  const base = await site.listen();
+  const site = await redirectSite(t);
+  const { base } = site;
   const { context, core } = await policyFixture(t);
-  t.after(() => { site.server.closeAllConnections(); site.server.close(); });
   const safetyPolicy = { blockedUrlPatterns: ['**/checkout**'] };
 
   // A borrowed page: every operation is refused and nothing is sent.
