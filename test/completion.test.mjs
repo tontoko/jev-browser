@@ -107,3 +107,51 @@ test('readback: genuinely undisplayed field stays unobserved even when unrelated
  assert.deepEqual(result?.verification.readback,['/email']);
  assert.deepEqual(result?.verification.unobserved,['/nickname']);
 });
+
+test('readback: duplicate source claim across equal-valued inputs cannot hide a conflicting field',async()=>{
+ const supplied=flattenInputs({name:'Alice',reviewer:'Alice'}).map(i=>({...i,applied:true}));
+ const current={...snapshot,
+  texts:[
+   {id:'t1',frame:0,text:'Name',context:'Name Alice',role:'term'},
+   {id:'t2',frame:0,text:'Alice',context:'Name Alice',role:'definition'},
+   {id:'t3',frame:0,text:'Reviewer',context:'Reviewer Bob',role:'term'},
+   {id:'t4',frame:0,text:'Bob',context:'Reviewer Bob',role:'definition'},
+  ],
+  records:[{id:'rec',frame:0,textIds:['t1','t2','t3','t4'],context:'Name Alice Reviewer Bob',readOnly:true}],
+ };
+ const result=await verifyReadback(new Map(),current,'Create the record',supplied,async()=>({answers:{completion:{choice:'complete',confidence:1},read_0:{choice:'t2',confidence:1},read_1:{choice:'t2',confidence:1}}}));
+ assert.equal(result,undefined);
+});
+
+test('readback: two equal-valued inputs claiming two distinct matching nodes certify final',async()=>{
+ const supplied=flattenInputs({name:'Alice',reviewer:'Alice'}).map(i=>({...i,applied:true}));
+ const current={...snapshot,
+  texts:[
+   {id:'t1',frame:0,text:'Name',context:'Name Alice',role:'term'},
+   {id:'t2',frame:0,text:'Alice',context:'Name Alice',role:'definition'},
+   {id:'t3',frame:0,text:'Reviewer',context:'Reviewer Alice',role:'term'},
+   {id:'t4',frame:0,text:'Alice',context:'Reviewer Alice',role:'definition'},
+  ],
+  records:[{id:'rec',frame:0,textIds:['t1','t2','t3','t4'],context:'Name Alice Reviewer Alice',readOnly:true}],
+ };
+ const result=await verifyReadback(new Map(),current,'Create the record',supplied,async()=>({answers:{completion:{choice:'complete',confidence:1},read_0:{choice:'t2',confidence:1},read_1:{choice:'t4',confidence:1}}}));
+ assert.equal(result?.stage,'final');
+ assert.deepEqual(result?.verification.readback,['/name','/reviewer']);
+ assert.deepEqual(result?.verification.unobserved,[]);
+});
+
+test('readback: equal-valued undisplayed second input selects __none__ and stays unobserved',async()=>{
+ const supplied=flattenInputs({name:'Alice',reviewer:'Alice'}).map(i=>({...i,applied:true}));
+ const current={...snapshot,
+  texts:[
+   {id:'t1',frame:0,text:'Name',context:'Name Alice',role:'term'},
+   {id:'t2',frame:0,text:'Alice',context:'Name Alice',role:'definition'},
+  ],
+  records:[{id:'rec',frame:0,textIds:['t1','t2'],context:'Name Alice',readOnly:true}],
+ };
+ const result=await verifyReadback(new Map(),current,'Create the record',supplied,async()=>({answers:{completion:{choice:'complete',confidence:1},read_0:{choice:'t2',confidence:1},read_1:{choice:'__none__',confidence:1}}}));
+ assert.equal(result?.stage,'final');
+ assert.deepEqual(result?.verification.readback,['/name']);
+ assert.deepEqual(result?.verification.unobserved,['/reviewer']);
+});
+

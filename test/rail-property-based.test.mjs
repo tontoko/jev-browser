@@ -324,6 +324,45 @@ describe('Deterministic property-based rails (PBT)', () => {
     }
   });
 
+  test('PBT: verifyReadback rejects duplicate source.id claims across equal-valued field pairs (100 randomized records)', async () => {
+    const rng = createRng(0x44555045);
+    const fieldPairs = [
+      ['name', 'reviewer'],
+      ['owner', 'approver'],
+      ['billingCity', 'shippingCity'],
+      ['author', 'assignee'],
+      ['primaryContact', 'backupContact'],
+      ['department', 'team'],
+    ];
+    for (let i = 0; i < 100; i += 1) {
+      const [firstField, secondField] = pick(rng, fieldPairs);
+      const sharedVal = `Shared-${randomAlphaNum(rng, 4, 8)}`;
+      const wrongVal = `Wrong-${randomAlphaNum(rng, 4, 8)}`;
+      const firstLabel = firstField.replace(/([a-z])([A-Z])/g, '$1 $2').replace(/^./, c => c.toUpperCase());
+      const secondLabel = secondField.replace(/([a-z])([A-Z])/g, '$1 $2').replace(/^./, c => c.toUpperCase());
+      const inputs = flattenInputs({ [firstField]: sharedVal, [secondField]: sharedVal }).map(item => ({ ...item, applied: true }));
+      const snapshot = {
+        id: `snap-dup-${i}`, url: 'https://example.invalid/new', title: 'Record', elements: [],
+        scroll: { y: 0, maxY: 0, height: 720 }, truncated: false, truncatedTexts: false, truncatedElements: false,
+        texts: [
+          { id: 'shared_term', frame: 0, text: firstLabel, context: `${firstLabel} ${sharedVal}`, role: 'term' },
+          { id: 'shared_val', frame: 0, text: sharedVal, context: `${firstLabel} ${sharedVal}`, role: 'definition' },
+          { id: 'conflict_term', frame: 0, text: secondLabel, context: `${secondLabel} ${wrongVal}`, role: 'term' },
+          { id: 'conflict_val', frame: 0, text: wrongVal, context: `${secondLabel} ${wrongVal}`, role: 'definition' },
+        ],
+        records: [{
+          id: `rec-dup-${i}`, frame: 0, textIds: ['shared_term', 'shared_val', 'conflict_term', 'conflict_val'],
+          context: `${firstLabel} ${sharedVal} ${secondLabel} ${wrongVal}`, readOnly: true,
+        }],
+      };
+      const rejected = await verifyReadback(
+        new Map(), snapshot, 'Create record', inputs,
+        async () => ({ answers: { completion: { choice: 'complete', confidence: 1 }, read_0: { choice: 'shared_val', confidence: 1 }, read_1: { choice: 'shared_val', confidence: 1 } } }),
+      );
+      assert.equal(rejected, undefined, `iteration ${i}: duplicate source claim must not verify (${firstField}, ${secondField})`);
+    }
+  });
+
   test('PBT: allowlist scheme/port/IPv6 rules enforce exact constraints across 150 randomized URLs', () => {
     const rng = createRng(0x55524c50);
     for (let i = 0; i < 150; i += 1) {

@@ -109,7 +109,7 @@ export async function verifyReadback(
     const choice=result.answers[`read_${index}`]?.choice;
     if(choice==='__none__'){unobserved.push(input.path);unobservedInputs.push(input);continue;}
     const source=valueSources.find(source=>source.id===choice);
-    if(!source||!sourceMatches(input,source))return;
+    if(!source||claimed.has(source.id)||!sourceMatches(input,source))return;
     claimed.add(source.id);
     readback.push(input.path);
   }
