@@ -36,6 +36,7 @@ export interface TraceReplayFailure {
   readonly completedSteps: readonly CompletedTraceStep[];
   readonly url?: string;
   readonly urls?: Readonly<Record<string, string>>;
+  readonly cleanupErrors?: readonly string[];
 }
 
 const MAX_DIFF_ITEMS = 50;
@@ -137,6 +138,11 @@ export function sanitizeFailure(failure: TraceReplayFailure): TraceReplayFailure
     durationMs: step.durationMs,
   }));
 
+  const sanitizedCleanupErrors =
+    failure.cleanupErrors && failure.cleanupErrors.length > 0
+      ? failure.cleanupErrors.map(err => redactString(err))
+      : undefined;
+
   return {
     phase: failure.phase,
     stepIndex: failure.stepIndex,
@@ -156,6 +162,7 @@ export function sanitizeFailure(failure: TraceReplayFailure): TraceReplayFailure
     completedSteps: sanitizedSteps,
     ...(failure.url !== undefined ? { url: sanitizeUrl(failure.url) } : {}),
     ...(sanitizedUrls !== undefined ? { urls: sanitizedUrls } : {}),
+    ...(sanitizedCleanupErrors ? { cleanupErrors: sanitizedCleanupErrors } : {}),
   };
 }
 
@@ -206,6 +213,13 @@ export function formatTraceFailure(failure: TraceReplayFailure): string {
     lines.push(`Completed prefix (${safe.completedSteps.length}): ${prefix}`);
   } else {
     lines.push('Completed prefix (0): <none>');
+  }
+
+  if (safe.cleanupErrors && safe.cleanupErrors.length > 0) {
+    lines.push('Cleanup errors:');
+    for (const cleanupErr of safe.cleanupErrors) {
+      lines.push(`  - ${cleanupErr}`);
+    }
   }
 
   return redactString(lines.join('\n'));

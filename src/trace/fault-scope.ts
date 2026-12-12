@@ -7,6 +7,7 @@ export type RouteUrlMatcher = string | RegExp | ((url: URL) => boolean);
 export type RouteHandler = (route: Route, request: Request) => Promise<void> | void;
 
 export interface NativeRouteInstallCommand {
+  readonly command?: never;
   readonly action: 'fulfill' | 'abort';
   readonly pattern: string;
   readonly status?: number;
@@ -43,6 +44,61 @@ interface RegisteredDisposer {
   readonly dispose: () => Promise<void> | void;
 }
 
+const CLOSED_TARGET_RE =
+  /Target page, context or browser has been closed|Target closed|Browser has been closed|Context has been closed|Page has been closed|Session is closed/i;
+
+function isClosedTargetError(error: unknown): boolean {
+  if (error instanceof BrowserError && (error.code === 'CLOSED' || error.code === 'TAB_CLOSED')) {
+    return true;
+  }
+  const message = error instanceof Error ? error.message : String(error);
+  return CLOSED_TARGET_RE.test(message);
+}
+
+function isPageClosed(page: Page | undefined): boolean {
+  return Boolean(page && typeof page.isClosed === 'function' && page.isClosed());
+}
+
+function isContextClosed(context: BrowserContext): boolean {
+  const maybeClosed = context as { isClosed?: () => boolean };
+  if (typeof maybeClosed.isClosed === 'function' && maybeClosed.isClosed()) return true;
+  if (typeof context.browser === 'function') {
+    const owner = context.browser();
+    if (owner && typeof owner.isConnected === 'function' && !owner.isConnected()) return true;
+  }
+  return false;
+}
+
+async function safeUnroutePage(page: Page, url: RouteUrlMatcher, handler: RouteHandler): Promise<void> {
+  if (isPageClosed(page)) return;
+  try {
+    await page.unroute(url, handler);
+  } catch (error) {
+    if (isClosedTargetError(error)) return;
+    throw error;
+  }
+}
+
+async function safeUnrouteContext(context: BrowserContext, url: RouteUrlMatcher, handler: RouteHandler): Promise<void> {
+  if (isContextClosed(context)) return;
+  try {
+    await context.unroute(url, handler);
+  } catch (error) {
+    if (isClosedTargetError(error)) return;
+    throw error;
+  }
+}
+
+async function safeRemoveNativeRoute(browser: JevBrowser, pattern: string): Promise<void> {
+  if (browser.isClosed || isPageClosed(browser.page)) return;
+  try {
+    await browser.native({ command: 'route', action: 'remove', pattern });
+  } catch (error) {
+    if (isClosedTargetError(error)) return;
+    throw error;
+  }
+}
+
 function describeUrlMatcher(url: RouteUrlMatcher): string {
   if (typeof url === 'string') return url;
   if (url instanceof RegExp) return url.toString();
@@ -55,6 +111,7 @@ function describeUrlMatcher(url: RouteUrlMatcher): string {
  */
 export class TraceFaultScope implements FaultScope {
   private readonly stack: RegisteredDisposer[] = [];
+  private readonly activeNativeRoutes = new WeakMap<JevBrowser, Set<string>>();
   private isDisposed = false;
   private disposePromise?: Promise<FaultCleanupResult>;
 
@@ -82,13 +139,13 @@ export class TraceFaultScope implements FaultScope {
     await page.route(url, handler, options);
     const label = `page.unroute(${describeUrlMatcher(url)})`;
     if (this.isDisposed) {
-      await page.unroute(url, handler);
+      await safeUnroutePage(page, url, handler);
       throw new BrowserError('CLOSED', 'FaultScope was disposed while installing a page route.');
     }
     this.stack.push({
       label,
       dispose: async () => {
-        await page.unroute(url, handler);
+        await safeUnroutePage(page, url, handler);
       },
     });
   }
@@ -103,35 +160,56 @@ export class TraceFaultScope implements FaultScope {
     await context.route(url, handler, options);
     const label = `context.unroute(${describeUrlMatcher(url)})`;
     if (this.isDisposed) {
-      await context.unroute(url, handler);
+      await safeUnrouteContext(context, url, handler);
       throw new BrowserError('CLOSED', 'FaultScope was disposed while installing a context route.');
     }
     this.stack.push({
       label,
       dispose: async () => {
-        await context.unroute(url, handler);
+        await safeUnrouteContext(context, url, handler);
       },
     });
   }
 
   async routeNative(browser: JevBrowser, command: NativeRouteInstallCommand): Promise<void> {
     this.assertOpen();
+    if (!command || typeof command !== 'object') {
+      throw new BrowserError('INVALID_ARGUMENT', 'routeNative requires a command object.');
+    }
     if (command.action !== 'fulfill' && command.action !== 'abort') {
       throw new BrowserError('INVALID_ARGUMENT', 'routeNative requires action "fulfill" or "abort".');
     }
-    await browser.native({ command: 'route', ...command });
     const pattern = command.pattern;
+    const payload = {
+      command: 'route' as const,
+      action: command.action,
+      pattern,
+      ...(command.status !== undefined ? { status: command.status } : {}),
+      ...(command.body !== undefined ? { body: command.body } : {}),
+      ...(command.contentType !== undefined ? { contentType: command.contentType } : {}),
+    };
+    await browser.native(payload);
     const label = `native.route.remove(${pattern})`;
     if (this.isDisposed) {
-      await browser.native({ command: 'route', action: 'remove', pattern });
+      await safeRemoveNativeRoute(browser, pattern);
       throw new BrowserError('CLOSED', 'FaultScope was disposed while installing a native route.');
     }
-    this.stack.push({
-      label,
-      dispose: async () => {
-        await browser.native({ command: 'route', action: 'remove', pattern });
-      },
-    });
+    let patterns = this.activeNativeRoutes.get(browser);
+    if (!patterns) {
+      patterns = new Set<string>();
+      this.activeNativeRoutes.set(browser, patterns);
+    }
+    if (!patterns.has(pattern)) {
+      patterns.add(pattern);
+      const tracked = patterns;
+      this.stack.push({
+        label,
+        dispose: async () => {
+          tracked.delete(pattern);
+          await safeRemoveNativeRoute(browser, pattern);
+        },
+      });
+    }
   }
 
   addDisposer(disposer: () => Promise<void> | void, label = 'disposer'): void {
