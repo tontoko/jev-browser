@@ -33,7 +33,8 @@ const help = `jev-browser — grounded Jev decisions and native Playwright, one 
   jev-browser sessions                  List sessions for this working directory
   jev-browser session                   JSONL stdin commands, one browser
   jev-browser mcp                       Official MCP stdio server
-  jev-browser install [BROWSER]         Install the browser build the resolved playwright-core needs
+  jev-browser install [BROWSER] [--dry-run]
+                                        Install the browser build the resolved playwright-core needs (--dry-run previews)
   jev-browser skills get                Print the bundled SKILL.md agent guide
   jev-browser export-playwright FILE [KEY]
                                         Export a recorded trajectory (.sqlite/.json) to Playwright test code
@@ -56,6 +57,7 @@ Options:
                              Session defaults at open; per-call limits on observing commands
   --exclude CSS (repeatable)  Leave matching subtrees out of this command's observation
   --browser chromium|firefox|webkit  --headed
+  --dry-run                  With install: preview the browser installation without downloading
   --cdp-endpoint URL  --ws-endpoint URL  --user-data-dir DIR
   --storage-state FILE  --storage-state-ttl-ms N  --safety-policy-file FILE  --output-dir DIR
   --file-root DIR            Upload read root (repeatable); uploads are refused without one.

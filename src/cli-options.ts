@@ -6,6 +6,7 @@ import { BrowserError } from './errors.js';
 import { commandSchemas, parseCommand, type CommandName } from './commands.js';
 import type { BrowserLaunchOptions } from './types.js';
 import { parseCapabilities } from './capabilities.js';
+import { redactString } from './redact.js';
 import { loadSafetyPolicyFile } from './safety-policy.js';
 const definitions = {
   help: { type: 'boolean', short: 'h' }, 'dry-run': { type: 'boolean' }, version: { type: 'boolean' }, headed: { type: 'boolean' },
@@ -68,7 +69,12 @@ export function positive(value: string | undefined, name: string): number | unde
 export function parseCLI(argv = process.argv.slice(2)) {
   let parsed;
   try { parsed = parseArgs({ args: argv, allowPositionals: true, options: definitions }); }
-  catch { throw new BrowserError('INVALID_ARGUMENT', 'Unknown or invalid CLI option. See --help.'); }
+  catch (error) {
+    const firstLine = error instanceof Error ? error.message.split('\n', 1)[0]?.trim() : '';
+    const redacted = firstLine ? redactString(firstLine).replace(/\.$/, '') : '';
+    const reason = redacted.length > 200 ? `${redacted.slice(0, 199)}…` : redacted;
+    throw new BrowserError('INVALID_ARGUMENT', reason ? `${reason}. See --help.` : 'Unknown or invalid CLI option. See --help.');
+  }
   const { values, positionals } = parsed;
   // Explicit flags win over the options file, which wins over environment defaults.
   const file = values['options-file'] === undefined ? {} : readOptionsFile(values['options-file']);
