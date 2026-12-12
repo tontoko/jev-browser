@@ -131,3 +131,47 @@ export function formatCompactFindResults(result: FindElementsResult): {
     compact: lines.length ? lines.join('\n') : '(no matching elements)',
   };
 }
+
+/** Summarizes an intermediate snapshot, snapshot_diff, or find_elements step payload in batch_execute. */
+export function summarizeBatchStepResult(
+  command: 'snapshot' | 'snapshot_diff' | 'find_elements',
+  result: Record<string, unknown>,
+): Record<string, unknown> {
+  const url = typeof result.url === 'string'
+    ? result.url
+    : typeof result.toUrl === 'string'
+      ? result.toUrl
+      : undefined;
+  const observationId = typeof result.id === 'string'
+    ? result.id
+    : typeof result.observationId === 'string'
+      ? result.observationId
+      : undefined;
+  const summary = result.summary && typeof result.summary === 'object'
+    ? (result.summary as Record<string, unknown>)
+    : undefined;
+  const elementCount = typeof result.elementCount === 'number'
+    ? result.elementCount
+    : Array.isArray(result.elements)
+      ? result.elements.length
+      : typeof result.total === 'number'
+        ? result.total
+        : summary && typeof summary.addedElements === 'number' && typeof summary.changedElements === 'number'
+          ? summary.addedElements + summary.changedElements
+          : 0;
+  const textCount = typeof result.textCount === 'number'
+    ? result.textCount
+    : Array.isArray(result.texts)
+      ? result.texts.length
+      : summary && typeof summary.addedTexts === 'number'
+        ? summary.addedTexts
+        : 0;
+  return {
+    ...(url !== undefined ? { url } : {}),
+    ...(observationId !== undefined ? { observationId } : {}),
+    elementCount,
+    textCount,
+    ...(command === 'snapshot_diff' && summary ? { summary } : {}),
+    omitted: true,
+  };
+}

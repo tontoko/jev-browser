@@ -50,6 +50,8 @@ export function createMcpServer(
     vision?: boolean;
     toolProfile?: ToolProfile;
     redact?: boolean;
+    omitStructuredContent?: boolean;
+    compactResults?: boolean;
   } = {},
 ): McpServer {
   const server = new McpServer({ name: 'jev-browser', version });
@@ -57,6 +59,8 @@ export function createMcpServer(
   // browser_screen_decide is listed only when an image endpoint is configured; for a lazy factory, `vision` says so.
   const vision = typeof browser === 'function' ? options.vision === true : browser.hasVision;
   const redact = options.redact !== false;
+  const omitStructuredContent = options.omitStructuredContent === true;
+  const compactResults = options.compactResults === true;
   const toolProfile: ToolProfile = screenOnly ? 'full' : (options.toolProfile ?? 'full');
   let started = typeof browser !== 'function';
   const enabledNames: CommandName[] = (
@@ -94,14 +98,17 @@ export function createMcpServer(
           { type: 'text' as const, text: JSON.stringify(metadata) },
           ...screen.frames.map(frame => ({ type: 'image' as const, data: frame.data, mimeType: frame.mimeType })),
         ],
-        structuredContent: metadata,
+        ...(omitStructuredContent ? {} : { structuredContent: metadata }),
       };
     }
     if (name === 'screenshot' || name === 'take_screenshot') {
       const image = result as { data?: string; mimeType: string; path?: string; unchanged?: boolean; hash?: string; annotations?: unknown[] };
       if (image.unchanged === true || !image.data) {
         const meta = redact ? redactSecrets(image) : image;
-        return { content: [{ type: 'text' as const, text: JSON.stringify(meta) }], structuredContent: meta as Record<string, unknown> };
+        return {
+          content: [{ type: 'text' as const, text: JSON.stringify(meta) }],
+          ...(omitStructuredContent ? {} : { structuredContent: meta as Record<string, unknown> }),
+        };
       }
       const meta: Record<string, unknown> = {};
       if (image.path) meta.path = image.path;
@@ -115,7 +122,10 @@ export function createMcpServer(
       };
     }
     const safe = redact ? redactSecrets(result) : result;
-    return { content: [{ type: 'text' as const, text: JSON.stringify(safe) }], structuredContent: safe as Record<string, unknown> };
+    return {
+      content: [{ type: 'text' as const, text: JSON.stringify(safe) }],
+      ...(omitStructuredContent ? {} : { structuredContent: safe as Record<string, unknown> }),
+    };
   };
 
   const invokeCommand = async (name: CommandName, args: unknown, mcpSignal: AbortSignal) => {
@@ -133,10 +143,13 @@ export function createMcpServer(
     const signal = typeof timeoutMs === 'number' && Number.isFinite(timeoutMs) && timeoutMs >= 0
       ? AbortSignal.any([mcpSignal, AbortSignal.timeout(timeoutMs)])
       : mcpSignal;
+    const effectiveCommand = compactResults && command.command === 'batch_execute' && command.compactResults === undefined
+      ? { ...command, compactResults: true }
+      : command;
     const execute = async () => {
       const core = typeof browser === 'function' ? await browser() : browser;
       started = true;
-      return executeCommand(core, command, signal, options.capabilities);
+      return executeCommand(core, effectiveCommand, signal, options.capabilities);
     };
     // Close is not queued: like SDK close(), it can stop a long-running call.
     const result = name === 'close' ? await execute() : await serial(signal, execute);
@@ -191,7 +204,10 @@ export function createMcpServer(
           .filter(item => category === 'all' || (category === 'read' ? item.readOnly : !item.readOnly))
           .filter(item => !q || item.command.toLowerCase().includes(q) || item.description.toLowerCase().includes(q));
         const payload = { profile: toolProfile, total: tools.length, tools };
-        return { content: [{ type: 'text' as const, text: JSON.stringify(payload) }], structuredContent: payload };
+        return {
+          content: [{ type: 'text' as const, text: JSON.stringify(payload) }],
+          ...(omitStructuredContent ? {} : { structuredContent: payload }),
+        };
       } catch (error) {
         return formatError(error);
       }

@@ -118,6 +118,11 @@ All accept `{command: name, ...args}` in `native()`, `--args JSON` in CLI, and `
 
 In the CLI and MCP server, `cookies`, `storage` and `storage_state` need `--caps storage`, `route` needs `network`, `trace` needs `trace`, `evaluate` and `init_script` need `evaluate`, and `webmcp` needs `--caps webmcp`; otherwise the MCP tool is not listed and the CLI returns `CAPABILITY_DISABLED`. `createMcpServer(core, { capabilities })` applies the same filter; without `capabilities` it registers every tool. SDK `native()` is not gated.
 
+For token-sensitive MCP deployments, `createMcpServer(core, options)` (and the CLI `mcp` command) keep `toolProfile: 'full'` and `structuredContent` enabled by default, and expose opt-in flags:
+- `toolProfile` (`--tool-profile full|compact|minimal`): controls the startup tool catalog (`full` by default).
+- `omitStructuredContent` (`--omit-structured-content`): omits duplicate `structuredContent` from non-image responses and `browser_tools`, returning only redacted JSON in `content[0].text`.
+- `compactResults` (`--compact-results`, or per-call `compactResults: true` on `batch_execute`): trims intermediate `snapshot`, `snapshot_diff`, and `find_elements` step payloads in `batch_execute` to concise metadata (`url`, `observationId`, `elementCount`, `textCount`, `omitted: true`) while preserving the final step result and all error payloads in full.
+
 Examples:
 
 ```ts

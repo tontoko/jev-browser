@@ -3,7 +3,7 @@ import type { JevBrowser } from './browser.js';
 import type { DecisionRequest } from './decision.js';
 import { BrowserError, publicError } from './errors.js';
 import { requireCapability, type Capability } from './capabilities.js';
-import { formatCompactDiff, formatCompactFindResults, formatCompactSnapshot } from './compact.js';
+import { formatCompactDiff, formatCompactFindResults, formatCompactSnapshot, summarizeBatchStepResult } from './compact.js';
 import { nativeSchemas, nativeReadOnly, type NativeCommand, type NativeName } from './native-schemas.js';
 import { captureSchema, invalidScreenRequest, screenSchema } from './screen.js';
 
@@ -14,10 +14,10 @@ const scope = z.string().min(1).optional().describe('CSS selector, or a current 
 const cssScope = z.string().min(1).optional();
 // Per-call observation settings: optional plain properties, so tool schemas keep a single object shape.
 const observation = {
-  maxElements: positiveInteger.optional().describe('Most controls observed in this call (default: session limit, 120). Values above 1000 are clamped.'),
-  maxTexts: positiveInteger.optional().describe('Most displayed text sources observed in this call (default: session limit, 160; link URLs have a separate budget of the same size). Values above 2000 are clamped.'),
-  maxCandidates: positiveInteger.optional().describe('Most action, extraction or semantic candidates in this call (default: session limit, 250). Values above 2000 are clamped.'),
-  exclude: z.array(z.string().min(1)).max(64).optional().describe('CSS selectors whose subtrees, including open shadow content, are left out of this observation, such as ads or navigation.'),
+  maxElements: positiveInteger.optional().describe('Max controls observed (default 120, max 1000).'),
+  maxTexts: positiveInteger.optional().describe('Max text sources observed (default 160, max 2000).'),
+  maxCandidates: positiveInteger.optional().describe('Max candidates observed (default 250, max 2000).'),
+  exclude: z.array(z.string().min(1)).max(64).optional().describe('CSS selectors excluded from observation.'),
 };
 export const observationKeys = ['maxElements', 'maxTexts', 'maxCandidates', 'exclude'] as const;
 const instruction = z.string().trim().min(1);
@@ -113,6 +113,7 @@ export const commandSchemas = {
       args: z.record(z.string(), z.unknown()).optional().describe('Arguments object for the command.'),
     }).strict()).min(1).max(50).describe('Ordered browser commands to execute sequentially in one round-trip (max 50). Nested batch_execute is rejected.'),
     stopOnFirstError: z.boolean().optional().describe('Stop immediately on the first failed step (default true). Set false to continue on error.'),
+    compactResults: z.boolean().optional().describe('Trim intermediate snapshot, snapshot_diff, and find_elements step payloads to concise metadata while preserving the final step and errors.'),
     timeoutMs,
   }).strict(),
   observe: z.object({ instruction: instruction.describe('One action to plan, e.g. click Save.'), values, scope, ...observation }).strict(),
@@ -280,7 +281,12 @@ export async function executeCommand(browser: JevBrowser, request: Command, sign
           if (!browser.screenOnly) requireCapability(capabilities, parsedStep.command);
           const stepResult = await executeCommand(browser, parsedStep, signal, capabilities);
           succeeded++;
-          results.push({ index: i, command: parsedStep.command, ok: true, result: stepResult });
+          const isIntermediate = i < request.steps.length - 1;
+          const storedResult = request.compactResults === true && isIntermediate &&
+            (parsedStep.command === 'snapshot' || parsedStep.command === 'snapshot_diff' || parsedStep.command === 'find_elements')
+            ? summarizeBatchStepResult(parsedStep.command, stepResult as Record<string, unknown>)
+            : stepResult;
+          results.push({ index: i, command: parsedStep.command, ok: true, result: storedResult });
         } catch (error) {
           failed++;
           results.push({ index: i, command: stepName, ok: false, error: publicError(error) });
