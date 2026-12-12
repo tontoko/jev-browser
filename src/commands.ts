@@ -225,7 +225,7 @@ export async function executeCommand(browser: JevBrowser, request: Command, sign
     try { await browser.recordScreenDenied(request.command); } catch { /* Recording cannot authorize a forbidden command. */ }
     throw new BrowserError('SCREEN_ONLY', 'This session accepts only screen operations and close.');
   }
-  const options = { signal, ...('scope' in request ? { scope: request.scope } : {}), ...(request.command==='act'||request.command==='observe'?{values:request.values}:{}),
+  const options = { signal, ...('timeoutMs' in request && request.timeoutMs !== undefined ? { timeoutMs: request.timeoutMs } : {}), ...('scope' in request ? { scope: request.scope } : {}), ...(request.command==='act'||request.command==='observe'?{values:request.values}:{}),
     ...Object.fromEntries(observationKeys.flatMap(key => key in request && (request as Record<string, unknown>)[key] !== undefined ? [[key, (request as Record<string, unknown>)[key]]] : [])) };
   switch (request.command) {
     case 'screen': { const { command, ...screen } = request; return browser.screen(screen, { signal }); }
@@ -260,13 +260,16 @@ export async function executeCommand(browser: JevBrowser, request: Command, sign
     }
     case 'batch_execute': {
       const started = performance.now();
+      const batchSignal = request.timeoutMs !== undefined
+        ? (signal ? AbortSignal.any([signal, AbortSignal.timeout(request.timeoutMs)]) : AbortSignal.timeout(request.timeoutMs))
+        : signal;
       const stopOnFirstError = request.stopOnFirstError !== false;
       const results: Array<{ index: number; command: string; ok: boolean; result?: unknown; error?: unknown }> = [];
       let succeeded = 0;
       let failed = 0;
       let stoppedEarly = false;
       for (let i = 0; i < request.steps.length; i++) {
-        signal?.throwIfAborted();
+        batchSignal?.throwIfAborted();
         const step = request.steps[i]!;
         const stepName = step.command.startsWith('browser_') ? step.command.slice('browser_'.length) : step.command;
         if (stepName === 'batch_execute') {
@@ -278,7 +281,7 @@ export async function executeCommand(browser: JevBrowser, request: Command, sign
         try {
           const parsedStep = parseCommand({ ...(step.args ?? {}), command: stepName });
           if (!browser.screenOnly) requireCapability(capabilities, parsedStep.command);
-          const stepResult = await executeCommand(browser, parsedStep, signal, capabilities);
+          const stepResult = await executeCommand(browser, parsedStep, batchSignal, capabilities);
           succeeded++;
           results.push({ index: i, command: parsedStep.command, ok: true, result: stepResult });
         } catch (error) {

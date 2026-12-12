@@ -5,6 +5,8 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test, { describe } from 'node:test';
 import { normalizeURLForCache } from '../dist/cache-key.js';
+import { WEBMCP_LIMITS, boundWebMcpValue, sanitizeWebMcpText } from '../dist/browser/webmcp.js';
+import { diagnostic } from '../dist/errors.js';
 import { JsonFileDecisionCache, JsonFileTrajectoryStore } from '../dist/node-stores.js';
 import { redactSecrets, redactString } from '../dist/redact.js';
 import { policyDenies } from '../dist/redirect-guard.js';
@@ -450,6 +452,37 @@ describe('Security & fail-closed invariant rails', () => {
     assert.equal(policyDenies(redirectPolicy, { url: 'https://cdn.example.net/app.css', method: 'GET', isNavigation: false }), undefined);
     assert.ok(evaluateSafetyPolicy(strictPolicy, { url: 'https://cdn.example.net/app.css', isNavigation: false }));
     assert.equal(evaluateSafetyPolicy({ allowedOrigins: ['127.0.0.1'] }, { url: 'http://127.0.0.1:3000/api', isNavigation: false }), undefined);
+  });
+
+  test('diagnostic() preserves global page.evaluate redaction while WebMCP sanitizes errors and bounds untrusted payloads', () => {
+    assert.equal(
+      diagnostic(new Error('page.evaluate: Error: secret page content leaked')),
+      'page.evaluate: page evaluation failed',
+    );
+    const cleaned = sanitizeWebMcpText(
+      'Boom\nat https://bob:pw123@api.example.test/x?api_key=k1#frag with sk_live_51AbCdEfGhIjKlMnOpQrStUv ' + 'z'.repeat(300),
+    );
+    assert.equal(cleaned.includes('bob:pw123'), false);
+    assert.equal(cleaned.includes('api_key=k1'), false);
+    assert.equal(cleaned.includes('#frag'), false);
+    assert.equal(cleaned.includes('sk_live_'), false);
+    assert.ok(cleaned.includes('https://api.example.test/x'));
+    assert.ok(cleaned.length <= WEBMCP_LIMITS.maxErrorChars);
+
+    let deep = { ok: true };
+    for (let i = 0; i < 15; i++) deep = { n: deep };
+    const cyclic = { big: 999999999999999999999n, fn: () => 1, sym: Symbol('s'), huge: 'a'.repeat(100_000), deep };
+    cyclic.self = cyclic;
+    Object.defineProperty(cyclic, 'bad', { enumerable: true, get() { throw new Error('trap'); } });
+    const bounded = boundWebMcpValue(cyclic);
+    assert.equal(bounded.truncated, true);
+    assert.equal(bounded.value.big, '999999999999999999999');
+    assert.equal(bounded.value.fn, '[Function]');
+    assert.equal(bounded.value.sym, '[Symbol]');
+    assert.equal(bounded.value.self, '[Circular]');
+    assert.equal(bounded.value.bad, '[Unreadable]');
+    assert.ok(JSON.stringify(bounded.value.deep).includes('[MaxDepth]'));
+    assert.ok(Buffer.byteLength(JSON.stringify(bounded.value), 'utf8') <= WEBMCP_LIMITS.maxBytes);
   });
 
 });
