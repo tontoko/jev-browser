@@ -35,12 +35,12 @@ async function installDom(frame: Frame): Promise<void> {
   await frame.evaluate(install);
   try { installedFrames.set(frame, frame.url()); } catch { /* detached */ }
 }
-async function ensureDom(frame: Frame): Promise<void> {
+export async function ensureDom(frame: Frame): Promise<void> {
   const has = await frame.evaluate(key => Boolean((globalThis as Record<string, unknown>)[key]), DOM_GLOBAL_KEY).catch(() => false);
   if (has) return;
   await installDom(frame);
 }
-function domCallFast<R = unknown>(...parts: string[]): (...args: unknown[]) => R {
+export function domCallFast<R = unknown>(...parts: string[]): (...args: unknown[]) => R {
   const body = parts.pop() ?? '';
   return pageFunction(...parts, `const JevDOM = globalThis.${DOM_GLOBAL_KEY};\n${body}`);
 }
@@ -70,6 +70,7 @@ export interface Captured {
   textRefs?: Map<string, { frame: Frame; handle: ElementHandle<Element>; kind: DOM.SemanticTextKind }>;
   rawURL: string;
   changeKeys: Record<number, string>;
+  trackHandle(handle: JSHandle): void;
   dispose(): Promise<void>;
 }
 /** A resolved caller ref used as an observation root. The handle is owned by the caller and stays valid for the operation. */
@@ -77,7 +78,7 @@ export interface ScopeRoot { frame: Frame; handle: ElementHandle<Element> }
 /** A CSS selector evaluated in every frame, or one current element in its own frame. */
 export type Scope = string | ScopeRoot;
 /** Fresh handles for the scope roots in one frame; the caller disposes them. */
-async function scopeHandles(frame: Frame, scope: Scope): Promise<ElementHandle<Element>[]> {
+export async function scopeHandles(frame: Frame, scope: Scope): Promise<ElementHandle<Element>[]> {
   if (typeof scope === 'string') return await frame.locator(`css=${scope}`).elementHandles() as ElementHandle<Element>[];
   if (scope.frame !== frame) return [];
   return [await scope.handle.evaluateHandle(element => element) as ElementHandle<Element>];
@@ -186,7 +187,7 @@ async function captureOnce(page: Page, options: CaptureOptions): Promise<Capture
         if (element && observed.texts[Number(index)]) textRefs.set(`t${frameIndex}_${index}`, {frame,handle:element as ElementHandle<Element>,kind:observed.textKinds[Number(index)]!});
       }
       data.texts.push(...observed.texts.map((text, i) => ({ ...text, id: `t${frameIndex}_${i}`, frame: frameIndex })));
-      data.records!.push(...observed.records.map(r => ({ id: `record${frameIndex}_${r.index}`, frame: frameIndex, context: r.context, readOnly: r.readOnly, textIds: r.texts.map(i => `t${frameIndex}_${i}`), ...(r.parent !== undefined ? { parentId: `record${frameIndex}_${r.parent}` } : {}) })));
+      data.records!.push(...observed.records.map(r => ({ id: `record${frameIndex}_${r.index}`, frame: frameIndex, context: r.context, readOnly: r.readOnly, textIds: r.texts.map(i => `t${frameIndex}_${i}`), ...(r.parent !== undefined ? { parentId: `record${frameIndex}_${r.parent}` } : {}), ...(r.posInSet !== undefined ? { posInSet: r.posInSet } : {}), ...(r.rowIndex !== undefined ? { rowIndex: r.rowIndex } : {}) })));
       data.recordInventoryComplete &&= observed.recordInventoryComplete;
       data.truncatedElements ||= observed.truncatedElements;
       data.truncatedTexts ||= observed.truncatedTexts;
@@ -206,7 +207,7 @@ async function captureOnce(page: Page, options: CaptureOptions): Promise<Capture
     if (page.url() !== rawURL) throw new BrowserError('STALE_SNAPSHOT', 'Page navigated while it was being observed. Observe again.', { retryable: true });
     if (options.requireScope && options.scope && !scopeFound) throw new BrowserError('SCOPE_NOT_FOUND', 'The observation scope matched no element. Check the selector, or wait for that region to appear.');
     const retained = selection;
-    return { page, frames, data, refs, textRefs, rawURL, changeKeys, dispose,
+    return { page, frames, data, refs, textRefs, rawURL, changeKeys, trackHandle: (handle: JSHandle) => { owned.push(handle); }, dispose,
       reread: () => capture(page, { ...options, ...(retained ? { selection: retained } : {}), requireScope: false }) };
   } catch (error) { await dispose(); throw error; }
 }
@@ -267,6 +268,44 @@ export async function verifyCapturedTarget(page: Page, captured: Captured, ref: 
     throw new BrowserError('STALE_TARGET', 'The observed target left its page, document or observation scope. Observe again.');
   }
   await verifyTarget(ref, signal);
+}
+/** Scroll a verified target into view before mutation, wait for scroll listeners to settle, re-verify identity, and perform at most one bounded unique signature re-bind. */
+export async function scrollAndVerifyCapturedTarget(page: Page, captured: Captured, ref: ElementRef, signal?: AbortSignal, timeoutMs?: number): Promise<ElementRef> {
+  await verifyCapturedTarget(page, captured, ref, signal);
+  const scrollTimeout = Math.min(timeoutMs ?? 5_000, 5_000);
+  try { await ref.handle.scrollIntoViewIfNeeded({ timeout: scrollTimeout }); } catch { signal?.throwIfAborted(); }
+  await ref.frame.evaluate(() => new Promise<void>(resolve => { requestAnimationFrame(() => setTimeout(resolve, 0)); })).catch(() => undefined);
+  signal?.throwIfAborted();
+  try {
+    await verifyCapturedTarget(page, captured, ref, signal);
+    return ref;
+  } catch (error) {
+    if (!(error instanceof BrowserError) || error.code !== 'STALE_TARGET') throw error;
+  }
+  if (page !== captured.page || page.isClosed() || page.url() !== captured.rawURL || ref.frame.isDetached() || !page.frames().includes(ref.frame)) {
+    throw new BrowserError('STALE_TARGET', 'The observed target left its page or frame after scrolling. Observe again.');
+  }
+  const boundary = [...captured.frames.values()].find(entry => entry.frame === ref.frame);
+  if (!boundary || ref.frame.url() !== boundary.rawURL) {
+    throw new BrowserError('STALE_TARGET', 'The observed target frame changed after scrolling. Observe again.');
+  }
+  await ensureDom(ref.frame);
+  const find = domCallFast('args', `return JevDOM.findBySignature(args.signature, args.roots);`) as (args: { signature: string; roots?: Element[] }) => Element[];
+  const result = await ref.frame.evaluateHandle(find, { signature: ref.signature, roots: boundary.roots });
+  const handles = [...(await result.getProperties()).values()];
+  await result.dispose().catch(() => undefined);
+  const elements = handles.map(h => h.asElement()).filter((el): el is ElementHandle<Element> => !!el);
+  if (elements.length !== 1) {
+    await Promise.allSettled(handles.map(h => h.dispose()));
+    throw new BrowserError('STALE_TARGET', 'The observed target changed or disappeared after scrolling. Observe again.');
+  }
+  const matched = elements[0]!;
+  await Promise.allSettled(handles.filter(h => h !== matched).map(h => h.dispose()));
+  const rebound: ElementRef = { frame: ref.frame, handle: matched, signature: ref.signature, info: ref.info };
+  try { await verifyCapturedTarget(page, captured, rebound, signal); }
+  catch (error) { await matched.dispose().catch(() => undefined); throw error; }
+  captured.trackHandle(matched);
+  return rebound;
 }
 /** The facts a readback judgment used: the result record with its sources, and page-level headings/status/alerts. */
 function readbackFacts(snapshot: Snapshot, recordId: string) {

@@ -21,6 +21,7 @@ import { parseNative, type NativeCommand } from '../native-schemas.js';
 import {
   capture,
   publicURL,
+  scrollAndVerifyCapturedTarget,
   verifyCapturedTarget,
   verifyOwnedOption,
   type Captured,
@@ -222,11 +223,14 @@ export async function executeCapturedOp(
   if (host.page() !== captured.page || host.page().url() !== captured.rawURL) {
     throw new BrowserError('STALE_TARGET', 'The page navigated during authorization. Observe again.');
   }
-  if (ref) await verifyCapturedTarget(host.page(), captured, ref, operation.signal);
+  let activeRef = ref;
+  if (activeRef) {
+    activeRef = await scrollAndVerifyCapturedTarget(host.page(), captured, activeRef, operation.signal, remainingTime(operation));
+  }
   if (action.ownerId) {
     const owner = captured.refs.get(action.ownerId);
-    if (!owner || !ref) throw new BrowserError('STALE_TARGET', 'The observed option owner is no longer available.');
-    await verifyOwnedOption(owner, ref);
+    if (!owner || !activeRef) throw new BrowserError('STALE_TARGET', 'The observed option owner is no longer available.');
+    await verifyOwnedOption(owner, activeRef);
   }
   operation.signal.throwIfAborted();
   if (action.kind === 'dialog' && !host.nativeBrowser.isCurrentDialog(action.dialog!)) {
@@ -245,7 +249,7 @@ export async function executeCapturedOp(
                 captured.data.scroll.height * (action.direction === 'down' ? 0.8 : -0.8),
               ),
             )
-          : await host.nativeBrowser.executeResolved(parsed, ref!.handle, op());
+          : await host.nativeBrowser.executeResolved(parsed, activeRef!.handle, op());
     if (outcome.status === 'dialog') {
       return {
         status: 'dialog',

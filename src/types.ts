@@ -45,7 +45,7 @@ export interface TextEvidence {
   /** The displayed text exceeded 700 characters and `text` holds only its start: context, never copied or compared evidence. */
   truncated?: boolean;
 }
-export interface RecordEvidence { id: string; frame: number; context: string; textIds: string[]; parentId?: string; readOnly?: boolean }
+export interface RecordEvidence { id: string; frame: number; context: string; textIds: string[]; parentId?: string; readOnly?: boolean; posInSet?: number; rowIndex?: number }
 export interface Snapshot {
   records?: RecordEvidence[];
   recordInventoryComplete?: boolean;
@@ -111,7 +111,15 @@ export interface SemanticCompareOptions extends OperationOptions { minConfidence
 export interface SemanticUsage { requests: number; questions: number; serialDecisionDepth: number; inputTokens: number; outputTokens: number; providerMs: number; observationMs: number; verificationMs: number }
 export interface SemanticFailure { results: SemanticComparisonResult[]; expected: string[] }
 export interface SemanticComparisonResult { freshness?: 'snapshot' | 'verified' | 'changed'; currentEvidence?: SemanticEvidence; models?: string[]; status: SemanticAssertionStatus; choice: SemanticChoice; confidence: number; sourceConfidence: number; threshold: number; sourceThreshold: number; source: 'deterministic' | 'semantic'; evidence: SemanticEvidence; model?: string; usage: SemanticUsage }
-export interface ExtractOptions extends OperationOptions { recordsScope?: string }
+export interface ExtractOptions extends OperationOptions {
+  recordsScope?: string;
+  /** Sweep scrollable virtualized containers to collect unmounted rows when recordInventoryComplete is false (default true). */
+  collectVirtualized?: boolean;
+  /** Maximum scroll steps per virtualized container during extraction (default 20, clamped to 1..100). */
+  maxScrollSteps?: number;
+  /** Allow array extraction on incomplete record inventories instead of failing closed with OBSERVATION_LIMIT (default false). */
+  allowPartialInventory?: boolean;
+}
 /** Remaining operation budget at callback entry. Awaited callbacks must honor signal. */
 export interface OperationContext { readonly signal: AbortSignal; readonly timeoutMs: number }
 export interface ActOptions extends OperationOptions { values?: Record<string, string>; trajectory?: RunOptions['trajectory'] }
