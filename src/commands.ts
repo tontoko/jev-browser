@@ -1,7 +1,7 @@
 import { z } from 'zod';
 import type { JevBrowser } from './browser.js';
 import type { DecisionRequest } from './decision.js';
-import { BrowserError, publicError } from './errors.js';
+import { BrowserError, publicError, type PublicError } from './errors.js';
 import { requireCapability, type Capability } from './capabilities.js';
 import { formatCompactDiff, formatCompactFindResults, formatCompactSnapshot } from './compact.js';
 import { nativeSchemas, nativeReadOnly, type NativeCommand, type NativeName } from './native-schemas.js';
@@ -145,6 +145,24 @@ export const commandSchemas = {
 };
 export type CommandName = keyof typeof commandSchemas;
 export type Command = { [K in CommandName]: { command: K } & z.output<(typeof commandSchemas)[K]> }[CommandName];
+export interface BatchStepResult {
+  index: number;
+  command: string;
+  ok: boolean;
+  result?: unknown;
+  error?: PublicError;
+}
+export interface BatchExecuteResult {
+  status: 'complete' | 'partial' | 'failed';
+  total: number;
+  succeeded: number;
+  failed: number;
+  stoppedEarly: boolean;
+  aborted: boolean;
+  abortReason?: PublicError;
+  durationMs: number;
+  results: BatchStepResult[];
+}
 export const commandDescriptions: Record<CommandName, string> = {
   screen: 'Observe viewport pixels or send one physical input. Start with action look. click, move, drag, scroll, type, press, back, forward and reload require the latest observationId; field descriptions state each action\'s arguments. Rejected requests keep that observationId usable; after failed captures, back, forward or reload can recover without one. Returns fresh images, real timestamps and whether the main frame navigated, never DOM, selectors, labels or URL metadata.',
   screen_decide: 'Opt-in, needs --vision-base-url and --vision-model. Capture the viewport once, have the configured image endpoint describe it, and answer the questions with Jev from that description only. Sends no input. Returns decision, the description with provenance, and evidence.observationId, which is the current screen observation. Descriptions can be wrong; never proof of a saved result.',
@@ -261,12 +279,19 @@ export async function executeCommand(browser: JevBrowser, request: Command, sign
     case 'batch_execute': {
       const started = performance.now();
       const stopOnFirstError = request.stopOnFirstError !== false;
-      const results: Array<{ index: number; command: string; ok: boolean; result?: unknown; error?: unknown }> = [];
+      const results: BatchStepResult[] = [];
       let succeeded = 0;
       let failed = 0;
       let stoppedEarly = false;
+      let aborted = false;
+      let abortReason: PublicError | undefined;
       for (let i = 0; i < request.steps.length; i++) {
-        signal?.throwIfAborted();
+        if (signal?.aborted) {
+          aborted = true;
+          abortReason = publicError(signal.reason);
+          stoppedEarly = true;
+          break;
+        }
         const step = request.steps[i]!;
         const stepName = step.command.startsWith('browser_') ? step.command.slice('browser_'.length) : step.command;
         if (stepName === 'batch_execute') {
@@ -284,18 +309,33 @@ export async function executeCommand(browser: JevBrowser, request: Command, sign
         } catch (error) {
           failed++;
           results.push({ index: i, command: stepName, ok: false, error: publicError(error) });
+          if (signal?.aborted) {
+            aborted = true;
+            abortReason = publicError(signal.reason);
+            stoppedEarly = i < request.steps.length - 1;
+            break;
+          }
           if (stopOnFirstError) { stoppedEarly = i < request.steps.length - 1; break; }
         }
       }
-      return {
-        status: failed === 0 ? 'complete' : 'partial',
+      const status: BatchExecuteResult['status'] =
+        failed === 0 && !aborted
+          ? 'complete'
+          : succeeded === 0
+            ? 'failed'
+            : 'partial';
+      const batchResult: BatchExecuteResult = {
+        status,
         total: request.steps.length,
         succeeded,
         failed,
         stoppedEarly,
+        aborted,
+        ...(abortReason ? { abortReason } : {}),
         durationMs: Math.round(performance.now() - started),
         results,
       };
+      return batchResult;
     }
     case 'observe': return { plan: await browser.observe(request.instruction, options) };
     case 'act': return browser.act(request.planId ? { id: request.planId } : request.instruction!, options);
