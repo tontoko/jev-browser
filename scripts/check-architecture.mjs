@@ -238,6 +238,20 @@ await check('redaction-wiring', () => {
     'mutation check: redaction-wiring must fail when a required caller omits src/redact.ts',
   );
 
+  const stdioWithoutRedact = {
+    ...graph,
+    runtime: new Map(
+      [...graph.runtime.entries()].map(([file, deps]) => [
+        file,
+        file === 'src/stdio.ts' ? deps.filter(dep => dep !== 'src/redact.ts') : deps,
+      ]),
+    ),
+  };
+  assert.ok(
+    checkRedactionWiring(stdioWithoutRedact).some(v => v.includes('src/stdio.ts')),
+    'mutation check: redaction-wiring must fail when src/stdio.ts omits src/redact.ts',
+  );
+
   const impureLeaf = buildImportGraph(['src/cli.ts', 'src/redact.ts'], file =>
     file === 'src/cli.ts'
       ? "import { redactString } from './redact.js'; export const r = redactString;"

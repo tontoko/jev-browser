@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test, { describe } from 'node:test';
 import { normalizeURLForCache } from '../dist/cache-key.js';
+import { BrowserError } from '../dist/errors.js';
 import { JsonFileDecisionCache, JsonFileTrajectoryStore } from '../dist/node-stores.js';
 import { redactSecrets, redactString } from '../dist/redact.js';
 import { policyDenies } from '../dist/redirect-guard.js';
@@ -16,6 +17,7 @@ import {
   matchesAllowedDomain,
 } from '../dist/safety-policy.js';
 import { SqliteDecisionCache, SqliteTrajectoryStore } from '../dist/sqlite-store.js';
+import { reportStdioError } from '../dist/stdio.js';
 import { extractTrajectory } from '../dist/trajectory.js';
 
 describe('Security & fail-closed invariant rails', () => {
@@ -450,6 +452,39 @@ describe('Security & fail-closed invariant rails', () => {
     assert.equal(policyDenies(redirectPolicy, { url: 'https://cdn.example.net/app.css', method: 'GET', isNavigation: false }), undefined);
     assert.ok(evaluateSafetyPolicy(strictPolicy, { url: 'https://cdn.example.net/app.css', isNavigation: false }));
     assert.equal(evaluateSafetyPolicy({ allowedOrigins: ['127.0.0.1'] }, { url: 'http://127.0.0.1:3000/api', isNavigation: false }), undefined);
+  });
+
+  test('reportStdioError writes a single redacted JSON line to stderr and masks Bearer tokens, API keys, and URL credentials', () => {
+    const bearer = 'Bearer secret_bearer_token_9876543210';
+    const openaiKey = 'sk-proj-abc123DEF456ghi789JKL012';
+    const googleKey = 'AIzaSyDaGmWKa4JsXZ-HjGw7ISLn_3namBGewQe';
+    const jwt = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U';
+    const err = new BrowserError(
+      'OPERATION_FAILED',
+      `Transport error with ${bearer}, ${openaiKey}, ${googleKey}, ${jwt}, https://alice:superpass@example.test/?token=tok123`,
+    );
+    const chunks = [];
+    const originalWrite = process.stderr.write.bind(process.stderr);
+    process.stderr.write = chunk => {
+      chunks.push(String(chunk));
+      return true;
+    };
+    try {
+      reportStdioError(err);
+    } finally {
+      process.stderr.write = originalWrite;
+    }
+    const output = chunks.join('');
+    assert.ok(output.endsWith('\n'), 'reportStdioError must write a newline-terminated JSON line');
+    assert.equal(output.trim().split('\n').length, 1, 'reportStdioError must emit a single JSON line');
+    for (const leaked of ['secret_bearer_token_9876543210', openaiKey, googleKey, jwt, 'alice:superpass', 'tok123']) {
+      assert.equal(output.includes(leaked), false, `reportStdioError leaked secret: ${leaked}`);
+    }
+    const parsed = JSON.parse(output);
+    assert.equal(parsed.code, 'OPERATION_FAILED');
+    assert.ok(parsed.message.includes('Bearer [REDACTED]'));
+    assert.ok(parsed.message.includes('[REDACTED_API_KEY]'));
+    assert.ok(parsed.message.includes('[REDACTED_JWT]'));
   });
 
 });

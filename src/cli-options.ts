@@ -65,6 +65,24 @@ export function positive(value: string | undefined, name: string): number | unde
   if (!Number.isSafeInteger(n) || n < 1 || n > 2_147_483_647) throw new BrowserError('INVALID_ARGUMENT', `${name} must be a positive integer no larger than 2147483647.`);
   return n;
 }
+export function isMcpCommand(argv = process.argv.slice(2)): boolean {
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i]!;
+    if (arg === '--') return argv[i + 1] === 'mcp';
+    if (arg.startsWith('--')) {
+      if (arg.includes('=')) continue;
+      const key = arg.slice(2);
+      if (Object.hasOwn(definitions, key) && definitions[key as keyof typeof definitions].type === 'string') i++;
+      continue;
+    }
+    if (arg.startsWith('-') && arg.length > 1) {
+      if (arg === '-s') i++;
+      continue;
+    }
+    return arg === 'mcp';
+  }
+  return false;
+}
 export function parseCLI(argv = process.argv.slice(2)) {
   let parsed;
   try { parsed = parseArgs({ args: argv, allowPositionals: true, options: definitions }); }

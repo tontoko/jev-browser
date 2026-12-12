@@ -115,6 +115,7 @@ export const REDACTION_REQUIRED_CALLERS = [
   'src/report.ts',
   'src/trajectory.ts',
   'src/mcp.ts',
+  'src/stdio.ts',
   'src/node-stores.ts',
   'src/sqlite-store.ts',
   'src/cache-key.ts',
