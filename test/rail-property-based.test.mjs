@@ -7,7 +7,8 @@ import { evaluateSafetyPolicy, globToRegExp, matchesAllowedDomain } from '../dis
 import { pageFingerprint } from '../dist/trajectory.js';
 import { OpenAIDecisionEngine } from '../dist/openai-decision.js';
 import { SystemOneScreenJudge, judgeFromScreen } from '../dist/screen-judge.js';
-import { CachedDecisionEngine, MemoryDecisionCache } from '../dist/cache-key.js';
+import { CachedDecisionEngine, MemoryDecisionCache, normalizeURLForCache } from '../dist/cache-key.js';
+import { publicURL } from '../dist/observation.js';
 import { verifyReadback } from '../dist/completion.js';
 import { flattenInputs, } from '../dist/bindings.js';
 
@@ -388,6 +389,52 @@ describe('Deterministic property-based rails (PBT)', () => {
       const publicCdn = `https://cdn-${randomAlphaNum(rng, 3, 6).toLowerCase()}.example.net/${randomAlphaNum(rng, 3, 8)}.js`;
       assert.equal(policyDenies(policy, { url: publicCdn, method: 'GET', isNavigation: false }), undefined);
       assert.ok(policyDenies(strictPolicy, { url: publicCdn, method: 'GET', isNavigation: false }));
+    }
+  });
+
+  test('PBT: publicURL and normalizeURLForCache preserve sanitized hash routes, strip OAuth/anchor fragments, leak zero secrets, and are idempotent (150 cases)', () => {
+    const rng = createRng(0x48415348);
+    const oauthKeys = ['access_token', 'id_token', 'refresh_token', 'token', 'code', 'csrf', 'nonce', 'state'];
+    for (let i = 0; i < 150; i += 1) {
+      const host = `${randomAlphaNum(rng, 3, 8).toLowerCase()}.example.test`;
+      const route = `${randomAlphaNum(rng, 2, 7)}/${randomAlphaNum(rng, 2, 7)}`;
+      const jwt = `eyJ${randomAlphaNum(rng, 12, 18)}.eyJ${randomAlphaNum(rng, 12, 18)}.${randomAlphaNum(rng, 12, 18)}`;
+      const apiKey = `sk_live_${randomAlphaNum(rng, 18, 26)}`;
+      const secretVal = `sec_${randomAlphaNum(rng, 12, 20)}`;
+      const oauthKey = pick(rng, oauthKeys);
+      const prefix = i % 2 === 0 ? '#/' : '#!/';
+      const mode = i % 4;
+      let raw;
+      let secrets;
+      if (mode === 0) {
+        raw = `https://${host}/cb#${oauthKey}=${secretVal}&id_token=${jwt}`;
+        secrets = [secretVal, jwt];
+      } else if (mode === 1) {
+        raw = `https://${host}/app${prefix}${route}?${oauthKey}=${secretVal}&api_key=${apiKey}&view=1`;
+        secrets = [secretVal, apiKey];
+      } else if (mode === 2) {
+        raw = `https://${host}/app${prefix}${route}/${jwt}/${apiKey}`;
+        secrets = [jwt, apiKey];
+      } else {
+        const anchor = `section-${randomAlphaNum(rng, 3, 8)}`;
+        raw = `https://${host}/docs#${anchor}`;
+        secrets = [anchor];
+      }
+      const pub = publicURL(raw);
+      const norm = normalizeURLForCache(raw);
+      for (const secret of secrets) {
+        assert.equal(pub.includes(secret), false, `iteration ${i}: publicURL leaked ${secret}`);
+        assert.equal(norm.includes(secret), false, `iteration ${i}: normalizeURLForCache leaked ${secret}`);
+      }
+      if (mode === 0 || mode === 3) {
+        assert.equal(pub.includes('#'), false, `iteration ${i}: non-route fragment must be stripped from publicURL`);
+        assert.equal(norm.includes('#'), false, `iteration ${i}: non-route fragment must be stripped from normalizeURLForCache`);
+      } else {
+        assert.ok(pub.includes(`${prefix}${route}`), `iteration ${i}: publicURL must preserve hash route ${prefix}${route}`);
+        assert.ok(norm.includes(`${prefix}${route}`), `iteration ${i}: normalizeURLForCache must preserve hash route ${prefix}${route}`);
+      }
+      assert.equal(publicURL(pub), pub, `iteration ${i}: publicURL must be idempotent`);
+      assert.equal(normalizeURLForCache(norm), norm, `iteration ${i}: normalizeURLForCache must be idempotent`);
     }
   });
 

@@ -20,7 +20,9 @@ import {
   attemptTrajectoryReplay,
   buildReplayedRunResult,
   extractTrajectory,
+  pageFingerprint,
   trajectoryKeyFor,
+  type RecordedStepContext,
 } from '../trajectory.js';
 import type {
   ActionPlan,
@@ -150,6 +152,7 @@ async function executeGoalOp(
     trajStore && !seed.pendingUnknown && !seed.checkpoints?.length
       ? trajectoryKeyFor(instruction, startURL, options, trajNormalize)
       : undefined;
+  const stepContexts = new Map<string, RecordedStepContext>();
   const hostBase = {
     page: () => host.page(),
     capture: () =>
@@ -160,8 +163,12 @@ async function executeGoalOp(
         deadline: operation.deadline,
       }),
     operation: () => ({ signal: operation.signal, timeoutMs: remainingTime(operation) }),
-    perform: (plan: ActionPlan, observed: Captured, values: Record<string, string>, started: () => void) =>
-      host.executeCaptured(plan, observed, values, operation, started),
+    perform: (plan: ActionPlan, observed: Captured, values: Record<string, string>, started: () => void) => {
+      if (trajKey) {
+        stepContexts.set(plan.id, { url: observed.data.url, fingerprint: pageFingerprint(observed.data, trajNormalize) });
+      }
+      return host.executeCaptured(plan, observed, values, operation, started);
+    },
     assert: async (condition: RunAssertion) => {
       const command = parseNative({ ...condition, command: 'assert' });
       if (
@@ -206,7 +213,7 @@ async function executeGoalOp(
           attempt.heals,
         );
         if (attempt.repairedSteps > 0 && trajRecord && attempt.steps.length) {
-          await trajStore.set(trajKey, extractTrajectory(trajKey, instruction, startURL, attempt.steps, trajNormalize));
+          await trajStore.set(trajKey, extractTrajectory(trajKey, instruction, startURL, attempt.steps, trajNormalize, stepContexts));
         }
       }
     }
@@ -268,7 +275,7 @@ async function executeGoalOp(
       if (replayedSteps.length) result = { ...result, steps: [...replayedSteps, ...result.steps] };
       result = { ...result, replay: { hit: false, replayedSteps: replayedSteps.length, fallbackSteps, key: trajKey } };
       if (!failure && result.status === 'complete' && trajRecord && result.steps.length) {
-        await trajStore.set(trajKey, extractTrajectory(trajKey, instruction, startURL, result.steps, trajNormalize));
+        await trajStore.set(trajKey, extractTrajectory(trajKey, instruction, startURL, result.steps, trajNormalize, stepContexts));
       }
     }
   }

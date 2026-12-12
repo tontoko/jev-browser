@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test, { describe } from 'node:test';
 import { normalizeURLForCache } from '../dist/cache-key.js';
+import { publicURL } from '../dist/observation.js';
 import { JsonFileDecisionCache, JsonFileTrajectoryStore } from '../dist/node-stores.js';
 import { redactSecrets, redactString } from '../dist/redact.js';
 import { policyDenies } from '../dist/redirect-guard.js';
@@ -450,6 +451,32 @@ describe('Security & fail-closed invariant rails', () => {
     assert.equal(policyDenies(redirectPolicy, { url: 'https://cdn.example.net/app.css', method: 'GET', isNavigation: false }), undefined);
     assert.ok(evaluateSafetyPolicy(strictPolicy, { url: 'https://cdn.example.net/app.css', isNavigation: false }));
     assert.equal(evaluateSafetyPolicy({ allowedOrigins: ['127.0.0.1'] }, { url: 'http://127.0.0.1:3000/api', isNavigation: false }), undefined);
+  });
+
+  test('publicURL and normalizeURLForCache preserve sanitized hash routes and never leak secret fragments', () => {
+    const jwt = 'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3OCJ9.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c';
+    const apiKey = 'sk_live_51AbCdEfGhIjKlMnOpQrStUv';
+    const cases = [
+      [`https://app.example.test/cb#access_token=${jwt}&id_token=id_secret_999&state=st1`, 'https://app.example.test/cb', 'https://app.example.test/cb', [jwt, 'id_secret_999']],
+      ['https://app.example.test/docs#section-2', 'https://app.example.test/docs', 'https://app.example.test/docs', ['#section-2']],
+      [`https://app.example.test/#/callback?token=${apiKey}&id_token=idt_secret&refresh_token=ref_secret&code=auth_code_1&tab=ok`, 'https://app.example.test/#/callback', 'https://app.example.test/#/callback?tab=ok', [apiKey, 'idt_secret', 'ref_secret', 'auth_code_1']],
+      [`https://app.example.test/#!/auth/${jwt}`, 'https://app.example.test/#!/auth/[REDACTED_JWT]', 'https://app.example.test/#!/auth/<jwt>', [jwt]],
+      [`https://app.example.test/#/keys/${apiKey}`, 'https://app.example.test/#/keys/[REDACTED_API_KEY]', 'https://app.example.test/#/keys/[REDACTED_API_KEY]', [apiKey]],
+      [`https://app.example.test/#/callback#access_token=${apiKey}`, 'https://app.example.test/#/callback', 'https://app.example.test/#/callback', [apiKey]],
+      [`https://app.example.test/#/callback/access_token=${apiKey}`, 'https://app.example.test/#/callback/access_token=[REDACTED]', 'https://app.example.test/#/callback/access_token=[REDACTED]', [apiKey]],
+    ];
+    for (const [raw, expectedPublic, expectedNorm, secrets] of cases) {
+      const pub = publicURL(raw);
+      const norm = normalizeURLForCache(raw);
+      assert.equal(pub, expectedPublic, `publicURL mismatch for ${raw}`);
+      assert.equal(norm, expectedNorm, `normalizeURLForCache mismatch for ${raw}`);
+      assert.equal(publicURL(pub), pub, `publicURL must be idempotent for ${raw}`);
+      assert.equal(normalizeURLForCache(norm), norm, `normalizeURLForCache must be idempotent for ${raw}`);
+      for (const secret of secrets) {
+        assert.equal(pub.includes(secret), false, `publicURL leaked ${secret}`);
+        assert.equal(norm.includes(secret), false, `normalizeURLForCache leaked ${secret}`);
+      }
+    }
   });
 
 });

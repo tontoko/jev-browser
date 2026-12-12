@@ -1,4 +1,6 @@
+import { redactString } from './redact.js';
 import type { RunResult, SemanticFailure } from './types.js';
+import { sanitizeHashRoute } from './url-fragment.js';
 
 /** Codes this package emits. They are never renamed or removed; new codes are additive. */
 export type BrowserErrorCode =
@@ -30,15 +32,16 @@ export class BrowserError extends Error {
   }
 }
 
-/** Strip credentials, query, and fragment from a URL string. */
+/** Strip credentials, query, and non-route fragments from a URL string while preserving sanitized hash routes. */
 export function sanitizePublicUrl(value: string, fallback = '[unavailable URL]'): string {
   try {
     const url = new URL(value);
     url.username = '';
     url.password = '';
     url.search = '';
+    const safeHash = sanitizeHashRoute(url.hash);
     url.hash = '';
-    return url.href;
+    return `${redactString(url.href)}${safeHash}`;
   } catch {
     return fallback;
   }

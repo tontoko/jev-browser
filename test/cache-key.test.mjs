@@ -24,6 +24,28 @@ test('cache key normalization collapses dynamic ports, UUIDs, ULIDs, CSRF/JWT to
   assert.equal(keyA, keyB);
 });
 
+test('normalizeURLForCache preserves and normalizes SPA hash routes while stripping anchors and OAuth fragments', () => {
+  const jwt = 'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3OCJ9.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c';
+  const hashA = `http://127.0.0.1:41234/#/lessons/550e8400-e29b-41d4-a716-446655440000/2026-12-01/${jwt}?tab=main&id_token=secret1&refresh_token=secret2&code=oauth1&csrf=abc123&nonce=n1&state=s1`;
+  const hashB = 'http://127.0.0.1:59876/#/lessons/6ba7b810-9dad-11d1-80b4-00c04fd430c8/2026-12-31/eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiI5OTk5OTk5OSJ9.DifferentSignatureValue12345?tab=main&access_token=tok2&token=t2';
+  assert.equal(normalizeURLForCache(hashA), 'http://127.0.0.1:<port>/#/lessons/<uuid>/<date>/<jwt>?tab=main');
+  assert.equal(normalizeURLForCache(hashA), normalizeURLForCache(hashB));
+
+  assert.equal(
+    normalizeURLForCache('https://app.example.test/#!/items/01M8QHEBCD7V3KH182G6SDB2SN?view=grid&code=secret'),
+    'https://app.example.test/#!/items/<ulid>?view=grid',
+  );
+  assert.notEqual(
+    normalizeURLForCache('https://app.example.test/#/profile'),
+    normalizeURLForCache('https://app.example.test/#/danger'),
+  );
+  // Plain anchors and OAuth key-value fragments are stripped.
+  assert.equal(normalizeURLForCache('https://app.example.test/docs#section-2'), 'https://app.example.test/docs');
+  assert.equal(normalizeURLForCache('https://app.example.test/cb#access_token=secret&id_token=secret2'), 'https://app.example.test/cb');
+  // Explicit opt-out strips hash routes.
+  assert.equal(normalizeURLForCache('https://app.example.test/#/profile', { preserveHashRoutes: false }), 'https://app.example.test/');
+});
+
 test('CachedDecisionEngine hits cache across volatile URLs/dates/tokens and misses when criteria change', async () => {
   let innerCalls = 0;
   const inner = {
