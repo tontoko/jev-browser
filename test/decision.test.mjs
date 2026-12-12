@@ -280,3 +280,35 @@ test('workersAiFetch rejects non-string init.body instead of sending an empty ob
   }
   assert.equal(called, 0);
 });
+
+test('JevDecisionEngine.decide preserves BrowserError instances thrown during provider execution', async () => {
+  for (const thrown of [
+    new sdk.BrowserError('CONFIG', 'Missing optional SDK guidance.', { retryable: false }),
+    new sdk.BrowserError('PROVIDER_ERROR', 'Non-retryable provider failure.', { retryable: false }),
+  ]) {
+    const engine = new sdk.JevDecisionEngine({
+      apiKey: 'test-only',
+      fetch: async () => { throw thrown; },
+    });
+    const caught = await engine.decide(request).catch(error => error);
+    assert.equal(caught, thrown);
+    assert.deepEqual(publicError(caught), {
+      code: thrown.code,
+      message: thrown.message,
+      retryable: false,
+    });
+  }
+
+  const abort = new AbortController();
+  const abortingEngine = new sdk.JevDecisionEngine({
+    apiKey: 'test-only',
+    fetch: async () => {
+      abort.abort();
+      throw new sdk.BrowserError('CONFIG', 'Should yield to cancellation.');
+    },
+  });
+  await assert.rejects(
+    abortingEngine.decide(request, { signal: abort.signal }),
+    { code: 'CANCELLED', retryable: false },
+  );
+});
