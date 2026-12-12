@@ -185,7 +185,7 @@ export const commandDescriptions: Record<CommandName, string> = {
   check: 'Set the checked state of a checkbox, radio button, or switch control. No model call.',
   type: 'Fill or type literal text into a snapshot ref or selector. submit presses Enter.',
   fill_form: 'Fill several explicit fields using refs or selectors, without a model call.',
-  wait_for: 'Wait for text visibility/disappearance, a selector state, or a bounded delay in seconds. No model call.',
+  wait_for: 'Wait for text visibility/disappearance, a selector state across attached frames (or a specific frame index), or a bounded delay in seconds. No model call.',
   tabs: 'List, open, select or close tabs. The session always has a selected Page.',
   frames: 'List the frames currently attached to the selected tab with index, name, URL, and title. No model call.',
   handle_dialog: 'Accept or dismiss a pending alert/confirm/prompt dialog. A prompt can receive promptText.',

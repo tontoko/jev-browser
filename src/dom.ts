@@ -288,3 +288,11 @@ export function withinSemanticRoots(el:Element,roots:Element[]):boolean {
   }
   return false;
 }
+
+export {
+  diagnoseFrame,
+  readFrameContent,
+  type FrameActiveElement,
+  type FrameContentResult,
+  type FrameDiagnosticsResult,
+} from './dom-inspect.js';

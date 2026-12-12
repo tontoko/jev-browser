@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
-import type { ElementHandle, Locator, Route } from 'playwright-core';
+import type { ElementHandle, Frame, Locator, Page, Route } from 'playwright-core';
 import { BrowserError } from './errors.js';
 import { publicURL } from './observation.js';
 import { BrowserEvents } from './browser-events.js';
@@ -24,6 +24,79 @@ async function poll(read: () => Promise<unknown>, expected: unknown, timeoutMs: 
     } finally { race.abort(); }
   }
 }
+const detachedFrameError = /Frame (?:was|has been) detached|Execution context was destroyed/;
+
+function attachedFrames(page: Page): Frame[] {
+  return page.frames().filter(frame => !frame.isDetached());
+}
+
+async function waitForCondition(
+  check: () => Promise<boolean>,
+  deadline: number,
+  signal: AbortSignal,
+): Promise<void> {
+  for (let attempt = 0; ; attempt++) {
+    signal.throwIfAborted();
+    const remaining = deadline - performance.now();
+    if (remaining <= 0) {
+      throw new BrowserError('TIMEOUT', 'The wait condition was not met before the timeout.', {
+        retryable: true,
+        cause: new Error('wait_for timeout exceeded'),
+      });
+    }
+    const race = new AbortController();
+    let matched: boolean | typeof expired;
+    try {
+      matched = await Promise.race([
+        check(),
+        delay(remaining, expired, { signal: AbortSignal.any([signal, race.signal]) }),
+      ]);
+    } finally {
+      race.abort();
+    }
+    if (matched === true) return;
+    if (matched === expired) {
+      throw new BrowserError('TIMEOUT', 'The wait condition was not met before the timeout.', {
+        retryable: true,
+        cause: new Error('wait_for timeout exceeded'),
+      });
+    }
+    const left = deadline - performance.now();
+    if (left <= 0) {
+      throw new BrowserError('TIMEOUT', 'The wait condition was not met before the timeout.', {
+        retryable: true,
+        cause: new Error('wait_for timeout exceeded'),
+      });
+    }
+    const interval = [50, 100, 150][attempt] ?? 250;
+    await delay(Math.min(interval, left), undefined, { signal });
+  }
+}
+
+async function frameHasVisibleText(frame: Frame, text: string): Promise<boolean> {
+  if (frame.isDetached()) return false;
+  try {
+    return await frame.getByText(text, { exact: false }).first().isVisible();
+  } catch (error) {
+    if (frame.isDetached() || (error instanceof Error && detachedFrameError.test(error.message))) return false;
+    throw error;
+  }
+}
+
+async function frameMatchesTarget(frame: Frame, selector: string, state: 'attached' | 'detached' | 'visible' | 'hidden'): Promise<boolean> {
+  if (frame.isDetached()) return false;
+  try {
+    const locator = frame.locator(selector);
+    const count = await locator.count();
+    if (state === 'attached' || state === 'detached') return count > 0;
+    if (count === 0) return false;
+    return await locator.first().isVisible();
+  } catch (error) {
+    if (frame.isDetached() || (error instanceof Error && detachedFrameError.test(error.message))) return false;
+    throw error;
+  }
+}
+
 const TEMPORAL_INPUT_TYPES = new Set(['date', 'time', 'datetime-local', 'month', 'week']);
 
 /** Normalize common date/time formatting variations to HTML5 input value format. */
@@ -138,10 +211,48 @@ export class NativeBrowser extends BrowserEvents {
         return this.action(async () => { await a.hover(time); await page.mouse.down(); try { await b.hover(time); } finally { await page.mouse.up(); } });
       }
       case 'wait_for': {
+        const deadline = performance.now() + op.timeoutMs;
+        const remaining = () => Math.max(1, Math.ceil(deadline - performance.now()));
         if (c.time !== undefined) await delay(c.time * 1000, undefined, { signal: op.signal });
-        if (c.text !== undefined) await page.getByText(c.text, { exact: false }).first().waitFor({ ...time, state: 'visible' });
-        if (c.textGone !== undefined) await page.getByText(c.textGone, { exact: false }).first().waitFor({ ...time, state: 'hidden' });
-        if (c.target !== undefined) await page.locator(c.target).waitFor({ ...time, state: c.state ?? 'visible' });
+        if (c.frame !== undefined) {
+          const frame = page.frames()[c.frame];
+          if (!frame || frame.isDetached()) throw new BrowserError('INVALID_ARGUMENT', 'Frame index is not present.');
+          if (c.text !== undefined) await frame.getByText(c.text, { exact: false }).first().waitFor({ timeout: remaining(), signal: op.signal, state: 'visible' });
+          if (c.textGone !== undefined) await frame.getByText(c.textGone, { exact: false }).first().waitFor({ timeout: remaining(), signal: op.signal, state: 'hidden' });
+          if (c.target !== undefined) await frame.locator(c.target).waitFor({ timeout: remaining(), signal: op.signal, state: c.state ?? 'visible' });
+          return { status: 'complete', reason: 'verified' };
+        }
+        if (c.text !== undefined) {
+          const text = c.text;
+          await waitForCondition(async () => {
+            for (const frame of attachedFrames(page)) {
+              if (await frameHasVisibleText(frame, text)) return true;
+            }
+            return false;
+          }, deadline, op.signal);
+        }
+        if (c.textGone !== undefined) {
+          const textGone = c.textGone;
+          await waitForCondition(async () => {
+            for (const frame of attachedFrames(page)) {
+              if (await frameHasVisibleText(frame, textGone)) return false;
+            }
+            return true;
+          }, deadline, op.signal);
+        }
+        if (c.target !== undefined) {
+          const selector = c.target;
+          const state = c.state ?? 'visible';
+          const wantPresent = state === 'visible' || state === 'attached';
+          await waitForCondition(async () => {
+            for (const frame of attachedFrames(page)) {
+              const matched = await frameMatchesTarget(frame, selector, state);
+              if (wantPresent && matched) return true;
+              if (!wantPresent && matched) return false;
+            }
+            return !wantPresent;
+          }, deadline, op.signal);
+        }
         return { status: 'complete', reason: 'verified' };
       }
       case 'tabs': {
