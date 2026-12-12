@@ -42,6 +42,10 @@ export type {
   ActorSessionPoolOptions,
   FixedMapActorPoolOptions,
   IsolatedContextActorPoolOptions,
+  ReplayStepContext,
+  ReplayStepOutcome,
+  ReplayTrace,
+  ReplayTraceStep,
   SharedContextActorPoolOptions,
   SinglePageActorPoolOptions,
 } from './replay/actor-pool.js';

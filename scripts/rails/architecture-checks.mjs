@@ -1,5 +1,5 @@
 import { builtinModules } from 'node:module';
-import { transitiveClosure } from './source-scanner.mjs';
+import { parseSource, transitiveClosure } from './source-scanner.mjs';
 
 export const PURE_LEAF_AND_LAB_MODULES = [
   'src/types.ts',
@@ -185,5 +185,51 @@ export function checkCommandContracts(schemas, descriptions) {
       violations.push(`invalid zod schema for ${name}`);
     }
   }
+  return violations;
+}
+
+const ACTOR_POOL_SPECIFIER = './replay/actor-pool.js';
+
+function extractReExports(file, source, targetSpecifier) {
+  const parsed = parseSource(file, source);
+  const values = new Set();
+  const types = new Set();
+  for (const stmt of parsed.program.body) {
+    if (stmt.type !== 'ExportNamedDeclaration' || stmt.source?.value !== targetSpecifier) continue;
+    for (const spec of stmt.specifiers ?? []) {
+      const name = spec.exported?.name ?? spec.exported?.value;
+      if (typeof name !== 'string') continue;
+      if (stmt.exportKind === 'type' || spec.exportKind === 'type') types.add(name);
+      else values.add(name);
+    }
+  }
+  return { values: [...values].sort(), types: [...types].sort() };
+}
+
+export function checkActorPoolExportParity(indexSource, traceSource) {
+  const violations = [];
+  const indexExports = extractReExports('src/index.ts', indexSource, ACTOR_POOL_SPECIFIER);
+  const traceExports = extractReExports('src/trace.ts', traceSource, ACTOR_POOL_SPECIFIER);
+
+  if (indexExports.values.length === 0 || indexExports.types.length === 0) {
+    violations.push(`src/index.ts must re-export ActorSessionPool values and types from ${ACTOR_POOL_SPECIFIER}`);
+  }
+  if (traceExports.values.length === 0 || traceExports.types.length === 0) {
+    violations.push(`src/trace.ts must re-export ActorSessionPool values and types from ${ACTOR_POOL_SPECIFIER}`);
+  }
+
+  for (const kind of ['values', 'types']) {
+    const inIndex = new Set(indexExports[kind]);
+    const inTrace = new Set(traceExports[kind]);
+    const missingFromTrace = [...inIndex].filter(name => !inTrace.has(name));
+    const missingFromIndex = [...inTrace].filter(name => !inIndex.has(name));
+    if (missingFromTrace.length > 0) {
+      violations.push(`src/trace.ts missing ActorSessionPool ${kind} exported by src/index.ts: ${missingFromTrace.join(', ')}`);
+    }
+    if (missingFromIndex.length > 0) {
+      violations.push(`src/index.ts missing ActorSessionPool ${kind} exported by src/trace.ts: ${missingFromIndex.join(', ')}`);
+    }
+  }
+
   return violations;
 }

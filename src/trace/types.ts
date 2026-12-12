@@ -73,14 +73,10 @@ export type TraceEnvironmentHandler = (ctx: TraceEnvironmentContext) => Promise<
 export type TraceFaultHandler = (ctx: TraceFaultContext) => Promise<TraceFaultCleanup | void> | TraceFaultCleanup | void;
 export type TraceActorResolver = (actor: string | undefined, step: TraceStep | undefined) => Promise<JevBrowser> | JevBrowser;
 
-export interface TraceReplayAdapter {
+export interface TraceReplayAdapterBase {
   /** Single-page JevBrowser instance (used when not mapping multiple actors). */
   readonly browser?: JevBrowser;
-  /** Multi-tab or multi-Page actor mapping keyed by actor name. */
-  readonly actors?: Readonly<Record<string, JevBrowser>>;
-  /** Optional ActorSessionPool for dynamic multi-tab or isolated-context actor resolution. */
-  readonly actorPool?: ActorSessionPool;
-  /** Optional default actor key in `actors` when `step.actor` is omitted. */
+  /** Optional default actor key in `actors` or `actorPool` when `step.actor` is omitted. */
   readonly defaultActor?: string;
   /** Optional dynamic resolver returning an existing JevBrowser for an actor/step. */
   readonly actorResolver?: TraceActorResolver;
@@ -99,6 +95,20 @@ export interface TraceReplayAdapter {
   /** Optional custom comparator used with `observe`. Defaults to `diffStates`. */
   readonly compareState?: (expected: unknown, observed: unknown, ctx: TraceOracleContext) => readonly TraceFieldDiff[];
 }
+
+export type TraceReplayAdapter = TraceReplayAdapterBase &
+  (
+    | {
+        /** Multi-tab or multi-Page actor mapping keyed by actor name. */
+        readonly actors?: Readonly<Record<string, JevBrowser>>;
+        readonly actorPool?: never;
+      }
+    | {
+        readonly actors?: never;
+        /** Optional ActorSessionPool for dynamic multi-tab or isolated-context actor resolution. */
+        readonly actorPool: ActorSessionPool;
+      }
+  );
 
 export interface TraceReplayOptions {
   /** Maximum steps allowed when validating raw trace input (default 1000). */

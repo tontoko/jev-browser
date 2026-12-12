@@ -9,7 +9,10 @@ import { OpenAIDecisionEngine } from '../dist/openai-decision.js';
 import { SystemOneScreenJudge, judgeFromScreen } from '../dist/screen-judge.js';
 import { CachedDecisionEngine, MemoryDecisionCache } from '../dist/cache-key.js';
 import { verifyReadback } from '../dist/completion.js';
-import { flattenInputs, } from '../dist/bindings.js';
+import { flattenInputs } from '../dist/bindings.js';
+import { BrowserError } from '../dist/errors.js';
+import { extractActorFromParam, normalizeActorId, resolveStepActor } from '../dist/replay/actor-resolution.js';
+import { ActorSessionPool } from '../dist/trace.js';
 
 function createRng(seed) {
   let state = seed >>> 0;
@@ -388,6 +391,66 @@ describe('Deterministic property-based rails (PBT)', () => {
       const publicCdn = `https://cdn-${randomAlphaNum(rng, 3, 6).toLowerCase()}.example.net/${randomAlphaNum(rng, 3, 8)}.js`;
       assert.equal(policyDenies(policy, { url: publicCdn, method: 'GET', isNavigation: false }), undefined);
       assert.ok(policyDenies(strictPolicy, { url: publicCdn, method: 'GET', isNavigation: false }));
+    }
+  });
+
+  test('PBT: actor-ID trimming and step actor resolution maintain parity across 150 randomized whitespace and param.actor inputs', () => {
+    const rng = createRng(0x41435452);
+    const spaces = ['', ' ', '  ', '\t', '\n', ' \t ', '\r\n '];
+    const pad = id => `${pick(rng, spaces)}${id}${pick(rng, spaces)}`;
+
+    for (let i = 0; i < 150; i += 1) {
+      const base = `actor_${randomAlphaNum(rng, 2, 10)}`;
+      const padded = pad(base);
+      const normalized = normalizeActorId(padded);
+      assert.equal(normalized, base, `iteration ${i}: normalizeActorId must trim surrounding whitespace`);
+      assert.equal(normalizeActorId(normalized), base, `iteration ${i}: normalizeActorId must be idempotent`);
+
+      const blank = `${pick(rng, spaces)}${pick(rng, spaces)}`;
+      assert.throws(
+        () => normalizeActorId(blank),
+        err => err instanceof BrowserError && err.code === 'INVALID_ARGUMENT',
+        `iteration ${i}: blank actor ID must throw INVALID_ARGUMENT`,
+      );
+
+      const paramActorBase = `param_${randomAlphaNum(rng, 2, 8)}`;
+      const defaultBase = `default_${randomAlphaNum(rng, 2, 8)}`;
+      const poolDefaultBase = `pool_${randomAlphaNum(rng, 2, 8)}`;
+
+      const hasStepActor = rng() < 0.4;
+      const hasParamActor = rng() < 0.6;
+      const hasDefaultActor = rng() < 0.5;
+      const stepActor = hasStepActor ? (rng() < 0.25 ? blank : pad(base)) : undefined;
+      const param = hasParamActor
+        ? { actor: rng() < 0.25 ? blank : pad(paramActorBase), other: i }
+        : pick(rng, [undefined, null, 'str', [base], { other: i }]);
+      const defaultActor = hasDefaultActor ? (rng() < 0.25 ? blank : pad(defaultBase)) : undefined;
+      const poolDefault = pad(poolDefaultBase);
+
+      assert.equal(
+        extractActorFromParam(param),
+        typeof param === 'object' && param !== null && !Array.isArray(param) && typeof param.actor === 'string' && param.actor.trim().length > 0
+          ? param.actor.trim()
+          : undefined,
+      );
+
+      const expected =
+        (typeof stepActor === 'string' && stepActor.trim().length > 0 ? stepActor.trim() : undefined) ??
+        extractActorFromParam(param) ??
+        (typeof defaultActor === 'string' && defaultActor.trim().length > 0 ? defaultActor.trim() : undefined) ??
+        poolDefaultBase;
+
+      const resolved = resolveStepActor({ actor: stepActor, param }, defaultActor, poolDefault);
+      assert.equal(resolved, expected, `iteration ${i}: resolveStepActor precedence mismatch`);
+
+      // Verify ActorSessionPool.prototype.resolveStepActor agrees identically with resolveStepActor
+      const poolLike = { defaultActorId: poolDefaultBase };
+      const poolResolved = ActorSessionPool.prototype.resolveStepActor.call(poolLike, { actor: stepActor, param });
+      const expectedPool =
+        (typeof stepActor === 'string' && stepActor.trim().length > 0 ? stepActor.trim() : undefined) ??
+        extractActorFromParam(param) ??
+        poolDefaultBase;
+      assert.equal(poolResolved, expectedPool, `iteration ${i}: ActorSessionPool.resolveStepActor parity mismatch`);
     }
   });
 

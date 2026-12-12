@@ -1,4 +1,8 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { describe, test } from 'node:test';
 import { BrowserError, JevBrowser } from '../dist/index.js';
 import { ActorSessionPool, createFaultScope, formatTraceFailure, parseTrace, replayTrace } from '../dist/trace.js';
@@ -258,5 +262,193 @@ describe('@tontoko/jev-browser/trace diagnostics, pool, and fail-closed checks',
     assert.equal(missingFieldFailure.formattedFailure.includes('[Unserializable]'), false);
     assert.match(missingFieldFailure.formattedFailure, /b \(missing\): expected=2 observed=undefined/);
     assert.match(missingFieldFailure.formattedFailure, /c \(unexpected\): expected=undefined observed=3/);
+  });
+
+  test('Flow 7: replayTrace and ActorSessionPool.replayTrace share trimmed routing, param.actor fallback, and strict validation', async () => {
+    const site = await httpServer((req, res) => {
+      const url = new URL(req.url ?? '/', 'http://127.0.0.1');
+      const role = url.searchParams.get('role') ?? 'none';
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+      res.end(`<!doctype html><html><body><h1 id="who">${role}</h1></body></html>`);
+    });
+    let browser;
+    let poolA;
+    let poolB;
+    try {
+      browser = await fixtureBrowser();
+      const makePool = () =>
+        new ActorSessionPool({
+          mode: 'isolated-context',
+          browser,
+          defaultActorId: ' fallback ',
+          onActorCreated: async ({ actorId, page }) => {
+            await page.goto(`${site.url}/?role=${encodeURIComponent(actorId)}`, { waitUntil: 'domcontentloaded' });
+          },
+        });
+      poolA = makePool();
+      poolB = makePool();
+
+      const trace = {
+        init: { ok: true },
+        steps: [
+          { action: 'read', kind: 'action', actor: ' alice ' },
+          { action: 'read', kind: 'action', param: { actor: ' bob ' } },
+          { action: 'read', kind: 'action' },
+        ],
+      };
+
+      const poolLog = [];
+      const poolOutcomes = await poolA.replayTrace(trace, async ({ actorId, session }) => {
+        const text = (await session.page.locator('#who').textContent()) ?? '';
+        poolLog.push([actorId, text]);
+        return text;
+      });
+
+      const runnerLog = [];
+      const runnerRes = await replayTrace(trace, {
+        actorPool: poolB,
+        actions: {
+          read: async ({ actor, page }) => {
+            const text = (await page.locator('#who').textContent()) ?? '';
+            runnerLog.push([actor, text]);
+          },
+        },
+        observe: () => ({ ok: true }),
+      });
+
+      assert.equal(runnerRes.ok, true, runnerRes.ok ? '' : runnerRes.formattedFailure);
+      const expected = [
+        ['alice', 'alice'],
+        ['bob', 'bob'],
+        ['fallback', 'fallback'],
+      ];
+      assert.deepEqual(poolLog, expected);
+      assert.deepEqual(runnerLog, expected);
+      assert.deepEqual(poolOutcomes.map(o => [o.actorId, o.result]), expected);
+      assert.equal(poolA.has('  alice  '), true);
+      assert.equal(poolA.get('  bob  ')?.actorId, 'bob');
+      assert.equal(poolA.has('   '), false);
+      assert.equal(poolA.get('   '), undefined);
+
+      // ActorSessionPool.replayTrace must reject malformed traces and bogus step kinds with INVALID_ARGUMENT
+      for (const badTrace of [
+        null,
+        { init: {}, steps: [{ action: 'x', kind: 'bogus' }] },
+        { init: {}, steps: [{ action: 'x', kind: 'action', unknownField: 1 }] },
+      ]) {
+        await assert.rejects(
+          () => poolA.replayTrace(badTrace, () => undefined),
+          err => err instanceof BrowserError && err.code === 'INVALID_ARGUMENT',
+        );
+      }
+    } finally {
+      await poolA?.close();
+      await poolB?.close();
+      await browser?.close();
+      await site.close();
+    }
+  });
+
+  test('Flow 8: actorPool + defaultActor skips eager allocation on optional phases and throws TAB_CLOSED on closed bound pages', async () => {
+    let browser;
+    let pool;
+    try {
+      browser = await fixtureBrowser();
+      pool = new ActorSessionPool({ mode: 'isolated-context', browser });
+
+      // Optional phases (init, fault, environment) must NOT eagerly allocate defaultActor
+      const envTrace = {
+        init: { ready: true },
+        fault: 'noop-fault',
+        steps: [{ action: 'noop-env', kind: 'environment', state: { ready: true } }],
+      };
+      const envRes = await replayTrace(envTrace, {
+        actorPool: pool,
+        defaultActor: 'lazy-default',
+        faults: {
+          'noop-fault': ({ browser: b }) => {
+            assert.equal(b, undefined);
+          },
+        },
+        environment: {
+          'noop-env': ({ browser: b }) => {
+            assert.equal(b, undefined);
+          },
+        },
+        actions: {},
+        observe: ({ browser: b }) => {
+          assert.equal(b, undefined);
+          return { ready: true };
+        },
+      });
+      assert.equal(envRes.ok, true, envRes.ok ? '' : envRes.formattedFailure);
+      assert.equal(pool.size, 0, 'optional phases must not allocate unused actor sessions');
+
+      // Existing bound session with closed page must fail fast with TAB_CLOSED
+      const session = await pool.acquire('lazy-default');
+      await session.page.close();
+      await assert.rejects(
+        () =>
+          replayTrace(envTrace, {
+            actorPool: pool,
+            defaultActor: 'lazy-default',
+            faults: { 'noop-fault': () => undefined },
+            environment: { 'noop-env': () => undefined },
+            actions: {},
+          }),
+        err => err instanceof BrowserError && err.code === 'TAB_CLOSED',
+      );
+    } finally {
+      await pool?.close();
+      await browser?.close();
+    }
+  });
+
+  test('Flow 9: setting both adapter.actors and adapter.actorPool fails at runtime and TypeScript compile time', async () => {
+    let browser;
+    let pool;
+    const tempDir = mkdtempSync(join(tmpdir(), 'jev-mutual-excl-'));
+    try {
+      browser = await fixtureBrowser();
+      const page = await browser.newPage();
+      const jev = new JevBrowser({ page });
+      pool = new ActorSessionPool({ mode: 'single', browser: jev });
+
+      await assert.rejects(
+        () =>
+          replayTrace(
+            { init: {}, steps: [] },
+            /** @type {any} */ ({ actors: { a: jev }, actorPool: pool, actions: {} }),
+          ),
+        err => err instanceof BrowserError && err.code === 'INVALID_ARGUMENT',
+      );
+
+      // Verify TypeScript rejects specifying both actors and actorPool
+      const checkFile = join(tempDir, 'bad-adapter.ts');
+      writeFileSync(
+        checkFile,
+        `import type { JevBrowser } from '${join(process.cwd(), 'dist', 'index.js').replaceAll('\\', '/')}';
+import { replayTrace, type ActorSessionPool } from '${join(process.cwd(), 'dist', 'trace.js').replaceAll('\\', '/')}';
+export function bad(jev: JevBrowser, pool: ActorSessionPool) {
+  return replayTrace({ init: {}, steps: [] }, { actors: { a: jev }, actorPool: pool, actions: {} });
+}
+`,
+      );
+      const tscBin = join(process.cwd(), 'node_modules', 'typescript', 'bin', 'tsc');
+      let compileFailed = false;
+      try {
+        execFileSync(process.execPath, [tscBin, '--noEmit', '--strict', '--module', 'NodeNext', '--moduleResolution', 'NodeNext', '--target', 'ES2022', checkFile], {
+          stdio: 'pipe',
+        });
+      } catch {
+        compileFailed = true;
+      }
+      assert.equal(compileFailed, true, 'TypeScript must reject adapter with both actors and actorPool');
+      await jev.close();
+    } finally {
+      await pool?.close();
+      await browser?.close();
+      rmSync(tempDir, { recursive: true, force: true });
+    }
   });
 });
