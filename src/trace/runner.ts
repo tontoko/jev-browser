@@ -2,16 +2,14 @@ import type { JevBrowser } from '../browser.js';
 import { BrowserError } from '../errors.js';
 import { redactString } from '../redact.js';
 import {
-  diffStates,
   formatTraceFailure,
   sanitizeFailure,
-  sanitizeUrl,
   type CompletedTraceStep,
   type TraceFailurePhase,
-  type TraceFieldDiff,
   type TraceReplayFailure,
 } from './diagnostics.js';
 import { createFaultScope } from './fault-scope.js';
+import { collectActorUrls, errorMessage, runDeterministicOracle, safePageUrl } from './oracle.js';
 import {
   faultLookupKey,
   normalizeTraceFaults,
@@ -29,14 +27,18 @@ import type {
   TraceFaultCleanup,
   TraceFaultContext,
   TraceFaultHandler,
+  TraceObserveFn,
   TraceOracleContext,
   TraceOracleVerdict,
   TraceReplayAdapter,
+  TraceReplayAdapterBase,
   TraceReplayFailed,
   TraceReplayOptions,
   TraceReplayResult,
   TraceReplaySuccess,
   TraceSetupContext,
+  TraceVerifyFn,
+  UnverifiedTraceReplayAdapter,
 } from './types.js';
 
 export type {
@@ -48,45 +50,25 @@ export type {
   TraceFaultCleanup,
   TraceFaultContext,
   TraceFaultHandler,
+  TraceObserveFn,
   TraceOracleContext,
   TraceOracleVerdict,
   TraceReplayAdapter,
+  TraceReplayAdapterBase,
   TraceReplayFailed,
   TraceReplayOptions,
   TraceReplayResult,
   TraceReplaySuccess,
   TraceSetupContext,
+  TraceVerifyFn,
+  UnverifiedTraceReplayAdapter,
 };
-
-function safePageUrl(browser: JevBrowser | undefined): string | undefined {
-  if (!browser) return undefined;
-  try {
-    if (browser.isClosed || browser.page.isClosed()) return undefined;
-    return sanitizeUrl(browser.page.url());
-  } catch {
-    return undefined;
-  }
-}
-
-function collectActorUrls(actors: Readonly<Record<string, JevBrowser>>): Record<string, string> | undefined {
-  const entries: [string, string][] = [];
-  for (const [name, browser] of Object.entries(actors)) {
-    const url = safePageUrl(browser);
-    if (url) entries.push([name, url]);
-  }
-  return entries.length > 0 ? Object.fromEntries(entries) : undefined;
-}
-
-function errorMessage(error: unknown): string {
-  if (error instanceof Error && error.message) return redactString(error.message);
-  return redactString(String(error));
-}
 
 function ownValue<T>(record: Readonly<Record<string, T>> | undefined, key: string): T | undefined {
   return record && Object.hasOwn(record, key) ? record[key] : undefined;
 }
 
-function snapshotActors(adapter: TraceReplayAdapter): Readonly<Record<string, JevBrowser>> {
+function snapshotActors(adapter: UnverifiedTraceReplayAdapter): Readonly<Record<string, JevBrowser>> {
   const merged: Record<string, JevBrowser> = adapter.actors ? { ...adapter.actors } : {};
   if (adapter.actorPool) {
     for (const id of adapter.actorPool.actorIds()) {
@@ -98,7 +80,7 @@ function snapshotActors(adapter: TraceReplayAdapter): Readonly<Record<string, Je
 }
 
 async function resolveBrowserForStep(
-  adapter: TraceReplayAdapter,
+  adapter: UnverifiedTraceReplayAdapter,
   actor: string | undefined,
   step: TraceStep | undefined,
   required: boolean,
@@ -116,7 +98,19 @@ async function resolveBrowserForStep(
   if (actor !== undefined) {
     const found = ownValue(actors, actor);
     if (found) return found;
-    if (adapter.browser && !actors) return adapter.browser;
+    if (adapter.browser && !actors) {
+      if (adapter.defaultActor !== undefined && actor === adapter.defaultActor) {
+        return adapter.browser;
+      }
+      const boundNote =
+        adapter.defaultActor !== undefined
+          ? ` (only defaultActor "${redactString(adapter.defaultActor)}" is bound to adapter.browser)`
+          : ' (adapter.defaultActor is not set for single-browser mode)';
+      throw new BrowserError(
+        'INVALID_ARGUMENT',
+        `Actor "${redactString(actor)}" is not registered${boundNote}; configure \`actors\`, \`actorPool\`, or \`actorResolver\` for multi-actor traces.`,
+      );
+    }
     if (required) {
       throw new BrowserError('INVALID_ARGUMENT', `No JevBrowser registered for actor "${redactString(actor)}".`);
     }
@@ -137,7 +131,7 @@ async function resolveBrowserForStep(
   return undefined;
 }
 
-function resolveActionHandler(adapter: TraceReplayAdapter, action: string): TraceActionHandler {
+function resolveActionHandler(adapter: UnverifiedTraceReplayAdapter, action: string): TraceActionHandler {
   if (typeof adapter.actions === 'function') return adapter.actions;
   const handler = ownValue(adapter.actions, action);
   if (typeof handler !== 'function') {
@@ -146,7 +140,7 @@ function resolveActionHandler(adapter: TraceReplayAdapter, action: string): Trac
   return handler;
 }
 
-function resolveEnvironmentHandler(adapter: TraceReplayAdapter, action: string): TraceEnvironmentHandler {
+function resolveEnvironmentHandler(adapter: UnverifiedTraceReplayAdapter, action: string): TraceEnvironmentHandler {
   if (typeof adapter.environment === 'function') return adapter.environment;
   const handler = ownValue(adapter.environment, action);
   if (typeof handler !== 'function') {
@@ -155,7 +149,7 @@ function resolveEnvironmentHandler(adapter: TraceReplayAdapter, action: string):
   return handler;
 }
 
-function resolveFaultHandler(adapter: TraceReplayAdapter, fault: TraceFaultItem): TraceFaultHandler {
+function resolveFaultHandler(adapter: UnverifiedTraceReplayAdapter, fault: TraceFaultItem): TraceFaultHandler {
   if (typeof adapter.faults === 'function') return adapter.faults;
   const key = faultLookupKey(fault);
   const handler = key !== undefined ? ownValue(adapter.faults, key) : undefined;
@@ -164,95 +158,6 @@ function resolveFaultHandler(adapter: TraceReplayAdapter, fault: TraceFaultItem)
     'INVALID_ARGUMENT',
     `No fault handler registered for fault${key ? ` "${redactString(key)}"` : ''}.`,
   );
-}
-
-interface OracleCheckParams {
-  readonly adapter: TraceReplayAdapter;
-  readonly trace: Trace;
-  readonly phase: 'init' | 'step';
-  readonly stepIndex: number | null;
-  readonly step?: TraceStep;
-  readonly actor?: string;
-  readonly expectedState: unknown;
-  readonly browser?: JevBrowser;
-  readonly actors: Readonly<Record<string, JevBrowser>>;
-  readonly completedSteps: readonly CompletedTraceStep[];
-  readonly signal?: AbortSignal;
-}
-
-async function runDeterministicOracle(params: OracleCheckParams): Promise<TraceReplayFailure | undefined> {
-  const { adapter, trace, phase, stepIndex, step, actor, expectedState, browser, actors, completedSteps, signal } = params;
-  const oracleCtx: TraceOracleContext = {
-    phase,
-    stepIndex,
-    ...(step ? { step } : {}),
-    ...(actor !== undefined ? { actor } : {}),
-    expectedState,
-    ...(browser ? { browser, page: browser.page } : {}),
-    actors,
-    trace,
-    ...(signal ? { signal } : {}),
-  };
-
-  const buildFailure = (
-    message: string,
-    observedState: unknown,
-    diffs: readonly TraceFieldDiff[],
-  ): TraceReplayFailure =>
-    sanitizeFailure({
-      phase: 'oracle',
-      stepIndex,
-      ...(step ? { action: step.action, kind: step.kind } : {}),
-      ...(step?.param !== undefined ? { param: step.param } : {}),
-      ...(actor !== undefined ? { actor } : {}),
-      message,
-      ...(expectedState !== undefined ? { expectedState } : {}),
-      ...(observedState !== undefined ? { observedState } : {}),
-      diffs,
-      completedSteps: [...completedSteps],
-      ...(safePageUrl(browser) ? { url: safePageUrl(browser) } : {}),
-      ...(collectActorUrls(actors) ? { urls: collectActorUrls(actors) } : {}),
-    });
-
-  if (adapter.observe && expectedState !== undefined) {
-    try {
-      const observedState = await adapter.observe(oracleCtx);
-      const diffs = adapter.compareState
-        ? adapter.compareState(expectedState, observedState, oracleCtx)
-        : diffStates(expectedState, observedState);
-      if (diffs.length > 0) {
-        return buildFailure(
-          `Observed browser state diverged from expected ${phase === 'init' ? 'init' : 'step'} state (${diffs.length} diff${diffs.length === 1 ? '' : 's'}).`,
-          observedState,
-          diffs,
-        );
-      }
-    } catch (error) {
-      return buildFailure(`Oracle observe failed: ${errorMessage(error)}`, undefined, []);
-    }
-  }
-
-  if (adapter.verify) {
-    try {
-      const verdict = await adapter.verify(oracleCtx);
-      if (verdict && verdict.ok === false) {
-        const diffs =
-          verdict.diffs ??
-          (expectedState !== undefined && verdict.observedState !== undefined
-            ? diffStates(expectedState, verdict.observedState)
-            : []);
-        return buildFailure(
-          verdict.message ?? `Deterministic oracle verification failed at ${phase === 'init' ? 'init' : `step ${stepIndex}`}.`,
-          verdict.observedState,
-          diffs,
-        );
-      }
-    } catch (error) {
-      return buildFailure(`Oracle verify failed: ${errorMessage(error)}`, undefined, []);
-    }
-  }
-
-  return undefined;
 }
 
 function makeFailure(
@@ -287,10 +192,35 @@ function makeFailure(
 export async function replayTrace(
   traceInput: Trace | unknown,
   adapter: TraceReplayAdapter,
+  options?: TraceReplayOptions,
+): Promise<TraceReplayResult>;
+export async function replayTrace(
+  traceInput: Trace | unknown,
+  adapter: UnverifiedTraceReplayAdapter,
+  options: TraceReplayOptions & { readonly allowUnverifiedReplay: true },
+): Promise<TraceReplayResult>;
+export async function replayTrace(
+  traceInput: Trace | unknown,
+  adapter: TraceReplayAdapter | UnverifiedTraceReplayAdapter,
   options: TraceReplayOptions = {},
 ): Promise<TraceReplayResult> {
   if (!adapter || typeof adapter !== 'object') {
     throw new BrowserError('INVALID_ARGUMENT', 'replayTrace requires an adapter object.');
+  }
+  const hasObserve = typeof adapter.observe === 'function';
+  const hasVerify = typeof adapter.verify === 'function';
+  if (adapter.observe !== undefined && !hasObserve) {
+    throw new BrowserError('INVALID_ARGUMENT', 'replayTrace adapter.observe must be a function.');
+  }
+  if (adapter.verify !== undefined && !hasVerify) {
+    throw new BrowserError('INVALID_ARGUMENT', 'replayTrace adapter.verify must be a function.');
+  }
+  const allowUnverifiedReplay = options.allowUnverifiedReplay === true;
+  if (!hasObserve && !hasVerify && !allowUnverifiedReplay) {
+    throw new BrowserError(
+      'INVALID_ARGUMENT',
+      'replayTrace requires at least one deterministic oracle (`adapter.observe` or `adapter.verify`), or set `options.allowUnverifiedReplay: true` to opt out explicitly.',
+    );
   }
   const trace = parseTrace(traceInput, { maxSteps: options.maxSteps });
   const startedAt = Date.now();
@@ -335,6 +265,7 @@ export async function replayTrace(
           primaryFailure = await runDeterministicOracle({
             adapter, trace, phase: 'init', stepIndex: null, actor: adapter.defaultActor,
             expectedState: trace.init, browser: initBrowser, actors: snapshotActors(adapter), completedSteps, signal,
+            allowUnverifiedReplay,
           });
         }
     }
@@ -430,6 +361,7 @@ export async function replayTrace(
         const oracleFailure = await runDeterministicOracle({
           adapter, trace, phase: 'step', stepIndex: i, step, actor,
           expectedState: step.state, browser: stepBrowser, actors: snapshotActors(adapter), completedSteps, signal,
+          allowUnverifiedReplay,
         });
         if (oracleFailure) {
           primaryFailure = oracleFailure;

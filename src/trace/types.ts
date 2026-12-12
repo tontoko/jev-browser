@@ -72,15 +72,17 @@ export type TraceActionHandler = (ctx: TraceActionContext) => Promise<void> | vo
 export type TraceEnvironmentHandler = (ctx: TraceEnvironmentContext) => Promise<TraceFaultCleanup | void> | TraceFaultCleanup | void;
 export type TraceFaultHandler = (ctx: TraceFaultContext) => Promise<TraceFaultCleanup | void> | TraceFaultCleanup | void;
 export type TraceActorResolver = (actor: string | undefined, step: TraceStep | undefined) => Promise<JevBrowser> | JevBrowser;
+export type TraceObserveFn = (ctx: TraceOracleContext) => Promise<unknown> | unknown;
+export type TraceVerifyFn = (ctx: TraceOracleContext) => Promise<TraceOracleVerdict | void> | TraceOracleVerdict | void;
 
-export interface TraceReplayAdapter {
+export interface TraceReplayAdapterBase {
   /** Single-page JevBrowser instance (used when not mapping multiple actors). */
   readonly browser?: JevBrowser;
   /** Multi-tab or multi-Page actor mapping keyed by actor name. */
   readonly actors?: Readonly<Record<string, JevBrowser>>;
   /** Optional ActorSessionPool for dynamic multi-tab or isolated-context actor resolution. */
   readonly actorPool?: ActorSessionPool;
-  /** Optional default actor key in `actors` when `step.actor` is omitted. */
+  /** Optional default actor key in `actors` (or single-browser mode) when `step.actor` is omitted or matched. */
   readonly defaultActor?: string;
   /** Optional dynamic resolver returning an existing JevBrowser for an actor/step. */
   readonly actorResolver?: TraceActorResolver;
@@ -92,12 +94,29 @@ export interface TraceReplayAdapter {
   readonly environment?: Readonly<Record<string, TraceEnvironmentHandler>> | TraceEnvironmentHandler;
   /** Fault hooks for `trace.fault`, either a map by fault key or a catch-all function. May return teardown callbacks. */
   readonly faults?: Readonly<Record<string, TraceFaultHandler>> | TraceFaultHandler;
-  /** Deterministic DOM/extracted state observer compared against `trace.init` and `step.state`. */
-  readonly observe?: (ctx: TraceOracleContext) => Promise<unknown> | unknown;
-  /** Deterministic post-init and post-step verifier (`until`, Playwright assertions, or structured verdict). */
-  readonly verify?: (ctx: TraceOracleContext) => Promise<TraceOracleVerdict | void> | TraceOracleVerdict | void;
   /** Optional custom comparator used with `observe`. Defaults to `diffStates`. */
   readonly compareState?: (expected: unknown, observed: unknown, ctx: TraceOracleContext) => readonly TraceFieldDiff[];
+}
+
+export type TraceReplayAdapter =
+  | (TraceReplayAdapterBase & {
+      /** Deterministic DOM/extracted state observer compared against `trace.init` and `step.state`. */
+      readonly observe: TraceObserveFn;
+      /** Deterministic post-init and post-step verifier (`until`, Playwright assertions, or structured verdict). */
+      readonly verify?: TraceVerifyFn;
+    })
+  | (TraceReplayAdapterBase & {
+      /** Deterministic DOM/extracted state observer compared against `trace.init` and `step.state`. */
+      readonly observe?: TraceObserveFn;
+      /** Deterministic post-init and post-step verifier (`until`, Playwright assertions, or structured verdict). */
+      readonly verify: TraceVerifyFn;
+    });
+
+export interface UnverifiedTraceReplayAdapter extends TraceReplayAdapterBase {
+  /** Deterministic DOM/extracted state observer compared against `trace.init` and `step.state`. */
+  readonly observe?: TraceObserveFn;
+  /** Deterministic post-init and post-step verifier (`until`, Playwright assertions, or structured verdict). */
+  readonly verify?: TraceVerifyFn;
 }
 
 export interface TraceReplayOptions {
@@ -107,6 +126,11 @@ export interface TraceReplayOptions {
   readonly signal?: AbortSignal;
   /** When true, throws a BrowserError on replay failure instead of returning `{ ok: false }`. */
   readonly throwOnFailure?: boolean;
+  /**
+   * Explicit opt-out allowing replay without `observe`/`verify` or with steps omitting `step.state`
+   * when only `observe` is configured. Defaults to `false` (fail closed).
+   */
+  readonly allowUnverifiedReplay?: boolean;
 }
 
 export interface TraceReplaySuccess {
