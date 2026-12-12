@@ -45,7 +45,20 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-/** Strips URL credentials, query parameters, and fragments, then redacts secret tokens. */
+const DATA_MEDIA_TYPE_RE = /^[a-z0-9!#$&^_.+-]+\/[a-z0-9!#$&^_.+-]+$/i;
+
+function sanitizeDataUrl(pathname: string): string {
+  const commaIndex = pathname.indexOf(',');
+  if (commaIndex <= 0) return 'data:,[REDACTED]';
+  const rawMeta = pathname.slice(0, commaIndex);
+  const mediaType = (rawMeta.split(';', 1)[0] ?? '').trim();
+  if (mediaType && DATA_MEDIA_TYPE_RE.test(mediaType)) {
+    return `data:${mediaType.toLowerCase()},[REDACTED]`;
+  }
+  return 'data:,[REDACTED]';
+}
+
+/** Strips URL credentials, query parameters, fragments, and data: URI payloads, then redacts secret tokens. */
 export function sanitizeUrl(rawUrl: string): string {
   const trimmed = rawUrl.trim();
   if (!trimmed) return '';
@@ -58,8 +71,12 @@ export function sanitizeUrl(rawUrl: string): string {
       parsed.hash = '';
       return redactString(parsed.href);
     }
+    if (parsed.protocol === 'data:') {
+      return sanitizeDataUrl(parsed.pathname);
+    }
     return redactString(`${parsed.protocol}${parsed.pathname}`);
   } catch {
+    if (/^data:/i.test(trimmed)) return 'data:,[REDACTED]';
     return redactString(trimmed.split(/[?#]/, 1)[0] ?? '[URL]');
   }
 }
@@ -121,13 +138,9 @@ export function diffStates(expected: unknown, observed: unknown): TraceFieldDiff
   return redactSecrets(diffs);
 }
 
-/** Recursively redacts secrets and sanitizes URLs across a TraceReplayFailure payload. */
-export function sanitizeFailure(failure: TraceReplayFailure): TraceReplayFailure {
-  const sanitizedUrls = failure.urls
-    ? Object.fromEntries(Object.entries(failure.urls).map(([actor, raw]) => [redactString(actor), sanitizeUrl(raw)]))
-    : undefined;
-
-  const sanitizedSteps: CompletedTraceStep[] = failure.completedSteps.map(step => ({
+/** Recursively redacts secrets and sanitizes URLs across completed trace steps. */
+export function sanitizeCompletedSteps(steps: readonly CompletedTraceStep[]): CompletedTraceStep[] {
+  return steps.map(step => ({
     index: step.index,
     action: redactString(step.action),
     kind: step.kind,
@@ -136,6 +149,15 @@ export function sanitizeFailure(failure: TraceReplayFailure): TraceReplayFailure
     ...(step.url !== undefined ? { url: sanitizeUrl(step.url) } : {}),
     durationMs: step.durationMs,
   }));
+}
+
+/** Recursively redacts secrets and sanitizes URLs across a TraceReplayFailure payload. */
+export function sanitizeFailure(failure: TraceReplayFailure): TraceReplayFailure {
+  const sanitizedUrls = failure.urls
+    ? Object.fromEntries(Object.entries(failure.urls).map(([actor, raw]) => [redactString(actor), sanitizeUrl(raw)]))
+    : undefined;
+
+  const sanitizedSteps = sanitizeCompletedSteps(failure.completedSteps);
 
   return {
     phase: failure.phase,

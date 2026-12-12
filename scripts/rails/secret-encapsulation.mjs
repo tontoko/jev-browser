@@ -7,6 +7,7 @@ export const REQUIRED_PRIVATE_FIELDS = {
   'src/decision.ts': ['clientConfig', 'clientPromise'],
   'src/screen-judge.ts': ['apiKey', 'url'],
   'src/image-understanding.ts': ['endpoint', 'apiKey'],
+  'src/replay/actor-pool.ts': ['credentials'],
 };
 
 export const CREDENTIAL_FIELD_RE =
@@ -156,6 +157,16 @@ export function runSecretEncapsulationSelfChecks() {
     ctorParamProp.length,
     2,
     'mutation check: secret-encapsulation must reject credential constructor parameter properties',
+  );
+
+  const poolMissingPrivate = checkSecretEncapsulation(
+    [['src/replay/actor-pool.ts', 'export class ActorSessionPool { private readonly credentials = {}; /* #credentials */ }']],
+    { 'src/replay/actor-pool.ts': ['credentials'] },
+  );
+  assert.equal(
+    poolMissingPrivate.length,
+    2,
+    'mutation check: secret-encapsulation must reject missing #credentials and non-# credentials on ActorSessionPool',
   );
 
   const validClient = checkSecretEncapsulation(

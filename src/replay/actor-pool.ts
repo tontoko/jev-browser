@@ -1,8 +1,14 @@
-import type { BrowserContext, BrowserContextOptions, Page } from 'playwright-core';
+import type { BrowserContext, Page } from 'playwright-core';
 import { JevBrowser } from '../browser.js';
 import { hasNetworkOrGpuPolicy, installContextNetworkPolicies } from '../browser/launch-and-policy.js';
 import { BrowserError } from '../errors.js';
 import type { BlockedPolicyEvent } from '../safety-policy.js';
+import {
+  mergeActorBrowserOptions,
+  mergeActorContextOptions,
+  sanitizePoolOptions,
+  type ActorPoolCredentials,
+} from './actor-pool-options.js';
 import {
   DEFAULT_ACTOR_ID,
   type ActorBrowserOptions,
@@ -71,6 +77,7 @@ export class ActorSessionPool {
   readonly mode: ActorSessionPoolMode;
   readonly defaultActorId: string;
   private readonly options: ActorSessionPoolOptions;
+  readonly #credentials: ActorPoolCredentials;
   private readonly sessions = new Map<string, ActorSessionRecord>();
   private readonly pageToActor = new Map<Page, string>();
   private readonly pendingActors = new Map<string, Promise<ActorSessionRecord>>();
@@ -81,7 +88,9 @@ export class ActorSessionPool {
   private closePromise?: Promise<void>;
 
   constructor(options: ActorSessionPoolOptions) {
-    this.options = options;
+    const { publicOptions, credentials } = sanitizePoolOptions(options);
+    this.options = publicOptions;
+    this.#credentials = credentials;
     this.mode = options.mode;
     this.defaultActorId = validateActorId(options.defaultActorId ?? DEFAULT_ACTOR_ID);
 
@@ -367,10 +376,7 @@ export class ActorSessionPool {
   }
 
   private mergeBrowserOptions(actorId: string, override?: ActorBrowserOptions): ActorBrowserOptions {
-    const base = this.options.browserOptions;
-    const map = this.options.mode === 'single' ? undefined : this.options.actorOptions;
-    const perActor = map && Object.hasOwn(map, actorId) ? map[actorId] : undefined;
-    return { ...base, ...perActor, ...override };
+    return mergeActorBrowserOptions(this.options, this.#credentials, actorId, override);
   }
 
   private registerInternal(
@@ -448,14 +454,7 @@ export class ActorSessionPool {
     }
 
     if (this.options.mode === 'isolated-context') {
-      const perActorCtx =
-        this.options.actorContextOptions && Object.hasOwn(this.options.actorContextOptions, actorId)
-          ? this.options.actorContextOptions[actorId]
-          : undefined;
-      const contextOptions: BrowserContextOptions = {
-        ...this.options.contextOptions,
-        ...perActorCtx,
-      };
+      const contextOptions = mergeActorContextOptions(this.options, this.#credentials, actorId);
       const context = await this.options.browser.newContext(contextOptions);
       let browser: JevBrowser | undefined;
       try {
