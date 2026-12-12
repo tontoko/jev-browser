@@ -17,6 +17,7 @@ import {
 } from '../dist/safety-policy.js';
 import { SqliteDecisionCache, SqliteTrajectoryStore } from '../dist/sqlite-store.js';
 import { extractTrajectory } from '../dist/trajectory.js';
+import { validateEndpointURL } from '../dist/url-policy.js';
 
 describe('Security & fail-closed invariant rails', () => {
   test('SafetyPolicy fails closed on disallowed origins, uppercase schemes, userinfo tricks, and dangerous schemes', () => {
@@ -450,6 +451,37 @@ describe('Security & fail-closed invariant rails', () => {
     assert.equal(policyDenies(redirectPolicy, { url: 'https://cdn.example.net/app.css', method: 'GET', isNavigation: false }), undefined);
     assert.ok(evaluateSafetyPolicy(strictPolicy, { url: 'https://cdn.example.net/app.css', isNavigation: false }));
     assert.equal(evaluateSafetyPolicy({ allowedOrigins: ['127.0.0.1'] }, { url: 'http://127.0.0.1:3000/api', isNavigation: false }), undefined);
+  });
+
+  test('ws: and wss: URLs enforce scheme mapping, ports, private-host SSRF, and blockedUrlPatterns while navigation/endpoint stay HTTP(S)-only', () => {
+    assert.equal(matchesAllowedDomain('wss://app.example/socket', ['https://app.example']), true);
+    assert.equal(matchesAllowedDomain('wss://app.example:443/socket', ['https://app.example']), true);
+    assert.equal(matchesAllowedDomain('ws://app.example/socket', ['https://app.example']), false);
+    assert.equal(matchesAllowedDomain('wss://app.example:8443/socket', ['https://app.example']), false);
+    assert.equal(matchesAllowedDomain('ws://127.0.0.1:8080/ws', ['http://127.0.0.1:8080']), true);
+    assert.equal(matchesAllowedDomain('wss://127.0.0.1:8080/ws', ['http://127.0.0.1:8080']), false);
+    assert.equal(matchesAllowedDomain('ws://127.0.0.1:9999/ws', ['http://127.0.0.1:8080']), false);
+    assert.equal(matchesAllowedDomain('ws://app.example:9000/ws', ['app.example']), true);
+
+    const policy = {
+      allowedDomains: ['https://app.example'],
+      safetyPolicy: { blockedUrlPatterns: ['*checkout*'] },
+    };
+    assert.equal(policyDenies(policy, { url: 'wss://app.example/live', method: 'GET', isNavigation: false }), undefined);
+    assert.ok(policyDenies(policy, { url: 'ws://127.0.0.1:8080/ws', method: 'GET', isNavigation: false }));
+    assert.ok(policyDenies(policy, { url: 'ws://[::1]:8080/ws', method: 'GET', isNavigation: false }));
+    assert.ok(policyDenies(policy, { url: 'wss://metadata.google.internal/ws', method: 'GET', isNavigation: false }));
+    assert.ok(policyDenies(policy, { url: 'wss://app.example/checkout/ws', method: 'GET', isNavigation: false }));
+    assert.ok(policyDenies(policy, { url: 'wss://app.example/%63heckout/ws', method: 'GET', isNavigation: false }));
+    assert.ok(
+      policyDenies(
+        { allowedDomains: ['https://app.example'], safetyPolicy: { enforceSubresourceOrigins: true } },
+        { url: 'ws://app.example/live', method: 'GET', isNavigation: false },
+      ),
+    );
+    // Navigation and model endpoint validation remain strictly HTTP(S)-only.
+    assert.ok(policyDenies(policy, { url: 'wss://app.example/live', method: 'GET', isNavigation: true }));
+    assert.throws(() => validateEndpointURL('wss://app.example'), /HTTP\(S\)/);
   });
 
 });

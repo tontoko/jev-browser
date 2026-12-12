@@ -1,4 +1,4 @@
-import type { BrowserContext, Page, Route } from 'playwright-core';
+import type { BrowserContext, Page, Route, WebSocketRoute } from 'playwright-core';
 import { BrowserError } from '../errors.js';
 import { GPU_INSPECT_INIT_SCRIPT } from '../gpu-lab.js';
 import { publicURL } from '../observation.js';
@@ -108,8 +108,17 @@ async function installPoliciesForContext(
       let reqPage: Page | undefined;
       try {
         reqPage = req.frame().page();
-      } catch {
-        reqPage = undefined;
+      } catch (error) {
+        if (!req.isNavigationRequest() || !redirectGuard.hasBrowserInterception) {
+          recordBlocked({
+            timestamp: new Date().toISOString(),
+            method: req.method(),
+            url: publicURL(req.url()),
+            reason: `Request without a guarded page (such as a ServiceWorker request) is blocked while RedirectGuard is active (${error instanceof Error ? error.message : String(error)}).`,
+          });
+          await route.abort('blockedbyclient').catch(() => undefined);
+          return;
+        }
       }
       if (reqPage) {
         try {
@@ -143,10 +152,45 @@ async function installPoliciesForContext(
     }
     await route.fallback().catch(() => undefined);
   };
-  await context.route('**/*', handler);
+  let wsClosed = false;
+  const wsHandler = (ws: WebSocketRoute): void => {
+    if (wsClosed) {
+      ws.connectToServer();
+      return;
+    }
+    const url = ws.url();
+    let reason: string | undefined;
+    try {
+      reason = policyDenies(policy, { url, method: 'GET', isNavigation: false });
+    } catch (error) {
+      reason = `WebSocket policy could not be evaluated (${error instanceof Error ? error.message : String(error)}).`;
+    }
+    if (reason) {
+      recordBlocked({
+        timestamp: new Date().toISOString(),
+        method: 'GET',
+        url: publicURL(url),
+        reason,
+      });
+      void ws.close({ code: 1008, reason: 'Blocked by policy' }).catch(() => undefined);
+      return;
+    }
+    ws.connectToServer();
+  };
+  try {
+    if (hasRedirectPolicy(policy)) {
+      await context.routeWebSocket(/.*/, wsHandler);
+    }
+    await context.route('**/*', handler);
+  } catch (error) {
+    wsClosed = true;
+    await redirectGuard?.close();
+    throw error;
+  }
   return {
     redirectGuard,
     cleanup: async () => {
+      wsClosed = true;
       await context.unroute('**/*', handler).catch(() => undefined);
       await redirectGuard?.close();
     },
