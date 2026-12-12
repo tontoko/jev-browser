@@ -1,7 +1,7 @@
 import {test,before,after} from 'node:test';
 import assert from 'node:assert/strict';
 import {JevBrowser} from '../dist/index.js';
-import {fixtureBrowser,engine} from './helpers.mjs';
+import {fixtureBrowser,engine,semanticCandidates} from './helpers.mjs';
 
 let browser;
 before(async()=>{browser=await fixtureBrowser();});
@@ -16,9 +16,9 @@ async function coreFor(t,html,decider,options={}){
 }
 
 test('semantic locate: returns a real grounded element ref and evidence',async t=>{
-  const decider=engine((question,_request,id)=>{
+  const decider=engine((question,request,id)=>{
     if(id!=='target')return '__none__';
-    return Object.entries(question.criteria).find(([,candidate])=>candidate?.name==='Archive order')?.[0]??'__none__';
+    return semanticCandidates(question,request).find(([,candidate])=>candidate?.name==='Archive order')?.[0]??'__none__';
   });
   const {core}=await coreFor(t,'<button>Archive order</button><button>Refund order</button>',decider);
   const target=await core.locateSemantic('The control that archives the order');
@@ -30,7 +30,7 @@ test('semantic locate: returns a real grounded element ref and evidence',async t
 });
 
 test('semantic locate: returned ref uses the existing native execution authority',async t=>{
-  const decider=engine(q=>Object.entries(q.criteria).find(([,candidate])=>candidate?.name==='Archive order')?.[0]??'__none__');
+  const decider=engine((q,r)=>semanticCandidates(q,r).find(([,candidate])=>candidate?.name==='Archive order')?.[0]??'__none__');
   const {core,page}=await coreFor(t,'<button onclick="this.dataset.hit=1">Archive order</button>',decider);
   const target=await core.locateSemantic('Archive the order');
   await core.native({command:'click',ref:target.ref});
@@ -75,7 +75,7 @@ test('semantic locate: caller scope bounds the candidate inventory',async t=>{
 
 test('semantic locate: reversing DOM candidate order does not change a uniquely described target',async t=>{
   for(const html of ['<button>Archive order</button><button>Refund order</button>','<button>Refund order</button><button>Archive order</button>']){
-    const decider=engine(q=>Object.entries(q.criteria).find(([,candidate])=>candidate?.name==='Archive order')?.[0]??'__none__');
+    const decider=engine((q,r)=>semanticCandidates(q,r).find(([,candidate])=>candidate?.name==='Archive order')?.[0]??'__none__');
     const {core}=await coreFor(t,html,decider);
     const target=await core.locateSemantic('The archive control');
     assert.equal(target.evidence.text,'Archive order');
@@ -118,7 +118,7 @@ for(const [choice,confidence,expectedStatus] of [
 
 test('semantic compare: exact equality after semantic locate reports deterministic comparison without a second provider call',async t=>{
   let calls=0;
-  const decider=engine((question,_request,id)=>{calls++;return Object.entries(question.criteria).find(([,candidate])=>candidate?.name==='Manage plan')?.[0]??'__none__';});
+  const decider=engine((question,request)=>{calls++;return semanticCandidates(question,request).find(([,candidate])=>candidate?.name==='Manage plan')?.[0]??'__none__';});
   const {core}=await coreFor(t,'<button>Manage plan</button>',decider);
   const actual=await core.locateSemantic('The plan management control',{minConfidence:0.8});
   const afterLocate=calls;

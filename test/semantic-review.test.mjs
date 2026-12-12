@@ -1,12 +1,12 @@
 import {test,before,after} from 'node:test';
 import assert from 'node:assert/strict';
 import {JevBrowser} from '../dist/index.js';
-import {fixtureBrowser} from './helpers.mjs';
+import {fixtureBrowser,semanticCandidates} from './helpers.mjs';
 let browser;before(async()=>{browser=await fixtureBrowser();});after(async()=>{await browser?.close();});
 async function setup(t,html,provider){const page=await browser.newPage();await page.setContent(html);const core=new JevBrowser({page,engine:provider});t.after(async()=>{await core.close();await page.close();});return {core,page};}
 
 for(const batch of [false,true])test('semantic review: target discovery retains scope during '+(batch?'batch':'single')+' inference',async t=>{
- let page;const provider={async decide(r){await page.locator('button').evaluate(el=>document.querySelector('#outside').append(el));return {answers:Object.fromEntries(Object.entries(r.questions).map(([id,q])=>[id,{choice:Object.entries(q.criteria).find(([,v])=>v?.name==='Archive')[0],confidence:1}]))};}};
+ let page;const provider={async decide(r){await page.locator('button').evaluate(el=>document.querySelector('#outside').append(el));return {answers:Object.fromEntries(Object.entries(r.questions).map(([id,q])=>[id,{choice:semanticCandidates(q,r).find(([,v])=>v?.name==='Archive')[0],confidence:1}]))};}};
  const app=await setup(t,'<section id="allowed"><button>Archive</button></section><section id="outside"></section>',provider);page=app.page;
  await assert.rejects(batch?app.core.locateSemanticBatch(['Archive button','Archive action'],{scope:'#allowed'}):app.core.locateSemantic('Archive button',{scope:'#allowed'}),{code:'SEMANTIC_NO_MATCH'});
 });
