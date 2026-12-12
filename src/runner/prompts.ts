@@ -1,6 +1,6 @@
 import { actionDescription, modelDialog, modelElement, modelElementId, modelTexts } from '../actions.js';
 import { inputMetadata, type InputBinding } from '../bindings.js';
-import type { DecisionRequest } from '../decision.js';
+import type { DecisionJson, DecisionRequest } from '../decision.js';
 import type { Captured, RegionIndex } from '../observation.js';
 import type { ActResult, GoalCheckpoint, GroundedAction } from '../types.js';
 
@@ -179,6 +179,30 @@ export function buildActionDecisionRequest(params: ActionDecisionPromptInput): D
     }),
     questions,
   };
+}
+
+export function sliceActionState(
+  questions: DecisionRequest['questions'],
+  baseState: DecisionRequest['state'],
+): DecisionRequest['state'] {
+  if (!baseState || typeof baseState !== 'object' || Array.isArray(baseState)) return baseState;
+  const record = baseState as Record<string, DecisionJson>;
+  const actions = record.actions;
+  if (!actions || typeof actions !== 'object' || Array.isArray(actions)) return baseState;
+  const actionMap = actions as Record<string, DecisionJson>;
+  const effectIds: string[] = [];
+  for (const id of Object.keys(questions)) {
+    if (id.startsWith('effect_')) effectIds.push(id.slice('effect_'.length));
+  }
+  if (!effectIds.length) {
+    const { actions: _dropped, ...rest } = record;
+    return rest;
+  }
+  const sliced: Record<string, DecisionJson> = {};
+  for (const actionId of effectIds) {
+    if (Object.hasOwn(actionMap, actionId)) sliced[actionId] = actionMap[actionId]!;
+  }
+  return { ...record, actions: sliced };
 }
 
 export function buildBlockerDiagnosisRequest(

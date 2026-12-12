@@ -21,23 +21,50 @@ export const emptyDecisionUsage = (): DecisionUsage => ({
 
 const MAX_QUESTIONS = 64;
 
-type StateForQuestions = (questions: DecisionRequest['questions']) => DecisionRequest['state'];
+type StateForQuestions = (
+  questions: DecisionRequest['questions'],
+  baseState: DecisionRequest['state'],
+) => DecisionRequest['state'];
 
 function chunks(request: DecisionRequest, stateForQuestions?: StateForQuestions): DecisionRequest[] {
   const entries = Object.entries(request.questions);
   const result: DecisionRequest[] = [];
   for (let offset = 0; offset < entries.length;) {
-    let count = Math.min(MAX_QUESTIONS, entries.length - offset);
-    let candidate: DecisionRequest | undefined;
-    while (count >= 1) {
+    const maxCount = Math.min(MAX_QUESTIONS, entries.length - offset);
+    const buildChunk = (count: number): DecisionRequest => {
       const questions = Object.fromEntries(entries.slice(offset, offset + count));
-      candidate = { state: stateForQuestions ? stateForQuestions(questions) : request.state, questions };
-      if (decisionRequestBytes(candidate) <= DECISION_REQUEST_BYTES) break;
-      if (count === 1) throw new BrowserError('OBSERVATION_LIMIT', 'A decision question exceeds the 128 KiB request budget. Narrow the semantic scope.');
-      count = Math.max(1, Math.floor(count / 2));
+      return { state: stateForQuestions ? stateForQuestions(questions, request.state) : request.state, questions };
+    };
+    const full = buildChunk(maxCount);
+    if (decisionRequestBytes(full) <= DECISION_REQUEST_BYTES) {
+      result.push(full);
+      offset += maxCount;
+      continue;
     }
-    result.push(candidate!);
-    offset += count;
+    if (maxCount === 1) {
+      throw new BrowserError('OBSERVATION_LIMIT', 'A decision question exceeds the 128 KiB request budget. Narrow the semantic scope.');
+    }
+    const single = buildChunk(1);
+    if (decisionRequestBytes(single) > DECISION_REQUEST_BYTES) {
+      throw new BrowserError('OBSERVATION_LIMIT', 'A decision question exceeds the 128 KiB request budget. Narrow the semantic scope.');
+    }
+    let lo = 1;
+    let hi = maxCount - 1;
+    let best = single;
+    let bestCount = 1;
+    while (lo < hi) {
+      const mid = Math.ceil((lo + hi) / 2);
+      const candidate = buildChunk(mid);
+      if (decisionRequestBytes(candidate) <= DECISION_REQUEST_BYTES) {
+        lo = mid;
+        best = candidate;
+        bestCount = mid;
+      } else {
+        hi = mid - 1;
+      }
+    }
+    result.push(best);
+    offset += bestCount;
   }
   return result;
 }
@@ -50,7 +77,12 @@ export async function decideFrontier(
   const entries = Object.entries(request.questions);
   if (!entries.length) return { answers: {} };
   options.signal.throwIfAborted();
-  const parts = chunks(request, options.stateForQuestions);
+  const prepared = engine.prepareRequest?.(request);
+  const effectiveRequest = prepared ? prepared.request : request;
+  if (!Object.keys(effectiveRequest.questions).length) {
+    return prepared ? prepared.finalize({ answers: {} }) : { answers: {} };
+  }
+  const parts = chunks(effectiveRequest, options.stateForQuestions);
   if (options.maxRequests !== undefined && options.usage.requests + parts.length > options.maxRequests)
     throw new BrowserError('DECISION_LIMIT', 'The operation exhausted its decision request budget.');
 
@@ -98,7 +130,7 @@ export async function decideFrontier(
   const model = models.length === 1 && results.every(result => result.model === models[0]) ? models[0] : undefined;
   for (const [index, part] of parts.entries())
     for (const id of Object.keys(part.questions)) answers[id] = results[index]!.answers[id]!;
-  return {
+  const merged: DecisionResult = {
     answers,
     ...(model ? { model } : {}),
     ...(models.length ? { models } : {}),
@@ -108,4 +140,5 @@ export async function decideFrontier(
     },
     elapsedMs: performance.now() - started,
   };
+  return prepared ? prepared.finalize(merged) : merged;
 }

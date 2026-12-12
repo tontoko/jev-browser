@@ -56,7 +56,7 @@ export function attachBrowserRunPage(page: unknown, options: Omit<BrowserOptions
 
 export { JevBrowser };
 export { BrowserError } from './errors.js';
-export type { DecisionEngine, DecisionRequest, DecisionResult } from './decision.js';
+export type { DecisionEngine, DecisionRequest, DecisionResult, PreparedDecisionRequest } from './decision.js';
 export type { ScreenJudge, ScreenJudgeInput, ScreenJudgeResult } from './screen-judge.js';
 export { OpenAIDecisionEngine, createDecisionEngine } from './openai-decision.js';
 export type { OpenAIDecisionOptions } from './openai-decision.js';

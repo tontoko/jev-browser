@@ -1,5 +1,5 @@
 import { BrowserError } from './errors.js';
-import type { DecisionEngine, DecisionRequest, DecisionResult } from './decision.js';
+import type { DecisionEngine, DecisionRequest, DecisionResult, PreparedDecisionRequest } from './decision.js';
 
 export interface TieredDecisionOptions {
   /** Fast, calibrated Decision model (e.g. JevDecisionEngine / System One / local classifier). */
@@ -61,6 +61,19 @@ export class TieredDecisionEngine implements DecisionEngine {
     this.escalateOnPrimaryError = options.escalateOnPrimaryError ?? true;
   }
 
+  prepareRequest(request: DecisionRequest): PreparedDecisionRequest {
+    const stateObj = request.state && typeof request.state === 'object' && !Array.isArray(request.state)
+      ? (request.state as Record<string, unknown>)
+      : undefined;
+    if (this.escalateOnStuck && stateObj && Object.hasOwn(stateObj, 'stuckAction')) {
+      return this.escalation.prepareRequest?.(request) ?? { request, finalize: result => result };
+    }
+    if (this.primary.prepareRequest && this.primary.prepareRequest === this.escalation.prepareRequest) {
+      return this.primary.prepareRequest(request);
+    }
+    return { request, finalize: result => result };
+  }
+
   async decide(request: DecisionRequest, options?: { signal?: AbortSignal; maxRetries?: number }): Promise<DecisionResult> {
     options?.signal?.throwIfAborted();
     const stateObj = request.state && typeof request.state === 'object' && !Array.isArray(request.state)
@@ -98,9 +111,16 @@ export class TieredDecisionEngine implements DecisionEngine {
 
     this.stats.escalations++;
     this.stats.escalatedOnConfidence++;
-    // If `action` itself is uncertain, escalate `action` + `effect_*` together so the escalation model stays coherent.
-    const escalateKeys = lowIds.includes('action')
-      ? new Set([...lowIds, ...Object.keys(request.questions).filter(k => k.startsWith('effect_'))])
+    // If `action` or `action_effect` is uncertain, escalate `action` + `action_effect` / `effect_*` together so the escalation model stays coherent.
+    const hasActionEffect = Object.hasOwn(request.questions, 'action_effect');
+    const escalateActionGroup = lowIds.includes('action') || (hasActionEffect && lowIds.includes('action_effect'));
+    const escalateKeys = escalateActionGroup
+      ? new Set([
+          ...lowIds,
+          ...(Object.hasOwn(request.questions, 'action') ? ['action'] : []),
+          ...(hasActionEffect ? ['action_effect'] : []),
+          ...Object.keys(request.questions).filter(k => k.startsWith('effect_')),
+        ])
       : new Set(lowIds);
     const escalatedQuestions = Object.fromEntries(
       Object.entries(request.questions).filter(([id]) => escalateKeys.has(id)),

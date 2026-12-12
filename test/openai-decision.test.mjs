@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { JevBrowser, OpenAIDecisionEngine, createDecisionEngine } from '../dist/index.js';
+import { decideFrontier, emptyDecisionUsage } from '../dist/frontier.js';
 import { fixtureBrowser } from './helpers.mjs';
 
 let browser;
@@ -251,4 +252,144 @@ test('OpenAIDecisionEngine rejects bare strings, omitted confidence, and out-of-
     assert.equal(res.answers.q1.choice, 'a1');
     assert.equal(res.answers.q1.confidence, confidence);
   }
+});
+
+test('OpenAIDecisionEngine.prepareRequest compacts before decideFrontier chunking and keeps decide() idempotent', async t => {
+  const seenPayloads = [];
+  const baseURL = await startMockOpenAI(t, (_req, body) => {
+    const payload = JSON.parse(body.messages[1].content);
+    seenPayloads.push(payload);
+    return {
+      body: {
+        model: 'deepseek-chat',
+        choices: [{
+          message: {
+            content: JSON.stringify({
+              answers: {
+                action: { choice: 'a55', confidence: 0.94 },
+                action_effect: { choice: 'commit', confidence: 0.93 },
+              },
+            }),
+          },
+        }],
+        usage: { prompt_tokens: 100, completion_tokens: 20 },
+      },
+    };
+  });
+
+  const eng = new OpenAIDecisionEngine({ baseURL, model: 'deepseek-chat' });
+  const criteria = { __none__: 'none', __done__: 'done' };
+  const questions = { action: { type: 'choice', instructions: 'pick', criteria } };
+  for (let i = 0; i < 70; i++) {
+    criteria[`a${i}`] = { kind: 'click', target: { id: `e0_${i}`, name: `Action ${i}`, frame: 0 } };
+    questions[`effect_a${i}`] = {
+      type: 'choice',
+      instructions: `Classify a${i}`,
+      criteria: { advance: 'adv', commit: 'com', forbidden: 'forb' },
+    };
+  }
+  const req = { state: { task: 'dense', empty: '', flag: false, list: [], actions: criteria }, questions };
+
+  const usage = emptyDecisionUsage();
+  const frontierRes = await decideFrontier(eng, req, { signal: new AbortController().signal, usage, maxRequests: 1 });
+  assert.equal(usage.requests, 1);
+  assert.equal(frontierRes.answers.action.choice, 'a55');
+  assert.equal(frontierRes.answers.effect_a55.choice, 'commit');
+  assert.equal(frontierRes.answers.effect_a0.choice, 'advance');
+
+  const directRes = await eng.decide(req);
+  assert.equal(directRes.answers.action.choice, 'a55');
+  assert.equal(directRes.answers.effect_a55.choice, 'commit');
+  assert.equal(seenPayloads.length, 2);
+  assert.deepEqual(seenPayloads[0], seenPayloads[1], 'frontier and direct decide() must send identical compacted payloads');
+  assert.deepEqual(Object.keys(seenPayloads[0].questions), ['action', 'action_effect']);
+  assert.equal(Object.hasOwn(seenPayloads[0].state, 'actions'), false);
+  assert.equal(Object.hasOwn(seenPayloads[0].state, 'empty'), false);
+  assert.equal(Object.hasOwn(seenPayloads[0].state, 'flag'), false);
+});
+
+function buildDenseFormHtml(buttonCount) {
+  const inputs = Array.from({ length: 5 }, (_, i) =>
+    `<div class="field"><label>Field ${i} <input name="f${i}" type="text" aria-label="Field ${i}"></label></div>`,
+  ).join('\n');
+  const buttons = Array.from({ length: buttonCount }, (_, i) => {
+    const label = i === buttonCount - 1 ? 'Submit target action' : `Action ${i}`;
+    return `<li><span>Row ${i} workflow item</span> <button type="button" data-idx="${i}" onclick="document.body.dataset.clicked='${i}';document.getElementById('out').textContent=Array.from(document.querySelectorAll('input')).map(el=>el.value).join('|')+':'+'${i}'">${label}</button></li>`;
+  }).join('\n');
+  return `<!doctype html><html><body><form id="dense">${inputs}<ul id="actions">${buttons}</ul></form><p id="out"></p></body></html>`;
+}
+
+async function runDenseOpenAIFixture(t, buttonCount) {
+  const wireRequests = [];
+  const baseURL = await startMockOpenAI(t, (_req, body) => {
+    const payload = JSON.parse(body.messages[1].content);
+    wireRequests.push({
+      questionKeys: Object.keys(payload.questions),
+      hasStateActions: Object.hasOwn(payload.state, 'actions'),
+      bytes: Buffer.byteLength(body.messages[1].content),
+    });
+    const elements = payload.state?.page?.elements ?? [];
+    const answers = {};
+    for (const [id, q] of Object.entries(payload.questions)) {
+      if (id.startsWith('bind_')) {
+        const idx = Number(id.slice('bind_'.length));
+        const el = elements.find(e => e.name === `Field ${idx}`);
+        answers[id] = { choice: el && Object.hasOwn(q.criteria, el.id) ? el.id : '__none__', confidence: 0.96 };
+      } else if (id === 'action') {
+        const target = Object.entries(q.criteria).find(([, c]) => c && typeof c === 'object' && c.target?.name === 'Submit target action');
+        answers[id] = { choice: target ? target[0] : '__none__', confidence: 0.97 };
+      } else if (id === 'action_effect') {
+        answers[id] = { choice: 'commit', confidence: 0.95 };
+      } else {
+        answers[id] = { choice: Object.keys(q.criteria)[0], confidence: 0.9 };
+      }
+    }
+    return {
+      body: {
+        model: 'deepseek-chat',
+        choices: [{ message: { content: JSON.stringify({ answers }) } }],
+        usage: { prompt_tokens: 200, completion_tokens: 40 },
+      },
+    };
+  });
+
+  const page = await browser.newPage();
+  await page.setContent(buildDenseFormHtml(buttonCount));
+  const core = new JevBrowser({
+    page,
+    provider: 'openai',
+    baseURL,
+    apiKey: 'sk-dense-test',
+    model: 'deepseek-chat',
+  });
+  t.after(async () => { await core.close(); await page.close(); });
+
+  const values = { f0: 'v0', f1: 'v1', f2: 'v2', f3: 'v3', f4: 'v4' };
+  const expectedOut = `v0|v1|v2|v3|v4:${buttonCount - 1}`;
+  const result = await core.run('Fill all 5 fields and click Submit target action.', {
+    values,
+    until: async p => (await p.locator('#out').textContent()) === expectedOut,
+    settleTimeoutMs: 200,
+    timeoutMs: 8000,
+  });
+  return { result, wireRequests };
+}
+
+test('OpenAIDecisionEngine completes 50-action 5-input Playwright page in 1 HTTP request with action_effect and no state.actions', async t => {
+  const { result, wireRequests } = await runDenseOpenAIFixture(t, 50);
+  assert.equal(result.status, 'complete');
+  assert.equal(result.usage.requests, 1);
+  assert.equal(wireRequests.length, 1);
+  assert.ok(wireRequests[0].questionKeys.includes('action_effect'), 'action_effect must be present on wire');
+  assert.equal(wireRequests[0].questionKeys.some(k => k.startsWith('effect_')), false, 'effect_* must be collapsed');
+  assert.equal(wireRequests[0].hasStateActions, false, 'state.actions must be absent on wire');
+});
+
+test('OpenAIDecisionEngine completes 75-action 5-input Playwright page without OBSERVATION_LIMIT in 1 HTTP request', async t => {
+  const { result, wireRequests } = await runDenseOpenAIFixture(t, 75);
+  assert.equal(result.status, 'complete');
+  assert.equal(result.usage.requests, 1);
+  assert.equal(wireRequests.length, 1);
+  assert.ok(wireRequests[0].questionKeys.includes('action_effect'));
+  assert.equal(wireRequests[0].hasStateActions, false);
 });
