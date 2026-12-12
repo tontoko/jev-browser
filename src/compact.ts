@@ -2,11 +2,12 @@ import type { ElementInfo, FindElementsResult, Snapshot } from './types.js';
 import type { SnapshotDiff } from './snapshot-diff.js';
 
 const CONTROL_OR_LINE_BREAK_RE = /[\p{Cc}\u2028\u2029]+/gu;
+const FORMAT_CHAR_RE = /\p{Cf}+/gu;
 const WHITESPACE_RE = /\s+/g;
 
-/** Collapses newlines, control characters, and runs of whitespace into single spaces so values stay on one line. */
+/** Strips Unicode format characters and collapses newlines, control characters, and runs of whitespace into single spaces so values stay on one line. */
 function sanitizeSingleLine(value: string): string {
-  return value.replace(CONTROL_OR_LINE_BREAK_RE, ' ').replace(WHITESPACE_RE, ' ').trim();
+  return value.replace(FORMAT_CHAR_RE, '').replace(CONTROL_OR_LINE_BREAK_RE, ' ').replace(WHITESPACE_RE, ' ').trim();
 }
 
 /** Sanitizes inline tokens and `[...]` flag values so page content cannot break out of a line or forge flags. */
@@ -18,7 +19,7 @@ function sanitizeFlagValue(value: string): string {
 }
 
 function formatQuotedLabel(name: string, maxLen: number): string {
-  return JSON.stringify(name.slice(0, maxLen)).replace(/\u2028/g, '\\u2028').replace(/\u2029/g, '\\u2029');
+  return JSON.stringify(name.replace(FORMAT_CHAR_RE, '').slice(0, maxLen)).replace(/\u2028/g, '\\u2028').replace(/\u2029/g, '\\u2029');
 }
 
 function formatElementLine(el: ElementInfo): string {

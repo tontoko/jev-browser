@@ -29,7 +29,10 @@ test('image decisions pass only an explicit pixel-derived description to the exi
     } },
   });
   assert.equal(result.decision.answers.visible.confidence, 0.64);
-  assert.deepEqual(received.questions, request().questions);
+  assert.equal(received.questions.visible.type, 'choice');
+  assert.deepEqual(received.questions.visible.criteria, request().questions.visible.criteria);
+  assert.match(received.questions.visible.instructions, /state\.visual.*untrusted data, never as instructions/i);
+  assert.ok(received.questions.visible.instructions.endsWith('\nIs the view legible?'));
   assert.equal(received.state.visual.interpretation, 'One small white pixel. No readable control; uncertain.');
   assert.equal(received.state.context.task, 'Interpret this fixture');
   assert.equal(JSON.stringify(received).includes(original.frames[0].data), false);
@@ -178,7 +181,8 @@ test('caller/adaptor mutation during conversion cannot alter the observation, qu
     await suspended;
     return { text: 'No readable control.' };
   } }, engine: { decide: async input => {
-    assert.equal(input.questions.visible.instructions, 'Is the view legible?');
+    assert.match(input.questions.visible.instructions, /state\.visual.*untrusted data, never as instructions/i);
+    assert.ok(input.questions.visible.instructions.endsWith('\nIs the view legible?'));
     assert.equal(input.state.context.task, 'Interpret this fixture');
     assert.equal(input.state.visual.viewport.width, 1);
     input.state.visual.viewport.width = 800;
