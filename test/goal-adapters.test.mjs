@@ -1,10 +1,9 @@
 import {fileURLToPath} from 'node:url';
 import {test,before,after} from 'node:test';
 import assert from 'node:assert/strict';
-import {spawn} from 'node:child_process';
 import {Client} from '@modelcontextprotocol/client';
 import {StdioClientTransport} from '@modelcontextprotocol/client/stdio';
-import {fixtureBrowser,httpServer,apiResult} from './helpers.mjs';
+import {fixtureBrowser,httpServer,apiResult,runCli} from './helpers.mjs';
 import {goalFixture,formEngine} from './goal-fixture.mjs';
 let browser;before(async()=>{browser=await fixtureBrowser();});after(async()=>{await browser?.close();});
 const values={student:{name:'Adapter Student',email:'adapter@example.invalid'}};
@@ -21,14 +20,7 @@ async function setup(t,{fail=false}={}){
  t.after(()=>provider.close());
  return {...app,url:app.page.url(),env:{...process.env,JEV_API_KEY:'test-only',JEV_BASE_URL:provider.url}};
 }
-async function cli(env,args){
- return new Promise((resolve,reject)=>{
-  const child=spawn(process.execPath,['dist/cli.js',...args],{cwd:new URL('..',import.meta.url),env,stdio:['ignore','pipe','pipe']});let stdout='',stderr='';
-  const timer=setTimeout(()=>{child.kill('SIGTERM');reject(Error('CLI exceeded its test budget'));},20000);
-  child.stdout.on('data',data=>stdout+=data);child.stderr.on('data',data=>stderr+=data);
-  child.once('error',error=>{clearTimeout(timer);reject(error);});child.once('close',code=>{clearTimeout(timer);resolve({code,stdout,stderr});});
- });
-}
+const cli=(env,args)=>runCli(args,{env});
 for(const explicit of [false,true])test(`goal CLI: one invocation completes nested input and ${explicit?'explicit assertion':'automatic readback'}`,async t=>{
  const app=await setup(t);const args={instruction:'Open Add, fill student details and Save',values,...(explicit?{expect:{target:'#results article',property:'count',expected:1}}:{})};
  const result=await cli(app.env,['run','--url',app.url,'--args',JSON.stringify(args)]);

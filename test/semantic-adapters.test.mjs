@@ -1,11 +1,9 @@
-import {semanticCandidates} from './helpers.mjs';
 import {fileURLToPath} from 'node:url';
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {spawn} from 'node:child_process';
 import {Client} from '@modelcontextprotocol/client';
 import {StdioClientTransport} from '@modelcontextprotocol/client/stdio';
-import {httpServer,apiResult} from './helpers.mjs';
+import {httpServer,apiResult,semanticCandidates,runCli} from './helpers.mjs';
 import {parseCommand,commandReadOnly} from '../dist/commands.js';
 
 async function setup(t,{comparison='equivalent',confidence=0.95}={}){
@@ -29,14 +27,7 @@ async function setup(t,{comparison='equivalent',confidence=0.95}={}){
   return {url:site.url,env:{...process.env,JEV_API_KEY:'test-only',JEV_BASE_URL:provider.url}};
 }
 
-async function cli(env,args){
-  return new Promise((resolve,reject)=>{
-    const child=spawn(process.execPath,['dist/cli.js',...args],{cwd:fileURLToPath(new URL('..',import.meta.url)),env,stdio:['ignore','pipe','pipe']});
-    let stdout='',stderr='';const timer=setTimeout(()=>{child.kill('SIGTERM');reject(Error('semantic CLI timeout'));},20000);
-    child.stdout.on('data',data=>stdout+=data);child.stderr.on('data',data=>stderr+=data);
-    child.once('error',error=>{clearTimeout(timer);reject(error);});child.once('close',code=>{clearTimeout(timer);resolve({code,stdout,stderr});});
-  });
-}
+const cli=(env,args)=>runCli(args,{env});
 
 test('semantic adapters: command schemas are read-only and validate threshold',()=>{
   for(const name of ['semantic_locate','semantic_compare','semantic_assert'])assert.equal(commandReadOnly(name),true);

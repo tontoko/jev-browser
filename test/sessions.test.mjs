@@ -1,4 +1,3 @@
-import { fileURLToPath } from 'node:url';
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
@@ -6,24 +5,14 @@ import { randomUUID } from 'node:crypto';
 import { mkdtemp, rm, readFile, readdir, lstat, mkdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { httpServer } from './helpers.mjs';
+import { httpServer, runCli } from './helpers.mjs';
 let service, cwd;
 before(async () => {
   cwd = await mkdtemp(join(tmpdir(), 'jev-session-test-'));
   service = await httpServer((req, res) => { res.setHeader('Content-Type', 'text/html; charset=utf-8'); res.end(`<h1>Pending</h1><label>Name<input></label><button onclick="document.querySelector('h1').textContent=document.querySelector('input').value">Save</button>`); });
 });
 after(async () => { await service?.close(); await rm(cwd, { recursive: true, force: true, maxRetries: 8, retryDelay: 125 }); });
-const cliFile = fileURLToPath(new URL('../dist/cli.js', import.meta.url));
-async function cli(args, input = '') {
-  return new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, [cliFile, ...args], { cwd, env: { ...process.env, JEV_API_KEY: '', TYPESAFE_API_KEY: '', JEV_SESSION_DIR: join(cwd, 'sessions') }, stdio: ['pipe', 'pipe', 'pipe'] });
-    let stdout = '', stderr = '';
-    child.stdout.on('data', c => stdout += c); child.stderr.on('data', c => stderr += c);
-    const timer = setTimeout(() => { child.kill('SIGKILL'); reject(new Error('CLI session command timed out')); }, 18000);
-    child.on('error', e => { clearTimeout(timer); reject(e); });
-    child.on('close', code => { clearTimeout(timer); resolve({ code, stdout, stderr }); }); child.stdin.end(input);
-  });
-}
+const cli = (args, input = '') => runCli(args, { cwd, sessionDir: join(cwd, 'sessions'), input });
 test('independent CLI invocations share a named browser and native refs without any model key', async t => {
   const session = 'test-' + randomUUID().slice(0, 8);
   t.after(() => cli(['close', '--session', session]));

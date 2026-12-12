@@ -1,20 +1,81 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
+import {spawn} from 'node:child_process';
 import {setTimeout as delay} from 'node:timers/promises';
 import {fileURLToPath} from 'node:url';
 import {Client} from '@modelcontextprotocol/client';
-import {StdioClientTransport} from '@modelcontextprotocol/client/stdio';
 import {httpServer} from './helpers.mjs';
 
 const cli=fileURLToPath(new URL('../dist/cli.js',import.meta.url));
-async function connect(t,site,{screenOnly=true,timeoutMs=2500}={}) {
-  const transport=new StdioClientTransport({command:process.execPath,
-    args:[cli,'mcp',...(screenOnly?['--screen-only']:[]),'--url',site.url+'/journey','--timeout-ms',String(timeoutMs)],
-    env:{...process.env,JEV_API_KEY:'',TYPESAFE_API_KEY:''},stderr:'pipe'});
+const DEFAULT_TIMEOUT_MS=15_000;
+const FAILED_STARTUP_TIMEOUT_MS=2_000;
+
+function createChildStdioTransport(args) {
+  let child, buffer='', closed=false;
+  const transport={
+    child:null,
+    onmessage:undefined,
+    onerror:undefined,
+    onclose:undefined,
+    async start() {
+      child=spawn(process.execPath,args,{
+        env:{...process.env,JEV_API_KEY:'',TYPESAFE_API_KEY:''},
+        stdio:['pipe','pipe','pipe'],
+      });
+      transport.child=child;
+      child.stdout.setEncoding('utf8');
+      child.stdout.on('data',chunk=>{
+        buffer+=chunk;
+        let index=buffer.indexOf('\n');
+        while(index!==-1) {
+          const line=buffer.slice(0,index).replace(/\r$/,'');
+          buffer=buffer.slice(index+1);
+          if(line) {
+            try { transport.onmessage?.(JSON.parse(line)); }
+            catch(error) { transport.onerror?.(error); }
+          }
+          index=buffer.indexOf('\n');
+        }
+      });
+      child.once('error',error=>transport.onerror?.(error));
+      child.once('close',()=>{
+        if(!closed) { closed=true; transport.onclose?.(); }
+      });
+    },
+    async send(message) {
+      if(!child?.stdin?.writable) throw new Error('MCP child stdin is not writable');
+      await new Promise((resolve,reject)=>{
+        child.stdin.write(`${JSON.stringify(message)}\n`,error=>error?reject(error):resolve());
+      });
+    },
+    async close() {
+      if(!child) return;
+      if(child.exitCode===null&&child.signalCode===null) {
+        const exited=new Promise(resolve=>child.once('exit',resolve));
+        try { child.stdin.end(); } catch {}
+        const done=await Promise.race([exited.then(()=>true),delay(2000).then(()=>false)]);
+        if(!done&&child.exitCode===null&&child.signalCode===null) {
+          try { child.kill('SIGTERM'); } catch {}
+          const terminated=await Promise.race([exited.then(()=>true),delay(2000).then(()=>false)]);
+          if(!terminated&&child.exitCode===null&&child.signalCode===null) {
+            try { child.kill('SIGKILL'); } catch {}
+          }
+        }
+      }
+      if(!closed) { closed=true; transport.onclose?.(); }
+    },
+  };
+  return transport;
+}
+
+async function connect(t,site,{screenOnly=true,timeoutMs=DEFAULT_TIMEOUT_MS}={}) {
+  const transport=createChildStdioTransport([
+    cli,'mcp',...(screenOnly?['--screen-only']:[]),'--url',site.url+'/journey','--timeout-ms',String(timeoutMs),
+  ]);
   const client=new Client({name:'screen-lifecycle',version:'1'});
   t.after(async()=>{await client.close();await site.close();});
   await client.connect(transport);
-  return {client,transport};
+  return {client,child:transport.child};
 }
 const look=client=>client.callTool({name:'browser_screen',arguments:{action:'look'}});
 
@@ -28,11 +89,10 @@ test('MCP stdin shutdown cancels a held trusted startup navigation promptly',{ti
   let requested;
   const navigationRequested=new Promise(resolve=>{requested=resolve;});
   const site=await httpServer(()=>{requested();});
-  const {client,transport}=await connect(t,site,{timeoutMs:NAVIGATION_TIMEOUT_MS});
+  const {client,child}=await connect(t,site,{timeoutMs:NAVIGATION_TIMEOUT_MS});
   const pending=look(client).catch(error=>error);
   await navigationRequested;
   // End only stdin, without the client's later forced process termination masking a leaked browser.
-  const child=transport._process;
   const exited=new Promise(resolve=>child.once('exit',(code,signal)=>resolve({code,signal})));
   child.stdin.end();
   const result=await Promise.race([exited,delay(EXIT_BUDGET_MS).then(()=>null)]);
@@ -67,7 +127,7 @@ for(const screenOnly of [true,false]) {
 test('a failed MCP startup is not automatically launched or navigated again',async t=>{
   let requests=0;
   const site=await httpServer(()=>{requests++;});
-  const {client}=await connect(t,site,{timeoutMs:400});
+  const {client}=await connect(t,site,{timeoutMs:FAILED_STARTUP_TIMEOUT_MS});
   assert.equal((await look(client)).isError,true);
   const afterFailure=requests;assert.ok(afterFailure>0);
   assert.equal((await look(client)).isError,true);

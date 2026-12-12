@@ -1,6 +1,5 @@
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -10,9 +9,8 @@ import { Client, InMemoryTransport } from '@modelcontextprotocol/client';
 import { StdioClientTransport } from '@modelcontextprotocol/client/stdio';
 import { parseCLI } from '../dist/cli-options.js';
 import { createMcpServer } from '../dist/mcp.js';
-import { httpServer } from './helpers.mjs';
+import { httpServer, runCli } from './helpers.mjs';
 
-const cliFile = fileURLToPath(new URL('../dist/cli.js', import.meta.url));
 const gated = ['browser_cookies', 'browser_evaluate', 'browser_init_script', 'browser_route', 'browser_storage', 'browser_storage_state', 'browser_trace'];
 const defaults = ['browser_console_messages', 'browser_downloads', 'browser_file_upload', 'browser_network_requests', 'browser_pdf', 'browser_screenshot', 'browser_take_screenshot'];
 let service, cwd;
@@ -22,16 +20,7 @@ before(async () => {
   service = await httpServer((req, res) => { res.setHeader('Content-Type', 'text/html; charset=utf-8'); res.end('<h1>Caps</h1><input type=file>'); });
 });
 after(async () => { await service?.close(); await rm(cwd, { recursive: true, force: true, maxRetries: 8, retryDelay: 125 }); });
-async function cli(args) {
-  return new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, [cliFile, ...args], { cwd, env: { ...process.env, JEV_API_KEY: '', TYPESAFE_API_KEY: '', JEV_SESSION_DIR: join(cwd, 'sessions') }, stdio: ['ignore', 'pipe', 'pipe'] });
-    let stdout = '', stderr = '';
-    child.stdout.on('data', c => stdout += c); child.stderr.on('data', c => stderr += c);
-    const timer = setTimeout(() => { child.kill('SIGKILL'); reject(new Error('CLI command timed out')); }, 18000);
-    child.on('error', e => { clearTimeout(timer); reject(e); });
-    child.on('close', code => { clearTimeout(timer); resolve({ code, stdout, stderr, output: (() => { try { return JSON.parse(stdout); } catch { return undefined; } })() }); });
-  });
-}
+const cli = args => runCli(args, { cwd, sessionDir: join(cwd, 'sessions') });
 async function toolNames(t, options) {
   const server = createMcpServer(async () => { throw new Error('Unexpected browser startup'); }, options);
   const client = new Client({ name: 'caps', version: '1' });

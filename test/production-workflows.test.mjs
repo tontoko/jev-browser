@@ -1,11 +1,9 @@
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
 import { mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { fileURLToPath } from 'node:url';
-import test from 'node:test';
+import test, { after } from 'node:test';
 import { Client, InMemoryTransport } from '@modelcontextprotocol/client';
 import {
   JevBrowser,
@@ -16,7 +14,10 @@ import {
 } from '../dist/index.js';
 import { parseCLI } from '../dist/cli-options.js';
 import { createMcpServer } from '../dist/mcp.js';
-import { engine, fixtureBrowser } from './helpers.mjs';
+import { createSessionDir, engine, runCli, sharedBrowser, waitUntil } from './helpers.mjs';
+
+const pool = sharedBrowser();
+after(() => pool.close());
 
 async function connectMcp(t, core, options = {}) {
   const server = createMcpServer(core, options);
@@ -36,7 +37,7 @@ const chromiumOnly = engineName !== 'chromium' && 'Only Chromium reports redirec
 const unverifiedRedirects = () => (engineName === 'chromium' ? {} : { allowUnverifiedRedirects: true });
 
 test('strictHeal separates HEALED from PASS, emits Playwright diff patch, and renders in HTML report', async t => {
-  const browser = await fixtureBrowser();
+  const browser = await pool.get();
   const context = await browser.newContext();
   const page = await context.newPage();
   const store = new MemoryTrajectoryStore();
@@ -46,7 +47,7 @@ test('strictHeal separates HEALED from PASS, emits Playwright diff patch, and re
     return match ? match[0] : ('__done__' in question.criteria ? '__done__' : Object.keys(question.criteria)[0]);
   });
   const core = new JevBrowser({ page, engine: repairEngine });
-  t.after(async () => { await core.close(); await context.close(); await browser.close(); });
+  t.after(async () => { await core.close(); await context.close(); });
 
   // First run records "Save Booking"
   await page.setContent('<button id="b" onclick="document.getElementById(\'s\').textContent=\'Saved\'">Save Booking</button><div id="s"></div>');
@@ -82,11 +83,11 @@ test('strictHeal separates HEALED from PASS, emits Playwright diff patch, and re
 });
 
 test('mobile-one-hand preset detects sticky-bar occlusion, <44px touch targets, and ignored prefers-reduced-motion', async t => {
-  const browser = await fixtureBrowser();
+  const browser = await pool.get();
   const context = await browser.newContext({ viewport: { width: 1280, height: 800 } });
   const page = await context.newPage();
   const core = new JevBrowser({ page });
-  t.after(async () => { await core.close(); await context.close(); await browser.close(); });
+  t.after(async () => { await core.close(); await context.close(); });
   await page.setContent(`
     <style>
       body { margin: 0; height: 1200px; }
@@ -137,14 +138,19 @@ test('perf_audit aggregates Server-Timing, detects HTTP 5xx & console errors, an
   const { port } = server.address();
   t.after(() => server.close());
 
-  const browser = await fixtureBrowser();
+  const browser = await pool.get();
   const context = await browser.newContext();
   const page = await context.newPage();
   const core = new JevBrowser({ page });
-  t.after(async () => { await core.close(); await context.close(); await browser.close(); });
+  t.after(async () => { await core.close(); await context.close(); });
 
+  const failResponse = page.waitForResponse(res => res.url().endsWith('/api/fail'));
   await core.goto(`http://127.0.0.1:${port}/`);
-  await page.waitForTimeout(150);
+  await failResponse;
+  await waitUntil(
+    () => page.evaluate(() => performance.getEntriesByType('resource').some(entry => entry.name.includes('/api/fail'))),
+    { label: 'resource timing entry for /api/fail' },
+  );
 
   const audit = await core.perfAudit({
     sampleFpsMs: 120,
@@ -197,12 +203,12 @@ test('storageState TTL freshness check and SafetyPolicy block checkout/destructi
   const { port } = server.address();
   t.after(() => server.close());
 
-  const browser = await fixtureBrowser();
+  const browser = await pool.get();
   const context = await browser.newContext();
   const page = await context.newPage();
   // Only Chromium can check redirect hops; the other engines refuse the policy unless the caller accepts that.
   const core = new JevBrowser({ page, safetyPolicy: policy, ...unverifiedRedirects() });
-  t.after(async () => { await core.close(); await context.close(); await browser.close(); });
+  t.after(async () => { await core.close(); await context.close(); });
 
   // Blocked navigation to /checkout
   await assert.rejects(core.goto(`http://127.0.0.1:${port}/checkout/start`), { code: 'ACTION_DENIED' });
@@ -210,7 +216,10 @@ test('storageState TTL freshness check and SafetyPolicy block checkout/destructi
   // Allowed page, then destructive POST is blocked before hitting the server
   await core.goto(`http://127.0.0.1:${port}/dashboard`);
   await core.native({ command: 'click', target: '#del' });
-  await page.waitForTimeout(100);
+  await waitUntil(
+    () => core.getBlockedPolicyEvents().some(e => e.method === 'POST' && e.reason.includes('Destructive')),
+    { label: 'blocked destructive POST policy event' },
+  );
   assert.equal(deleteHitServer, false, 'Destructive POST must never reach the server');
   assert.ok(core.getBlockedPolicyEvents().some(e => e.method === 'POST' && e.reason.includes('Destructive')));
 });
@@ -255,15 +264,18 @@ test('SafetyPolicy stops a percent-encoded click before it leaves the browser', 
   const { port } = server.address();
   t.after(() => server.close());
 
-  const browser = await fixtureBrowser();
+  const browser = await pool.get();
   const context = await browser.newContext();
   const page = await context.newPage();
   const core = new JevBrowser({ page, safetyPolicy: { blockedUrlPatterns: ['**/delete**'] }, ...unverifiedRedirects() });
-  t.after(async () => { await core.close(); await context.close(); await browser.close(); });
+  t.after(async () => { await core.close(); await context.close(); });
 
   await core.goto(`http://127.0.0.1:${port}/dashboard`);
   await core.native({ command: 'click', target: '#l' }).catch(() => undefined);
-  await page.waitForTimeout(200);
+  await waitUntil(
+    () => core.getBlockedPolicyEvents().some(e => e.reason.includes('blockedUrlPatterns')),
+    { label: 'blocked encoded destructive navigation event' },
+  );
   assert.equal(deleteHitServer, false, 'The encoded destructive navigation must never reach the server');
   assert.ok(core.getBlockedPolicyEvents().some(e => e.reason.includes('blockedUrlPatterns')));
 });
@@ -294,12 +306,12 @@ function redirectSite() {
     },
   };
 }
-/** A browser and a context; every core made on it is closed after the test, before the browser. */
+/** A context on the shared browser; every core made on it is closed after the test, before the context. */
 async function policyFixture(t) {
-  const browser = await fixtureBrowser();
+  const browser = await pool.get();
   const context = await browser.newContext();
   const cores = [];
-  t.after(async () => { for (const core of cores) await core.close(); await context.close(); await browser.close(); });
+  t.after(async () => { for (const core of cores) await core.close(); await context.close(); });
   return { context, async core(options, page) { const core = new JevBrowser({ page: page ?? await context.newPage(), ...options }); cores.push(core); return core; } };
 }
 
@@ -315,7 +327,10 @@ test('SafetyPolicy stops server redirect hops (GET 302 and POST 307) before they
   await guarded.goto(`${base}/dashboard`);
   // A 307 keeps the method, so the redirected POST is judged by the method rule and never sent.
   await guarded.page.evaluate(() => { fetch('/pay', { method: 'POST', body: 'a=1' }).catch(() => undefined); });
-  await guarded.page.waitForTimeout(300);
+  await waitUntil(
+    () => guarded.getBlockedPolicyEvents().some(e => e.method === 'POST' && e.url.endsWith('/account/purge')),
+    { label: 'blocked 307 redirect POST policy event' },
+  );
   assert.deepEqual(site.hits, ['GET /dashboard', 'POST /pay']);
   // A 302 the server answers a navigation with is stopped inside the browser: only the redirecting URL was requested.
   await assert.rejects(guarded.goto(`${base}/redir`), /ERR_BLOCKED_BY_CLIENT/);
@@ -412,17 +427,11 @@ test('--allow-unverified-redirects is off by default and is what lets a policy r
   assert.deepEqual([flagged.allowedDomains, flagged.allowUnverifiedRedirects], [['example.com'], true]);
 
   // End to end: the CLI refuses the policy on such an engine with a clear error and exit code 1, and runs with the flag.
-  const directory = mkdtempSync(join(tmpdir(), 'jev-unverified-'));
-  t.after(() => rmSync(directory, { recursive: true, force: true, maxRetries: 8, retryDelay: 125 }));
-  const cli = args => new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, [fileURLToPath(new URL('../dist/cli.js', import.meta.url)), ...args],
-      { env: { ...process.env, JEV_API_KEY: '', TYPESAFE_API_KEY: '', JEV_SESSION_DIR: join(directory, 'sessions') }, stdio: ['ignore', 'pipe', 'pipe'] });
-    let output = '';
-    child.stdout.on('data', chunk => { output += chunk; }); child.stderr.on('data', chunk => { output += chunk; });
-    const timer = setTimeout(() => { child.kill('SIGKILL'); reject(new Error('CLI command timed out')); }, 60_000);
-    child.once('error', error => { clearTimeout(timer); reject(error); });
-    child.once('close', code => { clearTimeout(timer); resolve({ code, output }); });
-  });
+  const sessionDir = await createSessionDir(t, 'jev-unverified-');
+  const cli = async args => {
+    const result = await runCli(args, { sessionDir });
+    return { code: result.code, output: result.stdout + result.stderr };
+  };
   const refused = await cli(['snapshot', '--browser', engineName, '--allowed-domains', 'example.com']);
   if (engineName === 'chromium') assert.equal(refused.code, 0, refused.output);
   else {

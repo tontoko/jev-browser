@@ -1,12 +1,9 @@
 import {test,before,after} from 'node:test';
 import assert from 'node:assert/strict';
-import {spawn} from 'node:child_process';
-import {tmpdir} from 'node:os';
-import {join} from 'node:path';
 import {Client,InMemoryTransport} from '@modelcontextprotocol/client';
 import {JevBrowser} from '../dist/index.js';
 import {createMcpServer} from '../dist/mcp.js';
-import {fixtureBrowser,httpServer,apiResult,engine} from './helpers.mjs';
+import {fixtureBrowser,httpServer,apiResult,engine,runCli,createSessionDir} from './helpers.mjs';
 
 let browser;
 before(async()=>{browser=await fixtureBrowser();});
@@ -54,15 +51,7 @@ async function setup(t){
   return {site,provider,submissions,decider};
 }
 
-function cli(env,args){
-  return new Promise((resolve,reject)=>{
-    const child=spawn(process.execPath,['dist/cli.js',...args],{cwd:new URL('..',import.meta.url),env,stdio:['ignore','pipe','pipe']});
-    let stdout='',stderr='';child.stdout.on('data',data=>stdout+=data);child.stderr.on('data',data=>stderr+=data);
-    const timer=setTimeout(()=>{child.kill('SIGKILL');reject(new Error('resume CLI exceeded its test budget'));},20000);
-    child.once('error',error=>{clearTimeout(timer);reject(error);});
-    child.once('close',code=>{clearTimeout(timer);resolve({code,stdout,stderr});});
-  });
-}
+const cli=(env,args)=>runCli(args,{env});
 
 test('resume adapters: MCP exposes and executes resume on the same core',async t=>{
   const app=await setup(t);
@@ -85,7 +74,8 @@ test('resume adapters: MCP exposes and executes resume on the same core',async t
 
 test('resume adapters: persistent CLI session resumes, fresh one-shot core cannot',async t=>{
   const app=await setup(t),session=`resume-${process.pid}-${Date.now()}`;
-  const env={...process.env,JEV_API_KEY:'fixture',JEV_BASE_URL:app.provider.url,JEV_SESSION_DIR:join(tmpdir(),`jev-resume-session-${process.pid}-${Date.now()}`)};
+  const sessionDir=await createSessionDir(t,'jev-resume-session-');
+  const env={...process.env,JEV_API_KEY:'fixture',JEV_BASE_URL:app.provider.url,JEV_SESSION_DIR:sessionDir};
   try{
     const opened=await cli(env,['open',app.site.url,'--session',session]);assert.equal(opened.code,0,opened.stdout+opened.stderr);
     const first=await cli(env,['run','--session',session,'--args',JSON.stringify({instruction:'Save the account, then save its membership.',values:{reference:'cli-reference'}})]);

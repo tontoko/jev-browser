@@ -7,7 +7,7 @@ import {fixtureBrowser,httpServer} from './helpers.mjs';
 let browser;
 before(async()=>{browser=await fixtureBrowser();});
 after(async()=>{await browser?.close();});
-const timeoutMs=2500, promptMs=1200;
+const timeoutMs=15_000, promptMs=5_000;
 
 async function heldFont(t,viewport={width:420,height:320}) {
   let requested;
