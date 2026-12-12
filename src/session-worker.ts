@@ -1,4 +1,4 @@
-import { createServer, type Server } from 'node:http';
+import { createServer, type Server, type ServerResponse } from 'node:http';
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { writeFile, rm } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
@@ -11,27 +11,69 @@ import { BrowserError, publicError } from './errors.js';
 import type { BrowserLaunchOptions } from './types.js';
 import { requireCapability, type Capability } from './capabilities.js';
 
+const RM_OPTIONS = { recursive: true, force: true, maxRetries: 8, retryDelay: 125 } as const;
+
+function waitForResponse(res: ServerResponse): Promise<void> {
+  if (res.writableFinished || res.destroyed) return Promise.resolve();
+  return new Promise<void>(resolve => {
+    const done = () => {
+      res.off('finish', done);
+      res.off('close', done);
+      resolve();
+    };
+    res.once('finish', done);
+    res.once('close', done);
+  });
+}
+
 interface Start { name: string; directory: string; options: BrowserLaunchOptions; optionsHash: string; url?: string; idleTimeoutMs: number; capabilities: Capability[] }
 process.once('message', async (input: Start) => {
   let core: JevBrowser | undefined, server: Server | undefined, idle: NodeJS.Timeout | undefined;
   let closing: Promise<void> | undefined;
+  let shutdownRequested = false;
   const token = randomBytes(32).toString('hex');
-  const close = () => closing ??= (async () => {
+  const close = (onCoreClosed?: (error?: unknown) => Promise<void>) => closing ??= (async () => {
     clearTimeout(idle);
-    await core?.close();
+    process.off('message', onMessage);
+    let closeError: unknown;
+    try {
+      await core?.close();
+    } catch (error) {
+      closeError = error;
+    }
+    if (onCoreClosed) await onCoreClosed(closeError);
     if (server) { server.close(); server.closeIdleConnections(); }
-    await rm(input.directory, { recursive: true, force: true });
+    await rm(input.directory, RM_OPTIONS);
+    if (process.connected) process.disconnect();
+    if (closeError && !onCoreClosed) throw closeError;
   })();
   const touch = () => {
     clearTimeout(idle);
     idle = setTimeout(() => { void close(); }, input.idleTimeoutMs);
   };
-  for (const name of ['SIGINT', 'SIGTERM'] as const) process.once(name, () => { void close(); });
+  const requestShutdown = () => {
+    shutdownRequested = true;
+    if (core) void close();
+  };
+  const onMessage = (message: unknown) => {
+    if (typeof message === 'object' && message !== null && (message as { type?: unknown }).type === 'shutdown') requestShutdown();
+  };
+  process.on('message', onMessage);
+  for (const name of ['SIGINT', 'SIGTERM'] as const) process.once(name, requestShutdown);
   try {
     core = await JevBrowser.launch(input.options);
+    if (shutdownRequested) { await close(); return; }
     if (input.url) await core.goto(input.url);
+    if (shutdownRequested) { await close(); return; }
     server = createServer(async (req, res) => {
-      const respond = (status: number, value: object) => { res.writeHead(status, { 'content-type': 'application/json', 'cache-control': 'no-store' }); res.end(JSON.stringify(value)); };
+      const respond = (status: number, value: object, closeConnection = false) => {
+        res.writeHead(status, {
+          'content-type': 'application/json',
+          'cache-control': 'no-store',
+          ...(closeConnection ? { connection: 'close' } : {}),
+        });
+        res.end(JSON.stringify(value));
+      };
       if (req.headers.origin) { respond(403, { ok: false, error: { code: 'ORIGIN_DENIED', message: 'Browser-origin requests are not accepted.' } }); return; }
       const supplied = Buffer.from(req.headers.authorization ?? ''), expected = Buffer.from(`Bearer ${token}`);
       if (supplied.length !== expected.length || !timingSafeEqual(supplied, expected)) { respond(401, { ok: false, error: { code: 'UNAUTHORIZED', message: 'A private session token is required.' } }); return; }
@@ -55,7 +97,15 @@ process.once('message', async (input: Start) => {
           respond(200, { ok: true, result: { session: input.name, status: 'open', screenOnly: core!.screenOnly, capabilities: input.capabilities } }); return;
         }
         const command = parseCommand(data);
-        if (command.command === 'close') { await close(); respond(200, { ok: true, result: { status: 'closed' } }); return; }
+        if (command.command === 'close') {
+          await close(async error => {
+            if (res.destroyed || res.writableEnded) return;
+            if (error) respond(400, { ok: false, error: publicError(error) }, true);
+            else respond(200, { ok: true, result: { status: 'closed' } }, true);
+            await waitForResponse(res);
+          });
+          return;
+        }
         // Screen-only dispatch refuses (and journals) everything but screen/close itself.
         if (!core!.screenOnly) requireCapability(input.capabilities, command.command);
         const result = await executeCommand(core!, command, abort.signal, input.capabilities);
@@ -72,8 +122,7 @@ process.once('message', async (input: Start) => {
     touch();
     process.send?.({ ready: true, ...(core.screenOnly ? { screenOnly: true } : { url: publicURL(core.page.url()) }) });
   } catch (error) {
-    process.send?.({ error: publicError(error) });
+    if (!shutdownRequested) process.send?.({ error: publicError(error) });
     await close(); process.exitCode = 1;
-    process.disconnect?.();
   }
 });

@@ -29,11 +29,11 @@ async function openWalDatabase(filePath: string): Promise<SqliteDatabase> {
   if (filePath !== ':memory:') mkdirSync(dirname(filePath), { recursive: true });
   const sqlite = await import('node:sqlite') as unknown as NodeSqliteModule;
   const db = new sqlite.DatabaseSync(filePath);
+  db.exec('PRAGMA busy_timeout = 5000;');
   if (filePath !== ':memory:') {
     db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;');
     hardenFilePermissionsSync(filePath);
   }
-  db.exec('PRAGMA busy_timeout = 5000;');
   return db;
 }
 

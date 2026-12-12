@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { fork } from 'node:child_process';
+import { fork, type ChildProcess } from 'node:child_process';
 import { lstat, mkdir, readFile, readdir, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -9,7 +9,33 @@ import type { BrowserLaunchOptions } from './types.js';
 import type { Command } from './commands.js';
 import { sameCapabilities, type Capability } from './capabilities.js';
 
+const RM_OPTIONS = { recursive: true, force: true, maxRetries: 8, retryDelay: 125 } as const;
+const SHUTDOWN_GRACE_MS = 3_000;
 const descriptorSchema = z.object({ name: z.string(), cwd: z.string(), pid: z.number().int().positive(), port: z.number().int().min(1).max(65535), token: z.string().regex(/^[0-9a-f]{64}$/), createdAt: z.string(), optionsHash: z.string().regex(/^[0-9a-f]{64}$/).optional() });
+
+async function waitForExit(child: ChildProcess, timeoutMs: number): Promise<boolean> {
+  if (child.exitCode !== null || child.signalCode !== null || child.pid === undefined) return true;
+  return new Promise<boolean>(resolve => {
+    const onExit = () => { clearTimeout(timer); resolve(true); };
+    const timer = setTimeout(() => { child.off('exit', onExit); resolve(false); }, timeoutMs);
+    child.once('exit', onExit);
+  });
+}
+
+async function stopWorker(child: ChildProcess, graceMs = SHUTDOWN_GRACE_MS): Promise<void> {
+  if (child.exitCode !== null || child.signalCode !== null || child.pid === undefined) return;
+  if (child.connected) {
+    try { child.send({ type: 'shutdown' }); } catch { /* IPC channel may already be closing */ }
+  }
+  const exited = await waitForExit(child, graceMs);
+  if (!exited) {
+    try { child.kill('SIGKILL'); } catch { /* Process may have already exited */ }
+    await waitForExit(child, 1_000);
+  }
+  if (child.connected) {
+    try { child.disconnect(); } catch { /* Ignore disconnect race */ }
+  }
+}
 function canonical(value: unknown): unknown {
   if (Array.isArray(value)) return value.map(canonical);
   if (value && typeof value === 'object') return Object.fromEntries(Object.entries(value).filter(([, v]) => v !== undefined && typeof v !== 'function').sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0).map(([k, v]) => [k, canonical(v)]));
@@ -44,7 +70,12 @@ export async function hasSession(name: string): Promise<boolean> {
 export async function sendSession(name: string, command: Command | { command: 'health' }, signal?: AbortSignal): Promise<Record<string, unknown>> {
   const d = await descriptor(name);
   let response: Response;
-  try { response = await fetch(`http://127.0.0.1:${d.port}/command`, { method: 'POST', headers: { authorization: `Bearer ${d.token}`, 'content-type': 'application/json' }, body: JSON.stringify(command), signal: signal ?? AbortSignal.timeout(300_000) }); }
+  const headers: Record<string, string> = {
+    authorization: `Bearer ${d.token}`,
+    'content-type': 'application/json',
+    ...(command.command === 'close' ? { connection: 'close' } : {}),
+  };
+  try { response = await fetch(`http://127.0.0.1:${d.port}/command`, { method: 'POST', headers, body: JSON.stringify(command), signal: signal ?? AbortSignal.timeout(300_000) }); }
   catch { if (signal?.aborted) signal.throwIfAborted(); throw new BrowserError('SESSION_UNAVAILABLE', `Session ${name} is not responding. No browser action was retried.`); }
   const envelope = await response.json() as { ok: boolean; result?: Record<string, unknown>; error?: Partial<PublicError> };
   if (!response.ok || !envelope.ok) {
@@ -69,7 +100,7 @@ export async function openSession(name: string, options: BrowserLaunchOptions, u
       if ((error as NodeJS.ErrnoException).code !== 'ESRCH') throw new BrowserError('SESSION_ACCESS', 'Cannot verify the existing session process.');
       // Never kill an unknown process or replay an action after a network failure.
       // Only an owned descriptor whose process no longer exists can be reclaimed.
-      await rm(directory, { recursive: true, force: true });
+      await rm(directory, RM_OPTIONS);
       return openSession(name, options, url, idleTimeoutMs, capabilities);
     }
     const existing = await sendSession(name, { command: 'health' });
@@ -95,8 +126,13 @@ export async function openSession(name: string, options: BrowserLaunchOptions, u
     let settled = false;
     const timer = setTimeout(() => fail(new BrowserError('SESSION_START_FAILED', 'Browser session did not start within 30 seconds.')), 30_000);
     const fail = (error: Error) => {
-      if (settled) return; settled = true; clearTimeout(timer); child.kill('SIGTERM');
-      void rm(directory, { recursive: true, force: true }).finally(() => reject(error));
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      void stopWorker(child)
+        .then(() => rm(directory, RM_OPTIONS))
+        .catch(() => undefined)
+        .finally(() => reject(error));
     };
     child.once('error', fail);
     child.once('exit', () => fail(new BrowserError('SESSION_START_FAILED', 'Browser session exited before it was ready. Check browser installation and launch options.')));
