@@ -106,6 +106,40 @@ export async function checkInstalledExports(pkgDir, consumerDir, env) {
         assert.equal(factoryCalled, false);
         await server.close();
       }
+      const trace = loaded.get(${JSON.stringify(toPackageSpecifier(packageName, './trace'))});
+      assert.ok(trace, 'Expected ./trace subpath export to be loaded');
+      for (const fnName of [
+        'parseTrace',
+        'replayTrace',
+        'ActorSessionPool',
+        'TraceFaultScope',
+        'createFaultScope',
+        'diffStates',
+        'formatTraceFailure',
+        'sanitizeFailure',
+        'sanitizeUrl',
+        'normalizeTraceFaults',
+        'faultLookupKey',
+      ]) {
+        assert.equal(typeof trace[fnName], 'function', 'Expected ./trace export ' + fnName + ' to be a function');
+      }
+      assert.equal(typeof trace.DEFAULT_ACTOR_ID, 'string');
+      assert.equal(typeof trace.DEFAULT_MAX_TRACE_STEPS, 'number');
+      const parsed = trace.parseTrace({
+        init: { count: 0 },
+        steps: [{ action: 'increment', kind: 'action', state: { count: 1 } }],
+      });
+      assert.equal(parsed.steps.length, 1);
+      const scope = trace.createFaultScope();
+      assert.ok(scope instanceof trace.TraceFaultScope);
+      let cleaned = false;
+      scope.addDisposer(() => { cleaned = true; }, 'installed-export-smoke');
+      assert.equal(scope.size, 1);
+      const cleanup = await scope.dispose();
+      assert.equal(cleanup.status, 'clean');
+      assert.equal(cleanup.cleaned, 1);
+      assert.equal(cleaned, true);
+      assert.equal(scope.disposed, true);
     `,
   ]);
 

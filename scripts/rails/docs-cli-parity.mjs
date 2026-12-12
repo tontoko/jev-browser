@@ -9,6 +9,16 @@ const EXPECTED_REPO_SLUG = `${FORBIDDEN_BRAND_TOKEN}-learning/jev-browser`;
 const STALE_REPO_SLUG = 'tontoko/jev-browser';
 const TARBALL_VERSION_RE = /tontoko-jev-browser-(\d+\.\d+\.\d+)\.tgz/g;
 const INTERNAL_BROWSER_METHODS = new Set(['recordScreenDenied']);
+const TRACE_SUBPATH = '@tontoko/jev-browser/trace';
+const TRACE_CORE_APIS = [
+  'parseTrace',
+  'replayTrace',
+  'ActorSessionPool',
+  'TraceFaultScope',
+  'createFaultScope',
+  'diffStates',
+  'formatTraceFailure',
+];
 
 function walkAst(node, visit) {
   if (!node || typeof node !== 'object') return;
@@ -174,6 +184,21 @@ export function checkDocsAndCliParity({
     violations.push("docs/api.md must document '--caps webmcp'");
   }
 
+  for (const [label, text] of [
+    ['docs/api.md', docsApi],
+    ['README.md', readme],
+    ['README.ja.md', readmeJa],
+  ]) {
+    if (!text.includes(TRACE_SUBPATH)) {
+      violations.push(`${label} must document '${TRACE_SUBPATH}'`);
+    }
+    for (const api of TRACE_CORE_APIS) {
+      if (!text.includes(api)) {
+        violations.push(`${label} must document trace API '${api}'`);
+      }
+    }
+  }
+
   return violations;
 }
 
@@ -239,4 +264,22 @@ export function runDocsCliParitySelfChecks(validSnapshot) {
     docsApi: validSnapshot.docsApi.replaceAll('screenJudge', 'omittedMethod'),
   });
   assert.ok(missingMethod.length > 0, 'mutation check: must reject undocumented JevBrowser method in docs/api.md');
+
+  for (const [field, label] of [
+    ['docsApi', 'docs/api.md'],
+    ['readme', 'README.md'],
+    ['readmeJa', 'README.ja.md'],
+  ]) {
+    const missingSubpath = checkDocsAndCliParity({
+      ...validSnapshot,
+      [field]: validSnapshot[field].replaceAll(TRACE_SUBPATH, '@tontoko/jev-browser/omitted'),
+    });
+    assert.ok(missingSubpath.length > 0, `mutation check: must reject missing ${TRACE_SUBPATH} in ${label}`);
+
+    const missingTraceApi = checkDocsAndCliParity({
+      ...validSnapshot,
+      [field]: validSnapshot[field].replaceAll('TraceFaultScope', 'OmittedScope'),
+    });
+    assert.ok(missingTraceApi.length > 0, `mutation check: must reject undocumented TraceFaultScope in ${label}`);
+  }
 }

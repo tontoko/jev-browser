@@ -70,7 +70,7 @@ function extractActorFromParam(param: unknown): string | undefined {
 export class ActorSessionPool {
   readonly mode: ActorSessionPoolMode;
   readonly defaultActorId: string;
-  private readonly options: ActorSessionPoolOptions;
+  readonly #options: ActorSessionPoolOptions;
   private readonly sessions = new Map<string, ActorSessionRecord>();
   private readonly pageToActor = new Map<Page, string>();
   private readonly pendingActors = new Map<string, Promise<ActorSessionRecord>>();
@@ -81,7 +81,7 @@ export class ActorSessionPool {
   private closePromise?: Promise<void>;
 
   constructor(options: ActorSessionPoolOptions) {
-    this.options = options;
+    this.#options = options;
     this.mode = options.mode;
     this.defaultActorId = validateActorId(options.defaultActorId ?? DEFAULT_ACTOR_ID);
 
@@ -201,19 +201,19 @@ export class ActorSessionPool {
     const inFlight = this.pendingActors.get(id);
     if (inFlight) return inFlight;
 
-    if (this.options.mode === 'single') {
+    if (this.#options.mode === 'single') {
       throw new BrowserError(
         'CONFIG',
         `Actor "${id}" is not registered in single-page actor pool (only "${this.defaultActorId}" is bound).`,
       );
     }
-    if (this.options.mode === 'fixed') {
+    if (this.#options.mode === 'fixed') {
       throw new BrowserError(
         'CONFIG',
         `Actor "${id}" is not registered in fixed actor pool. Registered actors: ${this.actorIds().join(', ')}.`,
       );
     }
-    if (this.options.allowDynamicActors === false) {
+    if (this.#options.allowDynamicActors === false) {
       const registered = this.actorIds();
       const suffix = registered.length > 0 ? ` Registered actors: ${registered.join(', ')}.` : '';
       throw new BrowserError('CONFIG', `Actor "${id}" is not registered and dynamic actor creation is disabled.${suffix}`);
@@ -367,8 +367,8 @@ export class ActorSessionPool {
   }
 
   private mergeBrowserOptions(actorId: string, override?: ActorBrowserOptions): ActorBrowserOptions {
-    const base = this.options.browserOptions;
-    const map = this.options.mode === 'single' ? undefined : this.options.actorOptions;
+    const base = this.#options.browserOptions;
+    const map = this.#options.mode === 'single' ? undefined : this.#options.actorOptions;
     const perActor = map && Object.hasOwn(map, actorId) ? map[actorId] : undefined;
     return { ...base, ...perActor, ...override };
   }
@@ -391,7 +391,7 @@ export class ActorSessionPool {
       );
     }
     const context = page.context();
-    if (this.options.mode === 'shared-context' && context !== this.options.context) {
+    if (this.#options.mode === 'shared-context' && context !== this.#options.context) {
       throw new BrowserError(
         'CONFIG',
         `Actor "${id}" Page belongs to a different BrowserContext than the shared-context pool.`,
@@ -416,8 +416,8 @@ export class ActorSessionPool {
   }
 
   private async allocateActor(actorId: string): Promise<ActorSessionRecord> {
-    if (this.options.mode === 'shared-context') {
-      const page = await this.options.context.newPage();
+    if (this.#options.mode === 'shared-context') {
+      const page = await this.#options.context.newPage();
       let browser: JevBrowser | undefined;
       try {
         if (this.closed) {
@@ -428,11 +428,11 @@ export class ActorSessionPool {
           actorId,
           browser,
           page,
-          context: this.options.context,
+          context: this.#options.context,
           owned: { browser: true, page: true, context: false },
         };
-        if (this.options.onActorCreated) {
-          await this.options.onActorCreated(record);
+        if (this.#options.onActorCreated) {
+          await this.#options.onActorCreated(record);
         }
         if (this.closed) {
           throw new BrowserError('CLOSED', 'This actor session pool is closed.');
@@ -447,16 +447,16 @@ export class ActorSessionPool {
       }
     }
 
-    if (this.options.mode === 'isolated-context') {
+    if (this.#options.mode === 'isolated-context') {
       const perActorCtx =
-        this.options.actorContextOptions && Object.hasOwn(this.options.actorContextOptions, actorId)
-          ? this.options.actorContextOptions[actorId]
+        this.#options.actorContextOptions && Object.hasOwn(this.#options.actorContextOptions, actorId)
+          ? this.#options.actorContextOptions[actorId]
           : undefined;
       const contextOptions: BrowserContextOptions = {
-        ...this.options.contextOptions,
+        ...this.#options.contextOptions,
         ...perActorCtx,
       };
-      const context = await this.options.browser.newContext(contextOptions);
+      const context = await this.#options.browser.newContext(contextOptions);
       let browser: JevBrowser | undefined;
       try {
         if (this.closed) {
@@ -471,8 +471,8 @@ export class ActorSessionPool {
           context,
           owned: { browser: true, page: true, context: true },
         };
-        if (this.options.onActorCreated) {
-          await this.options.onActorCreated(record);
+        if (this.#options.onActorCreated) {
+          await this.#options.onActorCreated(record);
         }
         if (this.closed) {
           throw new BrowserError('CLOSED', 'This actor session pool is closed.');
