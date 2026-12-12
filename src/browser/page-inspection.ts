@@ -46,7 +46,14 @@ export function filterSnapshotElements(snap: Snapshot, query: FindElementsQuery)
     }
     return true;
   });
-  return { url: snap.url, title: snap.title, total: matched.length, elements: matched.slice(0, limit) };
+  return {
+    url: snap.url,
+    title: snap.title,
+    total: matched.length,
+    truncated: snap.truncated,
+    truncatedElements: snap.truncatedElements,
+    elements: matched.slice(0, limit),
+  };
 }
 
 export async function captureAnnotatedScreenshot(

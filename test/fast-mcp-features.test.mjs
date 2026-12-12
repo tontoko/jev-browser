@@ -209,3 +209,100 @@ test('Adaptive MCP Tool Catalog profiles (full, compact, minimal) slash tool cou
   const queried = await minimal.client.callTool({ name: 'browser_query', arguments: { command: 'assert', args: { target: '#b', property: 'text', expected: 'Clicked' } } });
   assert.notEqual(queried.isError, true);
 });
+
+test('compact snapshot exposes bounded select options and page state; diff reports option & readOnly changes; find_elements exposes truncation', async t => {
+  const browser = await fixtureBrowser();
+  const context = await browser.newContext();
+  const page = await context.newPage();
+  const core = new JevBrowser({ page });
+  t.after(async () => { await core.close(); await context.close(); await browser.close(); });
+
+  const manyOptions = Array.from({ length: 12 }, (_, idx) => {
+    const num = idx + 1;
+    const selected = num === 11 ? ' selected' : '';
+    const disabled = num === 2 ? ' disabled' : '';
+    return `<option value="v${num}"${selected}${disabled}>Choice ${num}</option>`;
+  }).join('');
+
+  await page.setContent(`
+    <main aria-busy="true" style="height: 3000px">
+      <h1>Dropdown & Scroll Fixture</h1>
+      <label for="plan">Plan</label>
+      <select id="plan" name="plan">
+        <option value="free" selected>Free</option>
+        <option value="pro">Pro</option>
+        <option value="ent" disabled>Enterprise</option>
+      </select>
+      <label for="many">Many</label>
+      <select id="many" name="many">${manyOptions}</select>
+      <input id="notes" aria-label="Notes" value="hello" />
+      <button type="button">Extra 1</button>
+      <button type="button">Extra 2</button>
+    </main>
+  `);
+  const { client } = await connectMcp(t, core);
+
+  // 1. Compact snapshot exposes bounded options, selected/disabled markers, busy, scroll, and truncation flags
+  const snapCompact = await client.callTool({ name: 'browser_snapshot', arguments: { format: 'compact' } });
+  assert.notEqual(snapCompact.isError, true);
+  const snapData = snapCompact.structuredContent;
+  assert.equal(snapData.busy, true);
+  assert.equal(snapData.truncatedElements, false);
+  assert.equal(snapData.truncatedTexts, false);
+  assert.ok(snapData.scroll && snapData.scroll.maxY > 0, 'scroll.maxY should reflect 3000px page height');
+  const snapLines = snapData.compact.split('\n');
+  assert.ok(snapLines[0].includes('busy'), 'header should include busy token');
+  assert.ok(snapLines[0].includes(`scroll=${Math.round(snapData.scroll.y)}/${Math.round(snapData.scroll.maxY)}`), 'header should include scroll coordinates');
+
+  const planLine = snapLines.find(line => line.includes('"Plan"'));
+  assert.ok(planLine, 'compact snapshot should include Plan select');
+  assert.ok(planLine.includes('options=*Free=free | Pro=pro | Enterprise=ent (disabled)'), `unexpected Plan options: ${planLine}`);
+
+  const manyLine = snapLines.find(line => line.includes('"Many"'));
+  assert.ok(manyLine, 'compact snapshot should include Many select');
+  assert.ok(manyLine.includes('options=*Choice 11=v11 | '), `selected option should appear first: ${manyLine}`);
+  assert.ok(manyLine.includes('+4 more'), `12-option select should cap at 8 and append +4 more: ${manyLine}`);
+  const manyOptionsMatch = manyLine.match(/options=([^\]]+)/);
+  assert.ok(manyOptionsMatch);
+  const optionTokens = manyOptionsMatch[1].split(' | ');
+  assert.equal(optionTokens.length, 9, '8 options + 1 overflow marker');
+
+  // 2. Selecting an option is detected by browser_snapshot_diff in JSON mode
+  const selRes = await client.callTool({ name: 'browser_select_option', arguments: { target: '#plan', values: ['pro'] } });
+  assert.notEqual(selRes.isError, true);
+
+  const diffJson = await client.callTool({ name: 'browser_snapshot_diff', arguments: {} });
+  assert.notEqual(diffJson.isError, true);
+  assert.equal(diffJson.structuredContent.summary.changedElements, 1);
+  assert.deepEqual(diffJson.structuredContent.changedElements[0].before.options.selected, [{ label: 'Free', value: 'free' }]);
+  assert.deepEqual(diffJson.structuredContent.changedElements[0].after.options.selected, [{ label: 'Pro', value: 'pro' }]);
+
+  // 3. Another option change + option disabled toggle + input readOnly toggle in compact diff
+  const selRes2 = await client.callTool({ name: 'browser_select_option', arguments: { target: '#plan', values: ['free'] } });
+  assert.notEqual(selRes2.isError, true);
+  await page.evaluate(() => {
+    const ent = document.querySelector('#plan option[value="ent"]');
+    if (ent) ent.disabled = false;
+    const notes = document.getElementById('notes');
+    if (notes) notes.readOnly = true;
+  });
+
+  const diffCompact = await client.callTool({ name: 'browser_snapshot_diff', arguments: { format: 'compact' } });
+  assert.notEqual(diffCompact.isError, true);
+  assert.equal(diffCompact.structuredContent.summary.changedElements, 2);
+  assert.ok(diffCompact.structuredContent.compact.includes('selected=Pro=pro->Free=free'), `missing selected delta: ${diffCompact.structuredContent.compact}`);
+  assert.ok(diffCompact.structuredContent.compact.includes('disabledOptions=Enterprise=ent->(none)'), `missing disabledOptions delta: ${diffCompact.structuredContent.compact}`);
+  assert.ok(diffCompact.structuredContent.compact.includes('readonly=true'), `missing readonly delta: ${diffCompact.structuredContent.compact}`);
+
+  // 4. browser_find_elements exposes truncated and truncatedElements in both JSON and compact modes when maxElements clips
+  const findJson = await client.callTool({ name: 'browser_find_elements', arguments: { maxElements: 2 } });
+  assert.notEqual(findJson.isError, true);
+  assert.equal(findJson.structuredContent.truncated, true);
+  assert.equal(findJson.structuredContent.truncatedElements, true);
+
+  const findCompact = await client.callTool({ name: 'browser_find_elements', arguments: { maxElements: 2, format: 'compact' } });
+  assert.notEqual(findCompact.isError, true);
+  assert.equal(findCompact.structuredContent.truncated, true);
+  assert.equal(findCompact.structuredContent.truncatedElements, true);
+  assert.ok(findCompact.structuredContent.compact.includes('# truncated:'), `missing compact truncation notice: ${findCompact.structuredContent.compact}`);
+});
