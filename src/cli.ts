@@ -9,9 +9,9 @@ import { installNodeRuntime } from './browser/node-runtime.js';
 installNodeRuntime();
 import { parseCommand, executeCommand, commandSchemas } from './commands.js';
 import { BrowserError, publicError } from './errors.js';
-import { startMcpStdio } from './stdio.js';
+import { assertNoMcpPositionals, reportStdioError, startMcpStdio } from './stdio.js';
 import { openSession, sendSession, listSessions, hasSession } from './sessions.js';
-import { parseCLI, commandFromCLI, positive, readJSON } from './cli-options.js';
+import { parseCLI, commandFromCLI, positive, readJSON, isMcpCommand } from './cli-options.js';
 import { installBrowser } from './install.js';
 import { capabilityNames, requireCapability } from './capabilities.js';
 import { version } from './version.js';
@@ -124,7 +124,11 @@ async function main(): Promise<void> {
     process.stdout.write(redactString(records.map(r => exportPlaywrightCode(r)).join('\n')));
     return;
   }
-  if (name === 'mcp') { startMcpStdio(options, values.url, capabilities, values['tool-profile'] as 'full' | 'compact' | 'minimal' | undefined); return; }
+  if (name === 'mcp') {
+    assertNoMcpPositionals(words);
+    startMcpStdio(options, values.url, capabilities, values['tool-profile'] as 'full' | 'compact' | 'minimal' | undefined);
+    return;
+  }
   if (name === 'sessions') { await write({ ok: true, result: await listSessions() }); return; }
   if (name === 'open') {
     const result = await openSession(values.session ?? 'default', options, words[0] ?? values.url, positive(values['idle-timeout-ms'], '--idle-timeout-ms'), capabilities);
@@ -172,4 +176,11 @@ async function main(): Promise<void> {
     process.off('SIGINT', interrupt); process.off('SIGTERM', interrupt); await browser?.close();
   }
 }
-main().catch(async error => { process.exitCode = 1; await write({ ok: false, error: publicError(error) }); });
+main().catch(async error => {
+  process.exitCode = 1;
+  if (isMcpCommand()) {
+    reportStdioError(error);
+    return;
+  }
+  await write({ ok: false, error: publicError(error) });
+});
