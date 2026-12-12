@@ -429,3 +429,69 @@ test('per-actor snapshotCapture, pending plans, and previousSnapshot survive int
   assert.ok(diffB.removedTexts.some(t => t.text === 'B-0'));
   assert.ok(diffB.addedTexts.some(t => t.text === 'B-1'));
 });
+
+test('pool.close() closes owned contexts concurrently, swallows close errors, and preserves borrowed resources', async t => {
+  const borrowedContext = await browser.newContext();
+  t.after(() => borrowedContext.close());
+  const borrowedPage = await borrowedContext.newPage();
+  const borrowedBrowserPage = await borrowedContext.newPage();
+  const borrowedCore = new JevBrowser({ page: borrowedBrowserPage });
+  t.after(() => borrowedCore.close());
+
+  const pool = new ActorSessionPool({
+    mode: 'isolated-context',
+    browser,
+    actors: { borrowedPage, borrowedCore },
+  });
+  const [a, b, c] = await Promise.all([pool.acquire('a'), pool.acquire('b'), pool.acquire('c')]);
+
+  let inFlight = 0;
+  let maxInFlight = 0;
+  let started = 0;
+  let releaseBarrier;
+  const barrier = new Promise(resolve => {
+    releaseBarrier = resolve;
+  });
+
+  for (const session of [a, b]) {
+    const origClose = session.context.close.bind(session.context);
+    session.context.close = async (...args) => {
+      inFlight += 1;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      started += 1;
+      if (started >= 2) releaseBarrier();
+      await Promise.race([
+        barrier,
+        new Promise(resolve => setTimeout(resolve, 1000)),
+      ]);
+      try {
+        return await origClose(...args);
+      } finally {
+        inFlight -= 1;
+      }
+    };
+  }
+
+  // Simulate rejecting browser.close and context.close on actor c while still releasing its underlying context.
+  const origBrowserCloseC = c.browser.close.bind(c.browser);
+  const origContextCloseC = c.context.close.bind(c.context);
+  c.browser.close = async () => {
+    await origBrowserCloseC();
+    throw new Error('synthetic browser close failure');
+  };
+  c.context.close = async (...args) => {
+    await origContextCloseC(...args);
+    throw new Error('synthetic context close failure');
+  };
+
+  await Promise.all([pool.close(), pool.close()]);
+  assert.equal(pool.isClosed, true);
+  assert.ok(maxInFlight >= 2, `Expected concurrent context close (maxInFlight=${maxInFlight})`);
+  assert.equal(a.page.isClosed(), true);
+  assert.equal(b.page.isClosed(), true);
+  assert.equal(c.page.isClosed(), true);
+  assert.equal(borrowedPage.isClosed(), false);
+  assert.equal(borrowedBrowserPage.isClosed(), false);
+  assert.equal(borrowedCore.isClosed, false);
+});
+

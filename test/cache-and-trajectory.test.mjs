@@ -437,3 +437,83 @@ test('stale cached trajectory missing a supplied input path cannot verify comple
   assert.ok(counter.calls > callsBefore, 'Missing supplied input must fall back to runGoal');
   assert.deepEqual(warm.inputs, [{ path: '/student', applied: true, readback: false }]);
 });
+
+test('trajectory replay calls JevDOM.describe once per action without allowCommand and twice with allowCommand', async t => {
+  const state = { statusCode: 201, submitCount: 0 };
+  const url = await startApiBookingServer(t, state);
+  const counter = { calls: 0 };
+  const decider = makeStudentBookingDecider(counter);
+
+  const installDescribeCounter = page =>
+    page.evaluate(() => {
+      let impl;
+      globalThis.__describeCalls = 0;
+      Object.defineProperty(globalThis, '__jevDomV1', {
+        configurable: true,
+        get: () => impl,
+        set(value) {
+          impl = value
+            ? {
+                ...value,
+                describe(...args) {
+                  globalThis.__describeCalls += 1;
+                  return value.describe(...args);
+                },
+              }
+            : value;
+        },
+      });
+    });
+
+  for (const scope of [undefined, 'form']) {
+    const store = new MemoryTrajectoryStore();
+    const page = await browser.newPage();
+    const coreNoHook = new JevBrowser({ page, engine: decider });
+    t.after(async () => { await coreNoHook.close(); await page.close(); });
+
+    await page.goto(url);
+    const cold = await coreNoHook.run('Fill the student name and submit.', {
+      values: { student: 'Alice' },
+      scope,
+      trajectory: store,
+      until: async p => (await p.locator('#out').textContent()) === 'OK:Alice',
+      settleTimeoutMs: 500,
+      timeoutMs: 8000,
+    });
+    assert.equal(cold.status, 'complete');
+
+    // Warm replay without allowCommand: 1 JevDOM.describe per replayed action.
+    await page.goto(url);
+    await installDescribeCounter(page);
+    const warmNoHook = await coreNoHook.run('Fill the student name and submit.', {
+      values: { student: 'Bob' },
+      scope,
+      trajectory: store,
+      until: async p => (await p.locator('#out').textContent()) === 'OK:Bob',
+      settleTimeoutMs: 500,
+      timeoutMs: 8000,
+    });
+    assert.equal(warmNoHook.replay?.hit, true);
+    const noHookCalls = await page.evaluate(() => globalThis.__describeCalls);
+    assert.equal(noHookCalls, warmNoHook.steps.length, `scope=${String(scope)} without allowCommand should describe once per action`);
+
+    // Warm replay with allowCommand: 2 JevDOM.describe per replayed action (pre + post TOCTOU check).
+    await coreNoHook.close();
+    const coreWithHook = new JevBrowser({ page, engine: decider, allowCommand: async () => true });
+    t.after(() => coreWithHook.close());
+    await page.goto(url);
+    await installDescribeCounter(page);
+    const warmWithHook = await coreWithHook.run('Fill the student name and submit.', {
+      values: { student: 'Carol' },
+      scope,
+      trajectory: store,
+      until: async p => (await p.locator('#out').textContent()) === 'OK:Carol',
+      settleTimeoutMs: 500,
+      timeoutMs: 8000,
+    });
+    assert.equal(warmWithHook.replay?.hit, true);
+    const withHookCalls = await page.evaluate(() => globalThis.__describeCalls);
+    assert.equal(withHookCalls, warmWithHook.steps.length * 2, `scope=${String(scope)} with allowCommand should describe twice per action`);
+  }
+});
+
