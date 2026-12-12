@@ -3,7 +3,7 @@ import { normalizeTemporalInput } from './native.js';
 import { modelElementId } from './actions.js';
 import type { DecisionRequest } from './decision.js';
 import type { Frame } from 'playwright-core';
-import type { ElementRef } from './observation.js';
+import { readComboboxControl, type ElementRef } from './observation.js';
 import type { ElementInfo, GroundedAction, RunValue, RunInput, Snapshot } from './types.js';
 
 export interface InputBinding extends RunInput {
@@ -84,10 +84,14 @@ export function bindingQuestions(snapshot: Snapshot, inputs: InputBinding[], all
 }
 
 export interface ControlState {
-  connected: boolean; value: string | boolean | string[] | undefined; valid: boolean; expanded?: boolean;
+  connected: boolean; value: string | boolean | string[] | undefined; valid: boolean; expanded?: boolean; normalized?: boolean;
 }
+const normalizeControlText = (value: string) => value.replace(/\s+/g, ' ').trim();
 /** This returns local values only. It is not part of the model observation. */
 export async function readControl(ref: ElementRef): Promise<ControlState> {
+  if (ref.info.role === 'combobox' && ref.info.tag !== 'select') {
+    return readComboboxControl(ref);
+  }
   return ref.handle.evaluate(el => {
     const input = el as HTMLInputElement;
     let value: string | boolean | string[] | undefined;
@@ -109,7 +113,7 @@ export function inputAction(input: InputBinding, target: ElementInfo): { action:
   if (target.disabled || target.readOnly && target.role !== 'combobox') return;
   if (target.role === 'combobox' && target.tag !== 'select') {
     if (typeof input.value !== 'string' || !input.value.trim()) return;
-    return {action:{kind:target.fillable&&!target.readOnly?'fill':'click',target,valueKey:input.path},value:input.value,expected:input.value};
+    return {action:{kind:target.fillable&&!target.readOnly?'fill':'click',target,valueKey:input.path},value:input.value,expected:normalizeControlText(input.value)};
   }
   if (target.tag === 'select') {
     if (target.multiple && target.options?.some(option => option.disabled && option.selected)) return;
@@ -183,4 +187,7 @@ export function reuseQuestions(controls: ElementInfo[], inputs: InputBinding[]):
     criteria: { ...Object.fromEntries(inputs.map(input => [input.path, { input: input.path, meaning: input.label }])), __none__: 'This control is not a confirmation of any supplied value; leave it unchanged.' },
   }]));
 }
-export const matchesControl = (state: ControlState, expected: ControlState['value']) => state.connected && !state.expanded && JSON.stringify(state.value) === JSON.stringify(expected);
+export const matchesControl = (state: ControlState, expected: ControlState['value']) =>
+  state.connected &&
+  !state.expanded &&
+  JSON.stringify(state.value) === JSON.stringify(state.normalized && typeof expected === 'string' ? normalizeControlText(expected) : expected);

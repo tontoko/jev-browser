@@ -1,6 +1,6 @@
 import {BrowserError} from './errors.js';
 import {readControl,matchesControl,type InputBinding} from './bindings.js';
-import type {Captured,ElementRef} from './observation.js';
+import {waitForComboboxValue,type Captured,type ElementRef} from './observation.js';
 import type {GroundedAction,ActResult,OperationContext} from './types.js';
 
 export interface ChoiceHost {
@@ -11,6 +11,7 @@ export interface ChoiceHost {
 /** A single bound widget, not a site script: open/filter -> owned option -> verified selection. */
 export async function applyCombobox(input:InputBinding,ref:ElementRef,observed:Captured,host:ChoiceHost):Promise<ElementRef> {
   if(typeof input.value!=='string'||!input.value.trim())throw new BrowserError('UNSUPPORTED_INPUT','Combobox selection requires a nonempty option label.');
+  const expected=input.value.replace(/\s+/g,' ').trim();
   const editable=ref.info.fillable&&!ref.info.readOnly;
   const opened=await host.perform({kind:editable?'fill':'click',target:ref.info,valueKey:input.path},observed,editable?input.value:undefined);
   if(opened.status==='dialog')throw new BrowserError('DIALOG_PENDING','A dialog interrupted the combobox interaction; inspect the partial result.');
@@ -21,14 +22,10 @@ export async function applyCombobox(input:InputBinding,ref:ElementRef,observed:C
   if(options.length!==1)throw new BrowserError('AMBIGUOUS_SELECTION','A unique owned option is required.');
   const result=await host.perform({kind:'click',target:options[0]!,valueKey:input.path,ownerId:control.info.id},choices);
   if(result.status==='dialog')throw new BrowserError('DIALOG_PENDING','A dialog interrupted option selection; inspect the partial result.');
-  if(!matchesControl(await readControl(control),input.value)){
+  if(!matchesControl(await readControl(control),expected)){
     const operation=host.operation();
     try{
-      const wait=await control.frame.waitForFunction(({element,wanted})=>{
-        const value=element.getAttribute('aria-valuetext')??(element instanceof HTMLInputElement?element.value:(element as HTMLElement).innerText);
-        return element.isConnected&&element.getAttribute('aria-expanded')!=='true'&&value===wanted;
-      },{element:control.handle,wanted:input.value},{timeout:operation.timeoutMs,signal:operation.signal,polling:50});
-      await wait.dispose();
+      await waitForComboboxValue(control,expected,operation);
     }catch{operation.signal.throwIfAborted();throw new BrowserError('VALUE_MISMATCH','The combobox did not expose the selected value after the option click.');}
   }
   return control;
