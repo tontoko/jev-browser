@@ -9,7 +9,10 @@ import { OpenAIDecisionEngine } from '../dist/openai-decision.js';
 import { SystemOneScreenJudge, judgeFromScreen } from '../dist/screen-judge.js';
 import { CachedDecisionEngine, MemoryDecisionCache } from '../dist/cache-key.js';
 import { verifyReadback } from '../dist/completion.js';
-import { flattenInputs, } from '../dist/bindings.js';
+import { flattenInputs } from '../dist/bindings.js';
+import { actionCandidates, actionDescription } from '../dist/actions.js';
+import { actionAuthorityKey } from '../dist/runner/prompts.js';
+import { createActivePageListenerBinder } from '../dist/browser/tab-helpers.js';
 
 function createRng(seed) {
   let state = seed >>> 0;
@@ -388,6 +391,77 @@ describe('Deterministic property-based rails (PBT)', () => {
       const publicCdn = `https://cdn-${randomAlphaNum(rng, 3, 6).toLowerCase()}.example.net/${randomAlphaNum(rng, 3, 8)}.js`;
       assert.equal(policyDenies(policy, { url: publicCdn, method: 'GET', isNavigation: false }), undefined);
       assert.ok(policyDenies(strictPolicy, { url: publicCdn, method: 'GET', isNavigation: false }));
+    }
+  });
+
+  test('PBT: switch_tab candidates preserve grounded tab identity, omit pageId from model description, and keep distinct authority keys (150 cases)', () => {
+    const rng = createRng(0x54414253);
+    const baseSnapshot = {
+      id: 'snap_1',
+      url: 'https://app.example/home',
+      title: 'Home',
+      elements: [],
+      texts: [],
+      truncated: false,
+      truncatedElements: false,
+      truncatedTexts: false,
+      scroll: { y: 0, maxY: 0, height: 800 },
+    };
+    for (let i = 0; i < 150; i += 1) {
+      const count = 1 + Math.floor(rng() * 5);
+      const tabs = Array.from({ length: count }, (_, idx) => ({
+        index: idx + 1,
+        pageId: 10 + i * 10 + idx,
+        url: `https://app.example/tab/${randomAlphaNum(rng, 3, 8)}`,
+        title: `Tab ${randomAlphaNum(rng, 2, 6)}`,
+      }));
+      const candidates = actionCandidates(baseSnapshot, {}, 50, tabs);
+      const switchActions = [...candidates.values()].filter(a => a.kind === 'switch_tab');
+      assert.equal(switchActions.length, tabs.length);
+      const authKeys = new Set();
+      for (let j = 0; j < tabs.length; j += 1) {
+        const action = switchActions[j];
+        assert.deepEqual(action.tab, tabs[j]);
+        const desc = actionDescription(action);
+        assert.equal(desc.kind, 'switch_tab');
+        assert.deepEqual(desc.tab, { index: tabs[j].index, url: tabs[j].url, title: tabs[j].title });
+        assert.equal('pageId' in desc.tab, false, 'model-facing actionDescription must omit local pageId');
+        authKeys.add(actionAuthorityKey(action, baseSnapshot.url));
+      }
+      assert.equal(authKeys.size, tabs.length, 'each switch_tab candidate must have a distinct authority key');
+    }
+  });
+
+  test('PBT: createActivePageListenerBinder never leaks response or console listeners across 100 randomized tab-switch sequences', () => {
+    const rng = createRng(0x4c495354);
+    const makeFakePage = () => {
+      const listeners = { response: new Set(), console: new Set() };
+      let closed = false;
+      return {
+        listeners,
+        close() { closed = true; },
+        isClosed() { return closed; },
+        on(ev, fn) { listeners[ev].add(fn); },
+        off(ev, fn) { listeners[ev].delete(fn); },
+      };
+    };
+    for (let i = 0; i < 100; i += 1) {
+      const pages = Array.from({ length: 2 + Math.floor(rng() * 4) }, makeFakePage);
+      const binder = createActivePageListenerBinder({ onResponse: () => {}, onConsole: () => {} });
+      const steps = 3 + Math.floor(rng() * 10);
+      for (let s = 0; s < steps; s += 1) {
+        const target = pick(rng, pages);
+        if (rng() < 0.2) target.close();
+        binder.sync(target);
+        const totalResp = pages.reduce((acc, p) => acc + p.listeners.response.size, 0);
+        const totalCons = pages.reduce((acc, p) => acc + p.listeners.console.size, 0);
+        assert.ok(totalResp <= 1 && totalCons <= 1, 'at most one page may hold active listeners at a time');
+      }
+      binder.detachAll();
+      for (const p of pages) {
+        assert.equal(p.listeners.response.size, 0);
+        assert.equal(p.listeners.console.size, 0);
+      }
     }
   });
 

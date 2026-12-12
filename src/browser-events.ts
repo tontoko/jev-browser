@@ -1,9 +1,10 @@
+import { setTimeout as delay } from 'node:timers/promises';
 import type { BrowserContext, ConsoleMessage, Dialog, Download, ElementHandle, FileChooser, Frame, Locator, Page, Request, Route } from 'playwright-core';
 import type { Response as PwResponse } from 'playwright-core';
 import { BrowserError } from './errors.js';
 import { getNodeRuntime, unavailableFileAccess, type FileAccessLike } from './browser/runtime-adapters.js';
 import { publicURL } from './observation.js';
-import type { BrowserDialog } from './types.js';
+import type { BrowserDialog, OpenedTabInfo, TabSummary } from './types.js';
 
 export interface NativeBrowserConfig {
   fileRoots?: string[];
@@ -19,7 +20,9 @@ export interface NativeHost {
   resolve(target: string, frame?: number): Promise<Target>;
   validateURL(url: string): Promise<string>;
 }
-type ActionOutcome = { status: 'executed' } | { status: 'dialog'; dialog: BrowserDialog };
+type ActionOutcome =
+  | { status: 'executed'; openedTabs?: OpenedTabInfo[] }
+  | { status: 'dialog'; dialog: BrowserDialog; openedTabs?: OpenedTabInfo[] };
 interface TrackedPage { id: number; navigation: number; chooser?: FileChooser; holdDialogs(hold: boolean): void; detach(): void }
 const push = <T>(entries: T[], entry: T, limit: number) => { entries.push(entry); if (entries.length > limit) entries.shift(); };
 /** Mechanical browser operations. The shared core supplies locking, authorization and reference identity. */
@@ -92,7 +95,11 @@ export class BrowserEvents {
     const onChooser = (c: FileChooser) => { tracked.chooser = c; };
     // A chooser belongs to the document that opened it; downloads record which main-frame navigation they came from.
     const onNavigation = (frame: Frame) => { if (frame === page.mainFrame()) { tracked.navigation++; tracked.chooser = undefined; } };
-    const onClose = () => { tracked.detach(); this.tracked.delete(page); };
+    const onClose = () => {
+      tracked.detach();
+      this.tracked.delete(page);
+      if (this.dialogPage === page) this.clearDialogState();
+    };
     page.on('console', onConsole); page.on('pageerror', onError); page.on('request', onRequest); page.on('response', onResponse); page.on('requestfailed', onRequestFailed); page.on('download', onDownload); page.on('framenavigated', onNavigation); page.on('close', onClose);
     tracked.holdDialogs(this.holdsDialogs());
     this.tracked.set(page, tracked);
@@ -115,29 +122,112 @@ export class BrowserEvents {
     if (!tracked || !chooser) throw new BrowserError('NO_FILE_CHOOSER', 'Provide a file input target or open a file chooser on the selected tab first.');
     tracked.chooser = undefined; return chooser;
   }
+  private clearDialogState(): void {
+    this.dialog = undefined;
+    this.dialogPage = undefined;
+    this.dialogPageId = undefined;
+    this.pendingAction = undefined;
+  }
+  async listTabs(): Promise<TabSummary[]> {
+    const pages = this.context.pages().filter(p => !p.isClosed());
+    return Promise.all(
+      pages.map(async (p, index) => {
+        this.attach(p);
+        return {
+          index,
+          pageId: this.pageId(p)!,
+          selected: p === this.host.page(),
+          url: publicURL(p.url()),
+          title: await p.title().catch(() => ''),
+        };
+      }),
+    );
+  }
+  hasTab(index: number, pageId?: number): boolean {
+    const target = this.context.pages()[index];
+    if (!target || target.isClosed()) return false;
+    this.attach(target);
+    return pageId === undefined || this.pageId(target) === pageId;
+  }
+  private async collectOpenedTabs(candidates: Iterable<Page>): Promise<OpenedTabInfo[]> {
+    const unique = [...new Set(candidates)];
+    const opened: OpenedTabInfo[] = [];
+    for (const p of unique) {
+      if (p.isClosed()) continue;
+      this.attach(p);
+      await p.waitForLoadState('domcontentloaded', { timeout: 500 }).catch(() => undefined);
+      if (p.isClosed()) continue;
+      const index = this.context.pages().indexOf(p);
+      if (index === -1) continue;
+      const title = await p.title().catch(() => '');
+      opened.push({ index, pageId: this.pageId(p)!, url: publicURL(p.url()), title });
+    }
+    return opened;
+  }
   guard(command?: string): void {
+    if (this.dialogPage?.isClosed()) this.clearDialogState();
     if ((this.dialog || this.pendingAction) && command !== 'handle_dialog') throw new BrowserError('DIALOG_PENDING', 'Answer the pending browser dialog with handle_dialog before another operation.');
   }
   isCurrentDialog(dialog: BrowserDialog): boolean {
+    if (this.dialogPage?.isClosed()) this.clearDialogState();
     return !!this.dialog && dialog.id === this.dialogId && this.dialogPage === this.host.page();
   }
-  private dialogResult(): ActionOutcome {
+  private dialogResult(openedTabs?: OpenedTabInfo[]): ActionOutcome {
     const d = this.dialog!;
-    return { status: 'dialog', dialog: { id: this.dialogId, type: d.type(), message: d.message(), defaultValue: d.defaultValue(), pageId: this.dialogPageId! } };
+    return {
+      status: 'dialog',
+      dialog: { id: this.dialogId, type: d.type(), message: d.message(), defaultValue: d.defaultValue(), pageId: this.dialogPageId! },
+      ...(openedTabs?.length ? { openedTabs } : {}),
+    };
   }
-  async action(fn: () => Promise<unknown>): Promise<ActionOutcome> {
+  async action(fn: () => Promise<unknown>, options?: { detectPopups?: boolean; signal?: AbortSignal }): Promise<ActionOutcome> {
     this.guard();
+    const beforePages = new Set(this.context.pages());
+    const createdPages: Page[] = [];
+    let resolveFirstPage: (() => void) | undefined;
+    const firstNewPage = new Promise<void>(resolve => {
+      resolveFirstPage = resolve;
+    });
+    const onNewPage = (page: Page) => {
+      if (!beforePages.has(page)) {
+        createdPages.push(page);
+        resolveFirstPage?.();
+      }
+    };
+    this.context.on('page', onNewPage);
     const notice = new Promise<'dialog'>(resolve => { this.dialogNotice = () => resolve('dialog'); });
     const task = Promise.resolve().then(fn).then(() => undefined);
     // Register a rejection observer even when the dialog wins the race.
     void task.catch(() => undefined);
     try {
       const result = await Promise.race([task.then(() => 'finished' as const), notice]);
-      if (result === 'dialog') { this.pendingAction = task; return this.dialogResult(); }
-      return { status: 'executed' };
-    } finally { this.dialogNotice = undefined; }
+      if (
+        result === 'finished' &&
+        options?.detectPopups &&
+        createdPages.length === 0 &&
+        !this.context.pages().some(p => !beforePages.has(p))
+      ) {
+        const wait = options.signal ? delay(250, undefined, { signal: options.signal }).catch(() => undefined) : delay(250);
+        await Promise.race([firstNewPage, wait]);
+      }
+      const newlyOpened = [...createdPages, ...this.context.pages().filter(p => !beforePages.has(p))];
+      const openedTabs = newlyOpened.length ? await this.collectOpenedTabs(newlyOpened) : [];
+      if (result === 'dialog') {
+        if (this.dialogPage?.isClosed() || !this.dialog) {
+          this.clearDialogState();
+          return { status: 'executed', ...(openedTabs.length ? { openedTabs } : {}) };
+        }
+        this.pendingAction = task;
+        return this.dialogResult(openedTabs);
+      }
+      return { status: 'executed', ...(openedTabs.length ? { openedTabs } : {}) };
+    } finally {
+      this.context.off('page', onNewPage);
+      this.dialogNotice = undefined;
+    }
   }
   protected async handleDialog(accept: boolean, promptText?: string): Promise<ActionOutcome> {
+    if (this.dialogPage?.isClosed()) this.clearDialogState();
     if (!this.dialog) throw new BrowserError('NO_DIALOG', 'There is no pending browser dialog.');
     const dialog = this.dialog; this.dialog = undefined;
     const notice = new Promise<'dialog'>(resolve => { this.dialogNotice = () => resolve('dialog'); });
@@ -145,19 +235,22 @@ export class BrowserEvents {
     const pending = this.pendingAction;
     try {
       const result = await Promise.race([(pending ?? Promise.resolve()).then(() => 'finished' as const), notice]);
-      if (result === 'dialog') return this.dialogResult();
-      this.pendingAction = undefined;
+      if (result === 'dialog' && this.dialog && !this.dialogPage?.isClosed()) return this.dialogResult();
+      this.clearDialogState();
       return { status: 'executed' };
-    } finally { this.dialogNotice = undefined; if (!this.dialog) this.pendingAction = undefined; }
+    } finally {
+      this.dialogNotice = undefined;
+      if (!this.dialog || this.dialogPage?.isClosed()) this.clearDialogState();
+    }
   }
   /** Dismisses held dialogs, including ones the resumed action opens next, for surfaces that cannot answer them. Returns whether any were held. */
   async dismissDialogs(limit = 20): Promise<boolean> {
     let dismissed = false;
     for (let i = 0; i < limit && (this.dialog || this.pendingAction); i++) {
       dismissed = true;
-      if (!this.dialog) { this.pendingAction = undefined; break; }
+      if (!this.dialog || this.dialogPage?.isClosed()) { this.clearDialogState(); break; }
       // A dialog of a closed page can no longer be answered; it must not keep blocking the session.
-      try { await this.handleDialog(false); } catch { this.dialog = undefined; this.pendingAction = undefined; }
+      try { await this.handleDialog(false); } catch { this.clearDialogState(); }
     }
     return dismissed;
   }
@@ -168,8 +261,9 @@ export class BrowserEvents {
   }
   async dispose(): Promise<void> {
     this.context.off('page', this.onPage);
-    if (this.dialog) { await this.dialog.dismiss().catch(() => undefined); this.dialog = undefined; }
-    await this.pendingAction?.catch(() => undefined); this.pendingAction = undefined;
+    if (this.dialog) { await this.dialog.dismiss().catch(() => undefined); }
+    await this.pendingAction?.catch(() => undefined);
+    this.clearDialogState();
     for (const tracked of this.tracked.values()) tracked.detach(); this.tracked.clear();
     for (const [pattern, handler] of this.routes) await this.context.unroute(pattern, handler).catch(() => undefined);
     this.routes.clear();

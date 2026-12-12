@@ -27,7 +27,7 @@ import {
   type Scope,
 } from '../observation.js';
 import { actTrajectoryKeyFor, attemptTrajectoryReplay, extractTrajectory } from '../trajectory.js';
-import type { ActionPlan, ActOptions, ActResult, BrowserOptions, OperationOptions, RunOptions } from '../types.js';
+import type { ActionPlan, ActOptions, ActResult, BrowserOptions, OpenedTabInfo, OperationOptions, RunOptions } from '../types.js';
 import {
   json,
   observationOptions,
@@ -210,6 +210,13 @@ export async function executeCapturedOp(
         deltaY: captured.data.scroll.height * (action.direction === 'down' ? 0.8 : -0.8),
       };
       break;
+    case 'switch_tab':
+      if (!action.tab) throw new BrowserError('INVALID_ARGUMENT', 'switch_tab requires target tab metadata.');
+      if (!host.nativeBrowser.hasTab(action.tab.index, action.tab.pageId)) {
+        throw new BrowserError('STALE_TARGET', 'The observed tab is no longer available.');
+      }
+      command = { command: 'tabs', action: 'select', index: action.tab.index };
+      break;
   }
   const parsed = parseNative(command);
   if (action.kind === 'dialog' && (!action.dialog || !host.nativeBrowser.isCurrentDialog(action.dialog))) {
@@ -232,11 +239,15 @@ export async function executeCapturedOp(
   if (action.kind === 'dialog' && !host.nativeBrowser.isCurrentDialog(action.dialog!)) {
     throw new BrowserError('STALE_DIALOG', 'The dialog changed during authorization; nothing was accepted.');
   }
+  if (action.kind === 'switch_tab' && !host.nativeBrowser.hasTab(action.tab!.index, action.tab!.pageId)) {
+    throw new BrowserError('STALE_TARGET', 'The observed tab changed during authorization.');
+  }
   operation.effect = true;
   started();
+  let openedTabs: OpenedTabInfo[] | undefined;
   try {
     const outcome =
-      action.kind === 'dialog'
+      action.kind === 'dialog' || action.kind === 'switch_tab'
         ? await host.nativeBrowser.execute(parsed, op())
         : action.kind === 'scroll'
           ? await host.nativeBrowser.action(() =>
@@ -246,15 +257,20 @@ export async function executeCapturedOp(
               ),
             )
           : await host.nativeBrowser.executeResolved(parsed, ref!.handle, op());
+    if (Array.isArray(outcome.openedTabs) && outcome.openedTabs.length) {
+      openedTabs = outcome.openedTabs as OpenedTabInfo[];
+    }
     if (outcome.status === 'dialog') {
       return {
         status: 'dialog',
         dialog: outcome.dialog as ActResult['dialog'],
         plan: structuredClone(plan),
         url: publicURL(host.page().url()),
+        ...(openedTabs ? { openedTabs } : {}),
       };
     }
   } catch (error) {
+    if (error instanceof BrowserError && error.code === 'ACTION_DENIED') throw error;
     const cancelled = operation.signal.aborted && (operation.signal.reason as Error | undefined)?.name !== 'TimeoutError';
     const obscured = obscuredTarget(error);
     if (obscured && !cancelled) throw obscured;
@@ -273,7 +289,12 @@ export async function executeCapturedOp(
       { cause: error },
     );
   }
-  return { status: 'executed', plan: structuredClone(plan), url: publicURL(host.page().url()) };
+  return {
+    status: 'executed',
+    plan: structuredClone(plan),
+    url: publicURL(host.page().url()),
+    ...(openedTabs ? { openedTabs } : {}),
+  };
 }
 
 async function executePlanOp(host: ActionExecutionHost, id: string, operation: Operation): Promise<ActResult> {

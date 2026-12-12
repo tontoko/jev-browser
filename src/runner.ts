@@ -9,7 +9,7 @@ import { decideFrontier, type DecisionUsage } from './frontier.js';
 import { bindingQuestions, flattenInputs, inputAction, matchesControl, privateFilter, publicInputs, readControl, bindingAuthority, nativeFormBusy, needsBinding, sameNativeForm, type InputBinding } from './bindings.js';
 import { recordCounts, waitForRelevantChange } from './completion.js';
 import { type Captured, type ElementRef, type RegionIndex } from './observation.js';
-import type { ActionPlan, ActResult, GoalCheckpoint, GroundedAction, OperationContext, RunEffect, RunOptions, RunResult, RunVerification, RunAssertion, RunBlocker, SelectionResolution } from './types.js';
+import type { ActionPlan, ActResult, GoalCheckpoint, GroundedAction, OpenedTabInfo, OperationContext, RunEffect, RunOptions, RunResult, RunVerification, RunAssertion, RunBlocker, SelectionResolution, TabSummary } from './types.js';
 import { reconcileCommitted, runCommitPreCheck } from './runner/commit.js';
 import {
   actionAuthorityKey,
@@ -35,6 +35,7 @@ export interface RunHost {
   operation(): OperationContext;
   perform(plan: ActionPlan, captured: Captured, values: Record<string,string>, started: () => void): Promise<ActResult>;
   assert(condition: RunAssertion): Promise<void>;
+  listTabs?(): Promise<TabSummary[]>;
   rememberCarriedInputs?(paths: string[]): void;
   rememberResolutions?(inputs: ResolvedInput[]): void;
   rememberPendingCommit?(state: PendingCommitState): void;
@@ -214,7 +215,13 @@ export async function runGoal(host: RunHost, instruction: string, options: RunOp
       if(steps.length>=maxSteps)return finish('stopped','step-limit');
       const observed=await capture();
       if(observed.data.truncatedElements)throw new BrowserError('OBSERVATION_LIMIT','The run cannot act on an incomplete control observation.');
-      const currentDomKey = JSON.stringify({ url: observed.data.url, changeKeys: observed.changeKeys });
+      const tabs=(await host.listTabs?.())??[];
+      const otherTabs: OpenedTabInfo[]=tabs.filter(tab=>!tab.selected).map(({index,pageId,url,title})=>({index,pageId,url,title}));
+      const currentDomKey = JSON.stringify({
+        url: observed.data.url,
+        changeKeys: observed.changeKeys,
+        ...(tabs.length > 1 ? { tabs: tabs.map(({ index, pageId, selected, url }) => ({ index, pageId, selected, url })) } : {}),
+      });
       if (lastAttempt) {
         if (currentDomKey === lastAttempt.domKey) {
           lastAttempt.repeats++;
@@ -236,7 +243,7 @@ export async function runGoal(host: RunHost, instruction: string, options: RunOp
         if(!action||!state||!matchesControl(state,action.expected)){input.applied=false;input.ref=undefined;delete input.target;}
       }
       const quoted=inputs.length?{}:inputBindings(instruction).values;
-      const offered=actionCandidates(observed.data,quoted,host.candidateLimit);
+      const offered=actionCandidates(observed.data,quoted,host.candidateLimit,otherTabs);
       const actions=new Map([...offered].filter(([,action])=>(!inputs.length||!['fill','press'].includes(action.kind))&&!verifiedActionKeys.has(actionAuthorityKey(action,observed.data.url))));
       // The observation shows only `filled`, so a field holding its quoted value looks unchanged by the fill.
       // Like a supplied input that already matches, that fill has nothing left to do; the field's value is not shown.
@@ -260,6 +267,7 @@ export async function runGoal(host: RunHost, instruction: string, options: RunOp
         callerRejectedDone,
         submitRefused,
         stuckHint,
+        tabs,
       });
       const key=JSON.stringify(filter(request));
       if(key===lastRequest){if(await wait(observed))continue;if(await callerCondition())return finish('complete','verified');return finish('stopped',inputs.some(i=>!i.applied)?'missing-input':'no-match');}
@@ -298,7 +306,7 @@ export async function runGoal(host: RunHost, instruction: string, options: RunOp
       });
       const choice=decision.answers.action!.choice;
       let action=actions.get(choice);
-      const kind=action&&action.kind!=='scroll'&&action.kind!=='hover'?decision.answers[`effect_${choice}`]!.choice:'advance';
+      const kind=action&&action.kind!=='scroll'&&action.kind!=='hover'&&action.kind!=='switch_tab'?decision.answers[`effect_${choice}`]!.choice:'advance';
       if(kind==='forbidden')return finish('stopped','permission-required');
       const authority=await bindingAuthority([...planned.map(({input,ref})=>({input,ref})),...inputs.filter(input=>input.applied&&input.ref).map(input=>({input,ref:input.ref!}))],kind==='commit'&&action?.target?observed.refs.get(action.target.id):undefined);
       if(authority.stale){lastRequest='';continue;} // A replaced form needs a new observation, not a false ambiguity verdict.
@@ -425,7 +433,7 @@ export async function runGoal(host: RunHost, instruction: string, options: RunOp
         const whole=await host.capture();captures.add(whole);
         beforeCommit=whole.data.recordInventoryComplete!==false?recordCounts(whole.data):undefined;
       }
-      const attemptActionKey = `${actionAuthorityKey(action, observed.data.url)}:${action.valueKey ?? ''}:${action.option?.index ?? ''}:${action.direction ?? ''}`;
+      const attemptActionKey = `${actionAuthorityKey(action, observed.data.url)}:${action.valueKey ?? ''}:${action.option?.index ?? ''}:${action.direction ?? ''}:${action.tab?.index ?? ''}:${action.tab?.pageId ?? ''}`;
       try {
         const result=await perform(action,observed,kind==='commit'?'commit':'advance',action.valueKey?quoted[action.valueKey]:undefined,decision.answers.action!.confidence,beforeCommit);
         const stopped=await answerDialogs(result,observed);if(stopped)return stopped;

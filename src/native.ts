@@ -104,7 +104,7 @@ export class NativeBrowser extends BrowserEvents {
         case 'select_option': await target.selectOption(c.indices ? c.indices.map(index=>({index})) : c.by==='label' ? c.values!.map(label=>({label})) : c.by==='value' ? c.values!.map(value=>({value})) : c.values!,time); break;
         default: throw new BrowserError('INVALID_ARGUMENT','This command is not an element primitive.');
       }
-    });
+    }, { detectPopups: c.command === 'click' || c.command === 'press_key', signal: op.signal });
   }
   async execute(c: ParsedNativeCommand, op: OperationContext): Promise<Record<string, unknown>> {
     const page = this.host.page(), time = { timeout: op.timeoutMs, signal: op.signal };
@@ -149,7 +149,7 @@ export class NativeBrowser extends BrowserEvents {
         if (c.action === 'new') { const url = c.url ? await this.host.validateURL(c.url) : undefined; const created = await this.context.newPage(); await this.host.select(created); if (url) await created.goto(url, { ...time, waitUntil: 'domcontentloaded' }); }
         if (c.action === 'select') { const selected = pages[c.index!]; if (!selected) throw new BrowserError('INVALID_ARGUMENT', 'Tab index is not present.'); await this.host.select(selected); }
         if (c.action === 'close') { const selected = c.index === undefined ? page : pages[c.index]; if (!selected) throw new BrowserError('INVALID_ARGUMENT', 'Tab index is not present.'); if (selected === page) { const replacement = pages.find(p => p !== selected) ?? await this.context.newPage(); await this.host.select(replacement); } await selected.close(); }
-        return { tabs: await Promise.all(this.context.pages().map(async (p, index) => ({ index, pageId: this.pageId(p), selected: p === this.host.page(), url: publicURL(p.url()), title: await p.title() }))) };
+        return { tabs: await this.listTabs() };
       }
       case 'frames': return { frames: await Promise.all(page.frames().map(async (f, index) => ({ index, name: f.name(), url: publicURL(f.url()), title: await f.title() }))) };
       case 'handle_dialog': return this.handleDialog(c.accept, c.promptText);

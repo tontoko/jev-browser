@@ -58,6 +58,7 @@ import {
   storeContinuation,
   storedRunOptions,
 } from './continuations.js';
+import { createActivePageListenerBinder } from './tab-helpers.js';
 
 export { releaseContinuationPages, storeContinuation, storedRunOptions };
 
@@ -239,6 +240,7 @@ async function executeGoalOp(
               anchor,
             ),
           engine: () => host.engine(),
+          listTabs: () => host.nativeBrowser.listTabs(),
           rememberPendingCommit: state => {
             pendingUnknown = state;
           },
@@ -351,8 +353,21 @@ export async function runGoalOp(host: GoalRunnerHost, instruction: string, optio
         }
       : {}),
   };
-  if (networkSpecs.length) host.page().on('response', onResponse);
-  host.page().on('console', onConsole);
+  const listeners = createActivePageListenerBinder({
+    ...(networkSpecs.length ? { onResponse } : {}),
+    onConsole,
+  });
+  const trackedHost: GoalRunnerHost = {
+    ...host,
+    executeCaptured: async (plan, observed, values, operation, started) => {
+      try {
+        return await host.executeCaptured(plan, observed, values, operation, started);
+      } finally {
+        listeners.sync(host.page());
+      }
+    },
+  };
+  listeners.sync(host.page());
   let result: RunResult;
   try {
     result = await host.exclusive(
@@ -361,15 +376,14 @@ export async function runGoalOp(host: GoalRunnerHost, instruction: string, optio
         await validateScopeSyntax(host.page(), effectiveOptions.scope);
         return attachContinuation(
           host,
-          await executeGoalOp(host, operation, instruction, effectiveOptions),
+          await executeGoalOp(trackedHost, operation, instruction, effectiveOptions),
           instruction,
           effectiveOptions,
         );
       },
     );
   } finally {
-    if (networkSpecs.length) host.page().off('response', onResponse);
-    host.page().off('console', onConsole);
+    listeners.detachAll();
   }
   if (networkSpecs.length && matchedNetwork.length) result.matchedNetwork = matchedNetwork;
   if ((options.captureConsoleErrors || result.status !== 'complete') && consoleErrors.length) {

@@ -36,11 +36,22 @@ export {
 };
 
 interface ActorSessionRecord extends ActorSession {
+  readonly ownedPage?: Page;
   readonly owned: {
     readonly browser: boolean;
     readonly page: boolean;
     readonly context: boolean;
   };
+}
+
+function createActorSessionRecord(
+  actorId: string,
+  browser: JevBrowser,
+  context: BrowserContext,
+  owned: ActorSessionRecord['owned'],
+  ownedPage?: Page,
+): ActorSessionRecord {
+  return { actorId, browser, get page(): Page { return browser.page; }, context, ...(ownedPage ? { ownedPage } : {}), owned };
 }
 
 function validateActorId(actorId: string): string {
@@ -192,7 +203,7 @@ export class ActorSessionPool {
     }
     const existing = this.sessions.get(id);
     if (existing) {
-      if (existing.page.isClosed()) {
+      if (existing.browser.page.isClosed()) {
         throw new BrowserError('TAB_CLOSED', `The Page bound to actor "${id}" is closed.`);
       }
       return existing;
@@ -281,8 +292,8 @@ export class ActorSessionPool {
         }
         if (record.owned.context) {
           await record.context.close().catch(() => undefined);
-        } else if (record.owned.page) {
-          await record.page.close().catch(() => undefined);
+        } else if (record.owned.page && record.ownedPage && !record.ownedPage.isClosed()) {
+          await record.ownedPage.close().catch(() => undefined);
         }
       }
 
@@ -399,17 +410,7 @@ export class ActorSessionPool {
     }
     const ownsBrowser = !isJevBrowser(target);
     const browser = isJevBrowser(target) ? target : new JevBrowser({ ...browserOptions, page });
-    const record: ActorSessionRecord = {
-      actorId: id,
-      browser,
-      page,
-      context,
-      owned: {
-        browser: ownsBrowser,
-        page: false,
-        context: false,
-      },
-    };
+    const record = createActorSessionRecord(id, browser, context, { browser: ownsBrowser, page: false, context: false });
     this.sessions.set(id, record);
     this.pageToActor.set(page, id);
     return record;
@@ -424,13 +425,13 @@ export class ActorSessionPool {
           throw new BrowserError('CLOSED', 'This actor session pool is closed.');
         }
         browser = new JevBrowser({ ...this.mergeBrowserOptions(actorId), page });
-        const record: ActorSessionRecord = {
+        const record = createActorSessionRecord(
           actorId,
           browser,
+          this.options.context,
+          { browser: true, page: true, context: false },
           page,
-          context: this.options.context,
-          owned: { browser: true, page: true, context: false },
-        };
+        );
         if (this.options.onActorCreated) {
           await this.options.onActorCreated(record);
         }
@@ -464,13 +465,13 @@ export class ActorSessionPool {
         }
         const page = await context.newPage();
         browser = new JevBrowser({ ...this.mergeBrowserOptions(actorId), page });
-        const record: ActorSessionRecord = {
+        const record = createActorSessionRecord(
           actorId,
           browser,
-          page,
           context,
-          owned: { browser: true, page: true, context: true },
-        };
+          { browser: true, page: true, context: true },
+          page,
+        );
         if (this.options.onActorCreated) {
           await this.options.onActorCreated(record);
         }
