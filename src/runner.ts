@@ -17,6 +17,7 @@ import {
   buildBlockerDiagnosisRequest,
   buildDialogDecisionRequest,
   buildRegionDecisionRequest,
+  sliceActionState,
   type StuckHint,
   type SubmitRefused,
 } from './runner/prompts.js';
@@ -86,7 +87,7 @@ export async function runGoal(host: RunHost, instruction: string, options: RunOp
     const { signal } = host.operation(); signal.throwIfAborted();
     let result: DecisionResult;
     try {
-      result = await decideFrontier(host.engine(), filtered, { signal, usage, maxRequests: maxDecisions, maxRetries: retries });
+      result = await decideFrontier(host.engine(), filtered, { signal, usage, maxRequests: maxDecisions, maxRetries: retries, stateForQuestions: sliceActionState });
     } catch (error) {
       if (error instanceof BrowserError) throw error;
       signal.throwIfAborted();

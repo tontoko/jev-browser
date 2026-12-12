@@ -26,9 +26,14 @@ export interface DecisionResult {
   usage?: DecisionUsage;
   elapsedMs?: number;
 }
+export interface PreparedDecisionRequest {
+  request: DecisionRequest;
+  finalize(result: DecisionResult): DecisionResult;
+}
 /** A small test seam, not a model router. Production uses JevDecisionEngine. */
 export interface DecisionEngine {
   decide(request: DecisionRequest, options?: { signal?: AbortSignal; maxRetries?: number }): Promise<DecisionResult>;
+  prepareRequest?(request: DecisionRequest): PreparedDecisionRequest;
 }
 export interface JevOptions {
   /** Decision provider: 'jev' (System One / Workers AI Clef) or 'openai' (OpenAI-compatible Chat Completions). */

@@ -1,6 +1,6 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import { BrowserError } from './errors.js';
-import { JevDecisionEngine, setting, wireDecisionRequest, type DecisionEngine, type DecisionFetch, type DecisionRequest, type DecisionResult, type JevOptions } from './decision.js';
+import { JevDecisionEngine, setting, wireDecisionRequest, type DecisionEngine, type DecisionFetch, type DecisionRequest, type DecisionResult, type JevOptions, type PreparedDecisionRequest } from './decision.js';
 import { createNoRedirectFetch, validateEndpointURL } from './url-policy.js';
 
 export interface OpenAIDecisionOptions {
@@ -66,16 +66,18 @@ function collapseEffectQuestions(request: DecisionRequest): {
   if (effectKeys.length <= 1) {
     return { compact: request, effectKeys: [] };
   }
-  const compactQuestions: DecisionRequest['questions'] = {};
-  for (const [id, q] of Object.entries(request.questions)) {
-    if (!id.startsWith('effect_')) compactQuestions[id] = q;
-  }
   const sample = request.questions[effectKeys[0]!]!;
-  compactQuestions[ACTION_EFFECT_KEY] = {
-    type: 'choice',
+  const actionEffectQuestion = {
+    type: 'choice' as const,
     instructions: 'Classify the effect of ONLY the single action you chose in "action" (use "advance" if "action" is __none__, __done__, __inputs__, scroll, or hover). Do not broaden a create request into update/delete or authorize unrequested opt-ins/sends.',
     criteria: sample.criteria,
   };
+  const compactQuestions: DecisionRequest['questions'] = {};
+  for (const [id, q] of Object.entries(request.questions)) {
+    if (id.startsWith('effect_')) continue;
+    compactQuestions[id] = q;
+    if (id === 'action') compactQuestions[ACTION_EFFECT_KEY] = actionEffectQuestion;
+  }
   // `state.actions` duplicates `questions.action.criteria` solely for fanned-out `effect_*` questions.
   // Once collapsed into `action_effect`, stripping `state.actions` saves ~25-40% input tokens with zero info loss.
   let compactState = request.state;
@@ -214,12 +216,26 @@ export class OpenAIDecisionEngine implements DecisionEngine {
     this.fetchFn = createNoRedirectFetch(options.fetch as typeof globalThis.fetch | undefined);
   }
 
+  prepareRequest(request: DecisionRequest): PreparedDecisionRequest {
+    const wired = wireDecisionRequest(request);
+    const { compact, effectKeys } = collapseEffectQuestions(wired);
+    const compacted: DecisionRequest = effectKeys.length
+      ? compact
+      : { state: compactWireValue(compact.state) as DecisionRequest['state'], questions: compact.questions };
+    return {
+      request: compacted,
+      finalize: result => ({
+        ...result,
+        answers: expandEffectAnswers(result.answers, effectKeys, request),
+      }),
+    };
+  }
+
   async decide(request: DecisionRequest, options: { signal?: AbortSignal; maxRetries?: number } = {}): Promise<DecisionResult> {
     options.signal?.throwIfAborted();
     const start = performance.now();
     const maxRetries = Math.max(0, Math.min(2, options.maxRetries ?? 0));
-    const wired = wireDecisionRequest(request);
-    const { compact, effectKeys } = collapseEffectQuestions(wired);
+    const { request: compact, finalize } = this.prepareRequest(request);
     let useResponseFormat = this.responseFormat === 'json_object';
     const buildBody = (): Record<string, unknown> => ({
       ...(this.extraBody ?? {}),
@@ -289,15 +305,14 @@ export class OpenAIDecisionEngine implements DecisionEngine {
         }
         const parsedPayload = extractJSON(content);
         const compactAnswers = parseAnswers(parsedPayload, compact);
-        const answers = expandEffectAnswers(compactAnswers, effectKeys, request);
         const inputTokens = typeof record.usage?.prompt_tokens === 'number' ? record.usage.prompt_tokens : 0;
         const outputTokens = typeof record.usage?.completion_tokens === 'number' ? record.usage.completion_tokens : 0;
-        return {
-          answers,
+        return finalize({
+          answers: compactAnswers,
           model: typeof record.model === 'string' && record.model ? record.model : this.model,
           usage: { input_tokens: inputTokens, output_tokens: outputTokens },
           elapsedMs: performance.now() - start,
-        };
+        });
       } catch (error) {
         if (options.signal?.aborted) throw new BrowserError('CANCELLED', 'OpenAI-compatible decision cancelled.', { cause: error });
         if (error instanceof BrowserError) throw error;

@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { wireDecisionRequest, type DecisionEngine, type DecisionRequest, type DecisionResult } from './decision.js';
+import { wireDecisionRequest, type DecisionEngine, type DecisionRequest, type DecisionResult, type PreparedDecisionRequest } from './decision.js';
 import { redactString } from './redact.js';
 
 export interface CacheNormalizer {
@@ -141,6 +141,7 @@ function isSemanticVerificationRequest(request: DecisionRequest): boolean {
  */
 export class CachedDecisionEngine implements DecisionEngine {
   readonly stats = { hits: 0, misses: 0 };
+  readonly prepareRequest?: (request: DecisionRequest) => PreparedDecisionRequest;
   private readonly store: DecisionCacheStore;
   private readonly normalizeOptions: CacheNormalizeOptions;
 
@@ -150,6 +151,9 @@ export class CachedDecisionEngine implements DecisionEngine {
   ) {
     this.store = options.store ?? new MemoryDecisionCache();
     this.normalizeOptions = options.normalize ?? {};
+    if (inner.prepareRequest) {
+      this.prepareRequest = (request: DecisionRequest) => inner.prepareRequest!(request);
+    }
   }
 
   async decide(request: DecisionRequest, options?: { signal?: AbortSignal; maxRetries?: number }): Promise<DecisionResult> {

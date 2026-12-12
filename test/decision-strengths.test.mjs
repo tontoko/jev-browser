@@ -6,10 +6,12 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
   JevBrowser,
+  OpenAIDecisionEngine,
   TieredDecisionEngine,
   SqliteTrajectoryStore,
   BrowserError,
 } from '../dist/index.js';
+import { decideFrontier, emptyDecisionUsage } from '../dist/frontier.js';
 import { engine, fixtureBrowser } from './helpers.mjs';
 
 let browser;
@@ -216,4 +218,98 @@ test('trajectory 1-step self-healing repairs a renamed button in 1 Decision call
   assert.equal(r3.replay?.repairedSteps, 0);
   assert.equal(repairCalls, 1);
   assert.equal(fullRunCalls, callsAfterRun1);
+});
+
+test('TieredDecisionEngine keeps action and action_effect coherent when prepareRequest is active', async () => {
+  const makeActionReq = (state = {}) => {
+    const criteria = { __none__: 'none', __done__: 'done' };
+    const questions = { action: { type: 'choice', instructions: 'pick', criteria } };
+    for (let i = 0; i < 40; i++) {
+      criteria[`a${i}`] = { kind: 'click', target: { id: `e0_${i}`, name: `Btn ${i}` } };
+      questions[`effect_a${i}`] = { type: 'choice', instructions: `Effect ${i}`, criteria: { advance: 'adv', commit: 'com', forbidden: 'forb' } };
+    }
+    return { state: { task: 'tiered-compact', actions: criteria, ...state }, questions };
+  };
+
+  let primaryLowKey = 'action';
+  const primarySeen = [];
+  const escalationSeen = [];
+  const makeOpenAI = (seen, responder) => new OpenAIDecisionEngine({
+    baseURL: 'http://127.0.0.1:9/v1',
+    model: 'test-model',
+    fetch: async (_url, init) => {
+      const body = JSON.parse(init.body);
+      const payload = JSON.parse(body.messages[1].content);
+      seen.push({ keys: Object.keys(payload.questions), hasActions: Object.hasOwn(payload.state, 'actions') });
+      return new Response(JSON.stringify({
+        model: 'test-model',
+        choices: [{ message: { content: JSON.stringify({ answers: responder(payload) }) } }],
+        usage: { prompt_tokens: 50, completion_tokens: 10 },
+      }), { status: 200, headers: { 'content-type': 'application/json' } });
+    },
+  });
+
+  // Case 1: Both primary and escalation are OpenAIDecisionEngine -> shared prepareRequest compacts before chunking.
+  const primary = makeOpenAI(primarySeen, () => ({
+    action: { choice: 'a1', confidence: primaryLowKey === 'action' ? 0.5 : 0.95 },
+    action_effect: { choice: 'advance', confidence: primaryLowKey === 'action_effect' ? 0.5 : 0.95 },
+  }));
+  const escalation = makeOpenAI(escalationSeen, () => ({
+    action: { choice: 'a9', confidence: 0.97 },
+    action_effect: { choice: 'forbidden', confidence: 0.96 },
+  }));
+  const tiered = new TieredDecisionEngine({ primary, escalation, escalateBelowConfidence: 0.85 });
+
+  // 1a. Low-confidence `action` must escalate BOTH `action` and `action_effect` together.
+  const usage1 = emptyDecisionUsage();
+  const r1 = await decideFrontier(tiered, makeActionReq(), { signal: new AbortController().signal, usage: usage1, maxRequests: 1 });
+  assert.equal(usage1.requests, 1);
+  assert.deepEqual(primarySeen[0].keys, ['action', 'action_effect']);
+  assert.equal(primarySeen[0].hasActions, false);
+  assert.deepEqual(escalationSeen[0].keys, ['action', 'action_effect']);
+  assert.equal(r1.answers.action.choice, 'a9');
+  assert.equal(r1.answers.effect_a9.choice, 'forbidden');
+  assert.equal(r1.answers.effect_a1.choice, 'advance');
+
+  // 1b. Low-confidence `action_effect` must also escalate BOTH `action` and `action_effect` together.
+  primaryLowKey = 'action_effect';
+  const r2 = await decideFrontier(tiered, makeActionReq(), { signal: new AbortController().signal, usage: emptyDecisionUsage() });
+  assert.deepEqual(escalationSeen[1].keys, ['action', 'action_effect']);
+  assert.equal(r2.answers.action.choice, 'a9');
+  assert.equal(r2.answers.effect_a9.choice, 'forbidden');
+
+  // Case 2: Mixed tiers (non-compacting primary + OpenAI escalation) keep primary uncompacted,
+  // while stuckAction fast-path compacts for escalation and confidence escalation compacts independently.
+  const mixedPrimarySeen = [];
+  const mixedEscalationSeen = [];
+  const plainPrimary = {
+    async decide(req) {
+      mixedPrimarySeen.push(Object.keys(req.questions));
+      const answers = {};
+      for (const [id, q] of Object.entries(req.questions)) {
+        answers[id] = { choice: id === 'action' ? 'a2' : Object.keys(q.criteria)[0], confidence: id === 'action' ? 0.4 : 0.95 };
+      }
+      return { answers, model: 'system-one' };
+    },
+  };
+  const openaiEscalation = makeOpenAI(mixedEscalationSeen, () => ({
+    action: { choice: 'a7', confidence: 0.96 },
+    action_effect: { choice: 'commit', confidence: 0.94 },
+  }));
+  const mixed = new TieredDecisionEngine({ primary: plainPrimary, escalation: openaiEscalation, escalateBelowConfidence: 0.85 });
+
+  // Normal step: primary receives uncompacted effect_*; escalation compacts independently on escalate.
+  const r3 = await decideFrontier(mixed, makeActionReq(), { signal: new AbortController().signal, usage: emptyDecisionUsage() });
+  assert.ok(mixedPrimarySeen[0].includes('effect_a0'), 'non-compacting primary must still receive effect_*');
+  assert.deepEqual(mixedEscalationSeen[0].keys, ['action', 'action_effect']);
+  assert.equal(r3.answers.action.choice, 'a7');
+  assert.equal(r3.answers.effect_a7.choice, 'commit');
+
+  // stuckAction fast-path: pre-chunk compaction forwards directly to escalation.
+  const stuckUsage = emptyDecisionUsage();
+  const r4 = await decideFrontier(mixed, makeActionReq({ stuckAction: { attempts: 1 } }), { signal: new AbortController().signal, usage: stuckUsage, maxRequests: 1 });
+  assert.equal(stuckUsage.requests, 1);
+  assert.deepEqual(mixedEscalationSeen[1].keys, ['action', 'action_effect']);
+  assert.equal(r4.answers.action.choice, 'a7');
+  assert.equal(r4.answers.effect_a7.choice, 'commit');
 });
